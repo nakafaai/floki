@@ -1,0 +1,454 @@
+/// Zero-allocation steady-state `DdgiProbePlanner`, octahedral mapping,
+/// toroidal scrolling, Majercik (JCGT 2019) probe relocation, Chebyshev
+/// depth-moment visibility evaluation, CPU irradiance oracle, and hardware
+/// roofline bandwidth/FLOP estimator (100% safe capability-free Blood).
+namespace floki_gpu
+
+priv const DDGI_PI: f32 = 3.14159265359f32
+priv const DDGI_GOLDEN_RATIO: f32 = 1.61803398875f32
+priv const DDGI_RTX4070TI_BW_GBS: f32 = 504.0f32
+priv const DDGI_RTX4070TI_TFLOPS: f32 = 40.1f32
+priv const DDGI_M3PRO_BW_GBS: f32 = 150.0f32
+priv const DDGI_M3PRO_TFLOPS: f32 = 7.4f32
+
+priv fn ddgi_sign_not_zero(v: f32) -> f32 {
+    if v >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+}
+
+priv fn ddgi_dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn ddgi_len3(v: [f32; 3]) -> f32 {
+    std.f32.sqrt(ddgi_dot3(v, v))
+}
+
+priv fn ddgi_norm3(v: [f32; 3]) -> [f32; 3] {
+    let l = ddgi_len3(v)
+    if l <= 1.0e-7f32 || !std.f32.is_finite(l) { return [0.0f32, 1.0f32, 0.0f32] }
+    let inv = 1.0f32 / l
+    [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+/// Cigolle et al. (2014) / Majercik (2019) unit-sphere to `[-1, 1]^2` octahedral map.
+pub fn ddgi_octahedral_encode(dir: [f32; 3]) -> [f32; 2] {
+    let d = ddgi_norm3(dir)
+    let l1 = std.f32.abs(d[0]) + std.f32.abs(d[1]) + std.f32.abs(d[2])
+    let inv_l1 = if l1 > 1.0e-7f32 { 1.0f32 / l1 } else { 1.0f32 }
+    let ox = d[0] * inv_l1
+    let oy = d[1] * inv_l1
+    if d[2] < 0.0f32 {
+        let fx = (1.0f32 - std.f32.abs(oy)) * ddgi_sign_not_zero(ox)
+        let fy = (1.0f32 - std.f32.abs(ox)) * ddgi_sign_not_zero(oy)
+        return [fx, fy]
+    }
+    [ox, oy]
+}
+
+/// Exact inverse octahedral map from `[-1, 1]^2` back to unit 3D direction.
+pub fn ddgi_octahedral_decode(oct: [f32; 2]) -> [f32; 3] {
+    let cx = std.f32.clamp(oct[0], -1.0f32, 1.0f32)
+    let cy = std.f32.clamp(oct[1], -1.0f32, 1.0f32)
+    let z = 1.0f32 - std.f32.abs(cx) - std.f32.abs(cy)
+    let t = std.f32.max(-z, 0.0f32)
+    let x = cx + if cx >= 0.0f32 { -t } else { t }
+    let y = cy + if cy >= 0.0f32 { -t } else { t }
+    ddgi_norm3([x, y, z])
+}
+
+/// Euclidean modulo wrapping signed toroidal probe coordinates into `[0, count)`.
+pub fn ddgi_toroidal_wrap(coord: i32, count: u32) -> u32 {
+    if count <= 1u32 { return 0u32 }
+    let c = count.to_i32()
+    let r = coord % c
+    if r < 0i32 { (r + c).to_u32() } else { r.to_u32() }
+}
+
+/// Map logical grid coordinate `(gx, gy, gz)` through the toroidal scroll origin
+/// into the physical atlas probe coordinate `(px, py, pz)`.
+pub fn ddgi_toroidal_probe_coord(
+    grid_coord: [u32; 3],
+    scroll_offset: [i32; 3],
+    probe_counts: [u32; 3],
+) -> [u32; 3] {
+    [
+        ddgi_toroidal_wrap(grid_coord[0].to_i32() + scroll_offset[0], probe_counts[0]),
+        ddgi_toroidal_wrap(grid_coord[1].to_i32() + scroll_offset[1], probe_counts[1]),
+        ddgi_toroidal_wrap(grid_coord[2].to_i32() + scroll_offset[2], probe_counts[2]),
+    ]
+}
+
+/// Flat physical probe index in `[0, nx * ny * nz)`.
+pub fn ddgi_probe_flat_index(phys_coord: [u32; 3], probe_counts: [u32; 3]) -> u32 {
+    let nx = probe_counts[0]
+    let nz = probe_counts[2]
+    phys_coord[1] * (nx * nz) + phys_coord[2] * nx + phys_coord[0]
+}
+
+/// World-space base position of logical probe `(gx, gy, gz)` before relocation.
+pub fn ddgi_probe_world_pos(
+    desc: DdgiVolumeDesc,
+    grid_coord: [u32; 3],
+    relocation_offset: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+) -> [f32; 3] {
+    [
+        desc.origin[0] + grid_coord[0].to_f32() * desc.probe_spacing[0] + relocation_offset[0],
+        desc.origin[1] + grid_coord[1].to_f32() * desc.probe_spacing[1] + relocation_offset[1],
+        desc.origin[2] + grid_coord[2].to_f32() * desc.probe_spacing[2] + relocation_offset[2],
+    ]
+}
+
+/// Chebyshev upper-bound visibility test preventing light leaks across walls
+/// (Majercik et al., JCGT 2019). Returns visibility weight in `[0, 1]`.
+pub fn ddgi_chebyshev_visibility(
+    mean_dist: f32,
+    mean_sq_dist: f32,
+    query_dist: f32,
+    variance_bias: f32 = 1.0e-4f32,
+) -> f32 {
+    if query_dist <= mean_dist { return 1.0f32 }
+    let variance = std.f32.max(mean_sq_dist - mean_dist * mean_dist, variance_bias)
+    let delta = query_dist - mean_dist
+    let p_max = variance / (variance + delta * delta)
+    // Cubic crush suppresses residual penumbra bleeding across thin walls.
+    let clamped = std.f32.clamp(p_max, 0.0f32, 1.0f32)
+    clamped * clamped * clamped
+}
+
+/// Update one probe's relocation offset and `DdgiProbeState` from its ray batch
+/// (Majercik 2019): pushes probes out of backface interiors and keeps clearance
+/// from nearby frontface walls, clamped within `params.max_relocation_offset`.
+pub fn ddgi_relocate_probe(
+    current: DdgiProbeStateRecord,
+    rays: [DdgiRaySample],
+    params: DdgiPassParams,
+) -> DdgiProbeStateRecord {
+    let n = rays.len()
+    if n == 0u64 { return current }
+    let backface_hits: u32 = 0u32
+    let closest_back_dist: f32 = 1.0e6f32
+    let closest_back_dir: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let closest_front_dist: f32 = 1.0e6f32
+    let closest_front_dir: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let farthest_front_dist: f32 = 0.0f32
+    let farthest_front_dir: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+
+    for i in 0u64..n {
+        let r = rays[i]
+        let is_back = (r.flags & DDGI_RAY_FLAG_BACKFACE) != 0u32 || r.hit_distance < 0.0f32
+        if is_back {
+            backface_hits += 1u32
+            let d = std.f32.abs(r.hit_distance)
+            if d < closest_back_dist {
+                closest_back_dist = d
+                closest_back_dir = r.direction
+            }
+        } else if (r.flags & DDGI_RAY_FLAG_SKY_MISS) == 0u32 {
+            let d = r.hit_distance
+            if d < closest_front_dist {
+                closest_front_dist = d
+                closest_front_dir = r.direction
+            }
+            if d > farthest_front_dist {
+                farthest_front_dist = d
+                farthest_front_dir = r.direction
+            }
+        }
+    }
+
+    let ratio = backface_hits.to_f32() / n.to_f32()
+    let ox = current.relocation_offset[0]
+    let oy = current.relocation_offset[1]
+    let oz = current.relocation_offset[2]
+
+    if ratio > params.backface_threshold && closest_back_dist < 1.0e5f32 {
+        // Probe sits inside geometry: push along closest backface normal past the shell.
+        let step = closest_back_dist + params.min_frontface_dist
+        ox += closest_back_dir[0] * step
+        oy += closest_back_dir[1] * step
+        oz += closest_back_dir[2] * step
+    } else if closest_front_dist < params.min_frontface_dist {
+        // Probe sits too close to a wall: push away from the closest frontface toward open space.
+        let away_dot = ddgi_dot3(closest_front_dir, farthest_front_dir)
+        let push = (params.min_frontface_dist - closest_front_dist) * 0.5f32
+        if away_dot <= 0.0f32 && farthest_front_dist > params.min_frontface_dist {
+            ox += farthest_front_dir[0] * push
+            oy += farthest_front_dir[1] * push
+            oz += farthest_front_dir[2] * push
+        } else {
+            ox -= closest_front_dir[0] * push
+            oy -= closest_front_dir[1] * push
+            oz -= closest_front_dir[2] * push
+        }
+    }
+
+    // Clamp total relocation offset within `max_relocation_offset`.
+    let max_off = params.max_relocation_offset
+    let mag = ddgi_len3([ox, oy, oz])
+    if mag > max_off && mag > 1.0e-6f32 {
+        let s = max_off / mag
+        ox *= s
+        oy *= s
+        oz *= s
+    }
+
+    let next_state = if ratio > 0.75f32 && mag >= max_off * 0.98f32 {
+        DdgiProbeState.Inactive
+    } else if ddgi_len3([ox, oy, oz]) > 1.0e-4f32 {
+        DdgiProbeState.Relocated
+    } else {
+        DdgiProbeState.Active
+    }
+
+    DdgiProbeStateRecord {
+        relocation_offset: [ox, oy, oz],
+        state_code: next_state.code(),
+        backface_ratio: ratio,
+        closest_frontface_dist: closest_front_dist,
+        closest_backface_dist: closest_back_dist,
+        scroll_epoch: current.scroll_epoch,
+    }
+}
+
+/// CPU reference DDGI probe sample used by `ddgi_evaluate_irradiance_oracle`.
+@derive(Copy, Eq)
+pub struct DdgiOracleProbe {
+    pub position: [f32; 3]
+    pub irradiance_rgb: [f32; 3]
+    pub mean_dist: f32
+    pub mean_sq_dist: f32
+    pub state: DdgiProbeState
+}
+
+/// CPU reference evaluation of `sample_ddgi_irradiance(world_pos, normal, view_dir)`
+/// over an 8-probe trilinear cage, combining trilinear weights, smooth backface
+/// wrap weighting, Chebyshev depth-moment visibility, and perceptual gamma decode.
+pub fn ddgi_evaluate_irradiance_oracle(
+    world_pos: [f32; 3],
+    normal: [f32; 3],
+    view_dir: [f32; 3],
+    trilinear_alpha: [f32; 3],
+    probes: [DdgiOracleProbe; 8],
+    desc: DdgiVolumeDesc,
+    params: DdgiPassParams,
+) -> [f32; 3] {
+    let n = ddgi_norm3(normal)
+    let v = ddgi_norm3(view_dir)
+    let biased_p: [f32; 3] = [
+        world_pos[0] + n[0] * desc.normal_bias + v[0] * desc.view_bias,
+        world_pos[1] + n[1] * desc.normal_bias + v[1] * desc.view_bias,
+        world_pos[2] + n[2] * desc.normal_bias + v[2] * desc.view_bias,
+    ]
+    let inv_gamma = 1.0f32 / std.f32.max(params.irradiance_gamma, 1.0f32)
+    let sum_r: f32 = 0.0f32
+    let sum_g: f32 = 0.0f32
+    let sum_b: f32 = 0.0f32
+    let sum_w: f32 = 0.0f32
+
+    for i in 0u64..8u64 {
+        let p = probes[i]
+        if p.state == .Inactive { continue }
+        let bx = if (i & 1u64) != 0u64 { trilinear_alpha[0] } else { 1.0f32 - trilinear_alpha[0] }
+        let by = if (i & 2u64) != 0u64 { trilinear_alpha[1] } else { 1.0f32 - trilinear_alpha[1] }
+        let bz = if (i & 4u64) != 0u64 { trilinear_alpha[2] } else { 1.0f32 - trilinear_alpha[2] }
+        let trilin_w = bx * by * bz
+
+        let to_probe: [f32; 3] = [
+            p.position[0] - biased_p[0],
+            p.position[1] - biased_p[1],
+            p.position[2] - biased_p[2],
+        ]
+        let dist = ddgi_len3(to_probe)
+        let dir = if dist > 1.0e-5f32 {
+            [to_probe[0] / dist, to_probe[1] / dist, to_probe[2] / dist]
+        } else {
+            n
+        }
+        let wrap = (ddgi_dot3(dir, n) + 1.0f32) * 0.5f32
+        let backface_w = wrap * wrap + 0.2f32
+        let cheb_w = ddgi_chebyshev_visibility(p.mean_dist, p.mean_sq_dist, dist, 1.0e-4f32)
+
+        let weight = std.f32.max(trilin_w * backface_w * cheb_w, 1.0e-6f32)
+        // Perceptual gamma-space weighting (Majercik 2019 eq. 4).
+        let er = std.f32.pow(std.f32.max(p.irradiance_rgb[0], 0.0f32), inv_gamma)
+        let eg = std.f32.pow(std.f32.max(p.irradiance_rgb[1], 0.0f32), inv_gamma)
+        let eb = std.f32.pow(std.f32.max(p.irradiance_rgb[2], 0.0f32), inv_gamma)
+        sum_r += er * weight
+        sum_g += eg * weight
+        sum_b += eb * weight
+        sum_w += weight
+    }
+
+    if sum_w <= 1.0e-6f32 { return [0.0f32, 0.0f32, 0.0f32] }
+    let inv_w = 1.0f32 / sum_w
+    let g = params.irradiance_gamma
+    [
+        std.f32.pow(sum_r * inv_w, g),
+        std.f32.pow(sum_g * inv_w, g),
+        std.f32.pow(sum_b * inv_w, g),
+    ]
+}
+
+/// Pre-allocated frame-reusable DDGI volume planner performing toroidal grid
+/// scroll updates, spherical-Fibonacci rotated ray generation, and probe
+/// relocation strictly with zero steady-state heap allocations.
+pub struct DdgiProbePlanner {
+    pub volume: DdgiVolumeDesc
+    pub params: DdgiPassParams
+    pub layout: DdgiAtlasLayout
+    pub probe_states: Vec<DdgiProbeStateRecord>
+    pub ray_directions: Vec<[f32; 3]>
+    pub dirty_probe_count: u32
+}
+
+pub fn DdgiProbePlanner.new(volume: DdgiVolumeDesc) -> DdgiProbePlanner {
+    let total = volume.probe_count().to_u64()
+    let rays = volume.rays_per_probe().to_u64()
+    let states = Vec.with_capacity<DdgiProbeStateRecord>(total)
+    for _i in 0u64..total {
+        states.push(DdgiProbeStateRecord.initial())
+    }
+    let dirs = Vec.with_capacity<[f32; 3]>(rays)
+    for _r in 0u64..rays {
+        dirs.push([0.0f32, 1.0f32, 0.0f32])
+    }
+    DdgiProbePlanner {
+        volume,
+        params: DdgiPassParams.from_volume(volume, 0u32),
+        layout: DdgiAtlasLayout.from_volume(volume),
+        probe_states: states,
+        ray_directions: dirs,
+        dirty_probe_count: 0u32,
+    }
+}
+
+priv fn ddgi_rotate_y_x(v: [f32; 3], yaw: f32, pitch: f32) -> [f32; 3] {
+    let cy = std.f32.cos(yaw)
+    let sy = std.f32.sin(yaw)
+    let x1 = v[0] * cy + v[2] * sy
+    let z1 = -v[0] * sy + v[2] * cy
+    let cp = std.f32.cos(pitch)
+    let sp = std.f32.sin(pitch)
+    let y2 = v[1] * cp - z1 * sp
+    let z2 = v[1] * sp + z1 * cp
+    [x1, y2, z2]
+}
+
+/// Update toroidal scroll origin around `camera_pos`, mark wrapped probe planes
+/// for instant hysteresis reset, hoist 1x pass constants, and rotate spherical
+/// Fibonacci ray directions in place (0 heap allocs).
+pub fn DdgiProbePlanner.begin_frame(
+    mut planner: DdgiProbePlanner,
+    camera_pos: [f32; 3],
+    frame_index: u32,
+) -> u32 {
+    let desc = planner.volume
+    let inv_sp_x = 1.0f32 / desc.probe_spacing[0]
+    let inv_sp_y = 1.0f32 / desc.probe_spacing[1]
+    let inv_sp_z = 1.0f32 / desc.probe_spacing[2]
+    let half_x = (desc.probe_counts[0] / 2u32).to_f32()
+    let half_y = (desc.probe_counts[1] / 2u32).to_f32()
+    let half_z = (desc.probe_counts[2] / 2u32).to_f32()
+
+    let desired_sx = std.f32.floor(camera_pos[0] * inv_sp_x - half_x).to_i32()
+    let desired_sy = std.f32.floor(camera_pos[1] * inv_sp_y - half_y).to_i32()
+    let desired_sz = std.f32.floor(camera_pos[2] * inv_sp_z - half_z).to_i32()
+
+    let old_s = desc.scroll_offset
+    let dirty: u32 = 0u32
+    if (desc.flags() & DDGI_FLAG_INFINITE_SCROLL) != 0u32 {
+        let dx = desired_sx - old_s[0]
+        let dy = desired_sy - old_s[1]
+        let dz = desired_sz - old_s[2]
+        if dx != 0i32 || dy != 0i32 || dz != 0i32 {
+            planner.volume.scroll_offset = [desired_sx, desired_sy, desired_sz]
+            planner.volume.origin = [
+                desired_sx.to_f32() * desc.probe_spacing[0],
+                desired_sy.to_f32() * desc.probe_spacing[1],
+                desired_sz.to_f32() * desc.probe_spacing[2],
+            ]
+            let nx = desc.probe_counts[0]
+            let ny = desc.probe_counts[1]
+            let nz = desc.probe_counts[2]
+            for gy in 0u32..ny {
+                let y_dirty = (dy > 0i32 && gy + dy.to_u32() >= ny) ||
+                    (dy < 0i32 && gy < (-dy).to_u32())
+                for gz in 0u32..nz {
+                    let z_dirty = (dz > 0i32 && gz + dz.to_u32() >= nz) ||
+                        (dz < 0i32 && gz < (-dz).to_u32())
+                    for gx in 0u32..nx {
+                        let x_dirty = (dx > 0i32 && gx + dx.to_u32() >= nx) ||
+                            (dx < 0i32 && gx < (-dx).to_u32())
+                        if x_dirty || y_dirty || z_dirty {
+                            let phys = ddgi_toroidal_probe_coord(
+                                [gx, gy, gz],
+                                planner.volume.scroll_offset,
+                                desc.probe_counts,
+                            )
+                            let idx = ddgi_probe_flat_index(phys, desc.probe_counts).to_u64()
+                            planner.probe_states[idx] = DdgiProbeStateRecord {
+                                scroll_epoch: frame_index,
+                                ..DdgiProbeStateRecord.initial()
+                            }
+                            dirty += 1u32
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    planner.params = DdgiPassParams.from_volume(planner.volume, frame_index)
+    planner.dirty_probe_count = dirty
+
+    // Generate quasi-random per-frame rotated Spherical Fibonacci ray directions in place.
+    let n_rays = planner.ray_directions.len()
+    let inv_n = 1.0f32 / std.f32.max(n_rays.to_f32(), 1.0f32)
+    let yaw = (frame_index.to_f32() * 0.754877666f32) * 2.0f32 * DDGI_PI
+    let pitch = (frame_index.to_f32() * 0.569840291f32) * DDGI_PI
+    for r in 0u64..n_rays {
+        let fr = r.to_f32()
+        let phi = 2.0f32 * DDGI_PI * (fr / DDGI_GOLDEN_RATIO - std.f32.floor(fr / DDGI_GOLDEN_RATIO))
+        let cos_t = 1.0f32 - (2.0f32 * fr + 1.0f32) * inv_n
+        let sin_t = std.f32.sqrt(std.f32.max(1.0f32 - cos_t * cos_t, 0.0f32))
+        let base_dir: [f32; 3] = [std.f32.cos(phi) * sin_t, cos_t, std.f32.sin(phi) * sin_t]
+        planner.ray_directions[r] = ddgi_norm3(ddgi_rotate_y_x(base_dir, yaw, pitch))
+    }
+    dirty
+}
+
+/// Exact hardware roofline bandwidth/FLOP model for DDGI irradiance blend,
+/// Chebyshev visibility blend, octahedral border copy, and probe relocation.
+pub fn ddgi_roofline_budget(volume: DdgiVolumeDesc) -> DdgiRooflineBudget {
+    let probes = volume.probe_count().to_u64()
+    let rays = volume.rays_per_probe().to_u64()
+    let ray_bytes = probes * rays * DDGI_RAY_SAMPLE_BYTES
+    // Irradiance (8x8 R+W RGBA16F = 8 B) + Visibility (16x16 R+W RG16F = 4 B) + border copy + states.
+    let irrad_bytes = probes * 64u64 * 16u64 + probes * 36u64 * 16u64
+    let vis_bytes = probes * 256u64 * 8u64 + probes * 68u64 * 8u64
+    let state_bytes = probes * DDGI_PROBE_STATE_RECORD_BYTES * 2u64
+    let total_bytes = ray_bytes + irrad_bytes + vis_bytes + state_bytes
+
+    // FLOPs: ~18 FLOPs per ray-texel for irradiance + ~14 FLOPs per ray-texel for visibility + relocation.
+    let total_flops = probes * rays * (64u64 * 18u64 + 256u64 * 14u64 + 24u64)
+
+    let gb = total_bytes.to_f32() / 1.0e9f32
+    let tflops = total_flops.to_f32() / 1.0e12f32
+    let rtx_bw = (gb / DDGI_RTX4070TI_BW_GBS) * 1000.0f32
+    let rtx_cmp = (tflops / DDGI_RTX4070TI_TFLOPS) * 1000.0f32
+    let m3_bw = (gb / DDGI_M3PRO_BW_GBS) * 1000.0f32
+    let m3_cmp = (tflops / DDGI_M3PRO_TFLOPS) * 1000.0f32
+
+    DdgiRooflineBudget {
+        total_bytes_moved: total_bytes,
+        total_flops,
+        rtx4070ti_bw_ms: rtx_bw,
+        rtx4070ti_compute_ms: rtx_cmp,
+        rtx4070ti_bound_ms: std.f32.max(rtx_bw, rtx_cmp),
+        m3pro_bw_ms: m3_bw,
+        m3pro_compute_ms: m3_cmp,
+        m3pro_bound_ms: std.f32.max(m3_bw, m3_cmp),
+        arithmetic_intensity: total_flops.to_f32() / std.f32.max(total_bytes.to_f32(), 1.0f32),
+        probes_updated: probes.to_u32(),
+    }
+}

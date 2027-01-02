@@ -1,0 +1,588 @@
+/// Zero-allocation steady-state Two-Pass Hi-Z GPU-Driven Meshlet Occlusion
+/// Culling planner & CPU reference oracle (Aaltonen, ACM SIGGRAPH 2015):
+///   - Conservative NPOT/odd-dimension Reversed-Z min-depth Hi-Z pyramid builder
+///     (2x2 + conservative 3x3 odd-edge reduction -> ZERO dropped edge pixels!).
+///   - 1x-hoisted 6-plane camera frustum + Mara & McGuire (2013) closed-form
+///     projected sphere AABB + backface normal-cone cull + Reversed-Z Hi-Z test.
+///   - Two-pass disocclusion recovery (`run_pass1` against previous Hi-Z ->
+///     `run_pass2` re-testing only occluded candidates against current Hi-Z).
+///   - Exact hardware roofline bandwidth/FLOP model (100% safe Blood).
+namespace floki_gpu
+
+priv const HIZ_RTX4070TI_BW_GBS: f32 = 504.0f32
+priv const HIZ_RTX4070TI_TFLOPS: f32 = 40.1f32
+priv const HIZ_M3PRO_BW_GBS: f32 = 150.0f32
+priv const HIZ_M3PRO_TFLOPS: f32 = 7.4f32
+
+priv fn hiz_dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn hiz_norm3(v: [f32; 3]) -> [f32; 3] {
+    let l = std.f32.sqrt(hiz_dot3(v, v))
+    if l <= 1.0e-7f32 || !std.f32.is_finite(l) { return [0.0f32, 0.0f32, 1.0f32] }
+    let inv = 1.0f32 / l
+    [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+/// Build the full Hi-Z mip chain plan from `(width, height)` down to `1x1` with
+/// zero heap allocations, marking odd-dimension levels for conservative 3x3 reduction.
+pub fn HiZPyramidPlan.build(width: u32, height: u32) -> HiZPyramidPlan {
+    let w0 = if width == 0u32 { 1u32 } else { width }
+    let h0 = if height == 0u32 { 1u32 } else { height }
+    let mips: [HiZMipLevelDesc; 14] = [HiZMipLevelDesc {}; 14]
+    let offsets: [u32; 14] = [0u32; 14]
+
+    let cur_w = w0
+    let cur_h = h0
+    let total_texels: u64 = 0u64
+    let count: u32 = 0u32
+
+    while count < HIZ_PYRAMID_MAX_MIPS {
+        let idx = count.to_u64()
+        offsets[idx] = total_texels.to_u32()
+        let prev_w = if count == 0u32 { w0 } else { mips[idx - 1u64].dst_width }
+        let prev_h = if count == 0u32 { h0 } else { mips[idx - 1u64].dst_height }
+        let odd_mask = if count == 0u32 {
+            0u32
+        } else {
+            (if prev_w > 1u32 && (prev_w & 1u32) != 0u32 { HIZ_ODD_EDGE_X } else { 0u32 }) |
+                (if prev_h > 1u32 && (prev_h & 1u32) != 0u32 { HIZ_ODD_EDGE_Y } else { 0u32 })
+        }
+        mips[idx] = HiZMipLevelDesc {
+            mip_index: count,
+            src_width: prev_w,
+            src_height: prev_h,
+            dst_width: cur_w,
+            dst_height: cur_h,
+            dispatch_x: (cur_w + 7u32) / 8u32,
+            dispatch_y: (cur_h + 7u32) / 8u32,
+            odd_edge_mask: odd_mask,
+        }
+        total_texels += cur_w.to_u64() * cur_h.to_u64()
+        count += 1u32
+        if cur_w == 1u32 && cur_h == 1u32 { break }
+        cur_w = if cur_w > 1u32 { cur_w >> 1u32 } else { 1u32 }
+        cur_h = if cur_h > 1u32 { cur_h >> 1u32 } else { 1u32 }
+    }
+
+    HiZPyramidPlan {
+        base_width: w0,
+        base_height: h0,
+        mip_count: count,
+        mips,
+        mip_offsets: offsets,
+        total_texels,
+        total_bytes: total_texels * 4u64,
+    }
+}
+
+/// Conservative Reversed-Z min-depth reduction of one Hi-Z mip level into `dst`
+/// (0 heap allocs). Uses `2x2` taps on even dimensions and conservative `3x3`
+/// taps on odd source dimensions so ZERO edge/seam pixels are ever dropped!
+pub fn hiz_reduce_level_reversed_z(
+    src: [f32],
+    src_offset: u64,
+    src_w: u32,
+    src_h: u32,
+    mut dst: Vec<f32>,
+    dst_offset: u64,
+    dst_w: u32,
+    dst_h: u32,
+) -> () {
+    let tap_w: u32 = if src_w > 1u32 && (src_w & 1u32) != 0u32 { 3u32 } else { 2u32 }
+    let tap_h: u32 = if src_h > 1u32 && (src_h & 1u32) != 0u32 { 3u32 } else { 2u32 }
+    let max_sx = src_w - 1u32
+    let max_sy = src_h - 1u32
+    let sw64 = src_w.to_u64()
+    let dw64 = dst_w.to_u64()
+
+    for dy in 0u32..dst_h {
+        let sy_base = dy * 2u32
+        let dst_row = dst_offset + dy.to_u64() * dw64
+        for dx in 0u32..dst_w {
+            let sx_base = dx * 2u32
+            let min_z: f32 = 1.0f32
+            for oy in 0u32..tap_h {
+                let sy = if sy_base + oy > max_sy { max_sy } else { sy_base + oy }
+                let src_row = src_offset + sy.to_u64() * sw64
+                for ox in 0u32..tap_w {
+                    let sx = if sx_base + ox > max_sx { max_sx } else { sx_base + ox }
+                    let z = src[src_row + sx.to_u64()]
+                    if z < min_z { min_z = z }
+                }
+            }
+            dst[dst_row + dx.to_u64()] = min_z
+        }
+    }
+}
+
+/// Build every coarser mip level `1..mip_count` in place inside `pyramid_buf`
+/// (mip 0 already populated in `pyramid_buf[0..w*h]`, strictly 0 heap allocs!).
+pub fn hiz_build_pyramid_in_place(plan: HiZPyramidPlan, mut pyramid_buf: Vec<f32>) -> () {
+    for m in 1u32..plan.mip_count {
+        let desc = plan.mips[m.to_u64()]
+        let src_off = plan.mip_offsets[(m - 1u32).to_u64()].to_u64()
+        let dst_off = plan.mip_offsets[m.to_u64()].to_u64()
+        // Read via slice copy-free indexing over disjoint mip ranges inside `pyramid_buf`.
+        let tap_w: u32 = if (desc.odd_edge_mask & HIZ_ODD_EDGE_X) != 0u32 { 3u32 } else { 2u32 }
+        let tap_h: u32 = if (desc.odd_edge_mask & HIZ_ODD_EDGE_Y) != 0u32 { 3u32 } else { 2u32 }
+        let max_sx = desc.src_width - 1u32
+        let max_sy = desc.src_height - 1u32
+        let sw64 = desc.src_width.to_u64()
+        let dw64 = desc.dst_width.to_u64()
+        for dy in 0u32..desc.dst_height {
+            let sy_base = dy * 2u32
+            let dst_row = dst_off + dy.to_u64() * dw64
+            for dx in 0u32..desc.dst_width {
+                let sx_base = dx * 2u32
+                let min_z: f32 = 1.0f32
+                for oy in 0u32..tap_h {
+                    let sy = if sy_base + oy > max_sy { max_sy } else { sy_base + oy }
+                    let src_row = src_off + sy.to_u64() * sw64
+                    for ox in 0u32..tap_w {
+                        let sx = if sx_base + ox > max_sx { max_sx } else { sx_base + ox }
+                        let z = pyramid_buf[src_row + sx.to_u64()]
+                        if z < min_z { min_z = z }
+                    }
+                }
+                pyramid_buf[dst_row + dx.to_u64()] = min_z
+            }
+        }
+    }
+}
+
+/// 1x-hoisted perspective camera basis and 6 normalized frustum planes kept
+/// strictly outside per-meshlet culling loops.
+pub struct HiZCullCamera {
+    pub position: [f32; 3]
+    pub right: [f32; 3]
+    pub up: [f32; 3]
+    pub forward: [f32; 3]
+    pub near_plane: f32
+    pub far_plane: f32
+    pub proj_x: f32
+    pub proj_y: f32
+    pub frustum_planes: [[f32; 4]; 6]
+}
+
+priv fn hiz_make_plane(normal: [f32; 3], point_on_plane: [f32; 3]) -> [f32; 4] {
+    let n = hiz_norm3(normal)
+    [n[0], n[1], n[2], -hiz_dot3(n, point_on_plane)]
+}
+
+/// Construct a perspective `HiZCullCamera` hoisting all 6 inward-pointing
+/// frustum planes and `(proj_x, proj_y)` projection scales 1x per frame.
+pub fn HiZCullCamera.perspective(
+    position: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    forward: [f32; 3],
+    fov_y_rad: f32,
+    aspect: f32,
+    near_plane: f32,
+    far_plane: f32,
+) -> HiZCullCamera {
+    let r = hiz_norm3(right)
+    let u = hiz_norm3(up)
+    let f = hiz_norm3(forward)
+    let near = std.f32.max(near_plane, 0.05f32)
+    let far = std.f32.max(far_plane, near + 1.0f32)
+    let tan_half_y = std.f32.tan(std.f32.clamp(fov_y_rad * 0.5f32, 0.05f32, 1.5f32))
+    let proj_y = 1.0f32 / tan_half_y
+    let proj_x = proj_y / std.f32.max(aspect, 0.1f32)
+
+    let near_pt: [f32; 3] = [
+        position[0] + f[0] * near,
+        position[1] + f[1] * near,
+        position[2] + f[2] * near,
+    ]
+    let far_pt: [f32; 3] = [
+        position[0] + f[0] * far,
+        position[1] + f[1] * far,
+        position[2] + f[2] * far,
+    ]
+    // Left/Right/Bottom/Top planes pass through `position` with inward unit normals.
+    let left_n: [f32; 3] = [
+        f[0] + r[0] * proj_x,
+        f[1] + r[1] * proj_x,
+        f[2] + r[2] * proj_x,
+    ]
+    let right_n: [f32; 3] = [
+        f[0] - r[0] * proj_x,
+        f[1] - r[1] * proj_x,
+        f[2] - r[2] * proj_x,
+    ]
+    let bottom_n: [f32; 3] = [
+        f[0] + u[0] * proj_y,
+        f[1] + u[1] * proj_y,
+        f[2] + u[2] * proj_y,
+    ]
+    let top_n: [f32; 3] = [
+        f[0] - u[0] * proj_y,
+        f[1] - u[1] * proj_y,
+        f[2] - u[2] * proj_y,
+    ]
+
+    HiZCullCamera {
+        position,
+        right: r,
+        up: u,
+        forward: f,
+        near_plane: near,
+        far_plane: far,
+        proj_x,
+        proj_y,
+        frustum_planes: [
+            hiz_make_plane(left_n, position),
+            hiz_make_plane(right_n, position),
+            hiz_make_plane(bottom_n, position),
+            hiz_make_plane(top_n, position),
+            hiz_make_plane(f, near_pt),
+            hiz_make_plane([-f[0], -f[1], -f[2]], far_pt),
+        ],
+    }
+}
+
+/// 6-plane frustum sphere visibility test (`true` if sphere intersects frustum).
+pub fn hiz_frustum_sphere_visible(cam: HiZCullCamera, center: [f32; 3], radius: f32) -> bool {
+    for p in 0u64..6u64 {
+        let pl = cam.frustum_planes[p]
+        let signed_dist = pl[0] * center[0] + pl[1] * center[1] + pl[2] * center[2] + pl[3]
+        if signed_dist < -radius { return false }
+    }
+    true
+}
+
+/// Aaltonen (2015) / `meshoptimizer` perspective backface normal-cone visibility test.
+/// Returns `false` only when all triangles in the meshlet strictly face away from camera.
+pub fn hiz_normal_cone_visible(cam_pos: [f32; 3], bounds: MeshletCullBounds) -> bool {
+    if (bounds.flags() & HIZ_MESHLET_FLAG_DOUBLE_SIDED) != 0u32 { return true }
+    let cone = hiz_unpack_normal_cone(bounds.cone_axis_cutoff_snorm8)
+    let cutoff = cone[3]
+    if cutoff >= 0.99f32 { return true }
+    let rel: [f32; 3] = [
+        bounds.cone_apex[0] - cam_pos[0],
+        bounds.cone_apex[1] - cam_pos[1],
+        bounds.cone_apex[2] - cam_pos[2],
+    ]
+    let len = std.f32.sqrt(hiz_dot3(rel, rel))
+    if len <= 1.0e-5f32 { return true }
+    let dot_val = (rel[0] * cone[0] + rel[1] * cone[1] + rel[2] * cone[2]) / len
+    dot_val < cutoff
+}
+
+/// Projected sphere screen UV AABB + conservative nearest Reversed-Z depth.
+@derive(Copy, Eq)
+pub struct HiZProjectedBounds {
+    pub uv_min: [f32; 2]
+    pub uv_max: [f32; 2]
+    pub nearest_reversed_z: f32
+    pub crosses_near: bool
+}
+
+/// Mara & McGuire (JCGT 2013) exact closed-form 2D tangent projection of a 3D
+/// bounding sphere into screen UV `[0, 1]^2` + conservative nearest Reversed-Z depth.
+pub fn hiz_project_sphere(cam: HiZCullCamera, center: [f32; 3], radius: f32) -> HiZProjectedBounds {
+    let rel: [f32; 3] = [
+        center[0] - cam.position[0],
+        center[1] - cam.position[1],
+        center[2] - cam.position[2],
+    ]
+    let cx = hiz_dot3(rel, cam.right)
+    let cy = hiz_dot3(rel, cam.up)
+    let cz = hiz_dot3(rel, cam.forward)
+    if cz - radius <= cam.near_plane {
+        return HiZProjectedBounds {
+            uv_min: [0.0f32, 0.0f32],
+            uv_max: [1.0f32, 1.0f32],
+            nearest_reversed_z: 1.0f32,
+            crosses_near: true,
+        }
+    }
+
+    let r2 = radius * radius
+    let dx2 = cx * cx + cz * cz - r2
+    let min_ndc_x: f32 = -1.0f32
+    let max_ndc_x: f32 = 1.0f32
+    if dx2 > 1.0e-6f32 {
+        let tx = std.f32.sqrt(dx2)
+        let lz_x = cz * tx + cx * radius
+        let rz_x = cz * tx - cx * radius
+        if lz_x > 1.0e-5f32 {
+            min_ndc_x = std.f32.clamp(((cx * tx - cz * radius) / lz_x) * cam.proj_x, -1.0f32, 1.0f32)
+        }
+        if rz_x > 1.0e-5f32 {
+            max_ndc_x = std.f32.clamp(((cx * tx + cz * radius) / rz_x) * cam.proj_x, -1.0f32, 1.0f32)
+        }
+    }
+
+    let dy2 = cy * cy + cz * cz - r2
+    let min_ndc_y: f32 = -1.0f32
+    let max_ndc_y: f32 = 1.0f32
+    if dy2 > 1.0e-6f32 {
+        let ty = std.f32.sqrt(dy2)
+        let lz_y = cz * ty + cy * radius
+        let rz_y = cz * ty - cy * radius
+        if lz_y > 1.0e-5f32 {
+            min_ndc_y = std.f32.clamp(((cy * ty - cz * radius) / lz_y) * cam.proj_y, -1.0f32, 1.0f32)
+        }
+        if rz_y > 1.0e-5f32 {
+            max_ndc_y = std.f32.clamp(((cy * ty + cz * radius) / rz_y) * cam.proj_y, -1.0f32, 1.0f32)
+        }
+    }
+
+    let u0 = std.f32.clamp(min_ndc_x * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+    let u1 = std.f32.clamp(max_ndc_x * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+    let v0 = std.f32.clamp(0.5f32 - max_ndc_y * 0.5f32, 0.0f32, 1.0f32)
+    let v1 = std.f32.clamp(0.5f32 - min_ndc_y * 0.5f32, 0.0f32, 1.0f32)
+    HiZProjectedBounds {
+        uv_min: [u0, v0],
+        uv_max: [u1, v1],
+        nearest_reversed_z: cam.near_plane / std.f32.max(cz - radius, cam.near_plane),
+        crosses_near: false,
+    }
+}
+
+/// Conservative 4-tap Reversed-Z Hi-Z visibility test (`true` = visible, `false` = occluded).
+pub fn hiz_test_bounds_visible(
+    proj: HiZProjectedBounds,
+    plan: HiZPyramidPlan,
+    pyramid_buf: [f32],
+    depth_bias: f32,
+) -> bool {
+    if proj.crosses_near { return true }
+    let px_w = (proj.uv_max[0] - proj.uv_min[0]) * plan.base_width.to_f32()
+    let px_h = (proj.uv_max[1] - proj.uv_min[1]) * plan.base_height.to_f32()
+    let max_dim = std.f32.max(px_w, px_h)
+    let mip_f = if max_dim <= 1.0f32 { 0.0f32 } else { std.f32.ceil(std.f32.log2(max_dim)) }
+    let max_mip = plan.mip_count - 1u32
+    let mip = std.f32.clamp(mip_f, 0.0f32, max_mip.to_f32()).to_u32()
+
+    let desc = plan.mips[mip.to_u64()]
+    let base_off = plan.mip_offsets[mip.to_u64()].to_u64()
+    let mw = desc.dst_width
+    let mh = desc.dst_height
+    let mwf = mw.to_f32()
+    let mhf = mh.to_f32()
+    let x0 = std.f32.clamp(std.f32.floor(proj.uv_min[0] * mwf), 0.0f32, (mw - 1u32).to_f32()).to_u32()
+    let x1 = std.f32.clamp(std.f32.floor(proj.uv_max[0] * mwf), 0.0f32, (mw - 1u32).to_f32()).to_u32()
+    let y0 = std.f32.clamp(std.f32.floor(proj.uv_min[1] * mhf), 0.0f32, (mh - 1u32).to_f32()).to_u32()
+    let y1 = std.f32.clamp(std.f32.floor(proj.uv_max[1] * mhf), 0.0f32, (mh - 1u32).to_f32()).to_u32()
+
+    let mw64 = mw.to_u64()
+    let z00 = pyramid_buf[base_off + y0.to_u64() * mw64 + x0.to_u64()]
+    let z10 = pyramid_buf[base_off + y0.to_u64() * mw64 + x1.to_u64()]
+    let z01 = pyramid_buf[base_off + y1.to_u64() * mw64 + x0.to_u64()]
+    let z11 = pyramid_buf[base_off + y1.to_u64() * mw64 + x1.to_u64()]
+    let min_occluder_z = std.f32.min(std.f32.min(z00, z10), std.f32.min(z01, z11))
+    // Reversed-Z: closer = larger depth; occluded only if nearest point is strictly farther than min occluder.
+    !(proj.nearest_reversed_z < min_occluder_z - depth_bias)
+}
+
+/// Pre-allocated frame-reusable Two-Pass Hi-Z GPU-Driven Meshlet Cull batcher
+/// enforcing strictly zero steady-state heap allocations across both passes.
+pub struct HiZCullBatch {
+    pub pyramid: HiZPyramidPlan
+    pub uniforms: HiZCullUniforms
+    pub meshlets: Vec<MeshletCullBounds>
+    pub pass1_draws: Vec<IndirectDrawCommand>
+    pub disoccluded_candidates: Vec<u32>
+    pub pass2_draws: Vec<IndirectDrawCommand>
+    pub last_stats: HiZCullStats
+}
+
+pub fn HiZCullBatch.with_capacity(
+    hiz_width: u32,
+    hiz_height: u32,
+    max_meshlets: u64,
+) -> HiZCullBatch {
+    let pyr = HiZPyramidPlan.build(hiz_width, hiz_height)
+    HiZCullBatch {
+        pyramid: pyr,
+        uniforms: HiZCullUniforms {
+            camera_pos: [0.0f32, 0.0f32, 0.0f32],
+            near_plane: 0.1f32,
+            proj_xy_scale: [1.0f32, 1.0f32],
+            hiz_width: pyr.base_width,
+            hiz_height: pyr.base_height,
+            hiz_mip_count: pyr.mip_count,
+            meshlet_count: 0u32,
+            lod_error_threshold_px: 1.0f32,
+            depth_bias: 1.0e-5f32,
+            pass_kind: 0u32,
+            flags: HIZ_CULL_FLAGS_ALL,
+            max_indirect_draws: max_meshlets.to_u32(),
+            frame_index: 0u32,
+        },
+        meshlets: Vec.with_capacity<MeshletCullBounds>(max_meshlets),
+        pass1_draws: Vec.with_capacity<IndirectDrawCommand>(max_meshlets),
+        disoccluded_candidates: Vec.with_capacity<u32>(max_meshlets),
+        pass2_draws: Vec.with_capacity<IndirectDrawCommand>(max_meshlets),
+        last_stats: HiZCullStats {
+            total_meshlets: 0u32,
+            frustum_culled: 0u32,
+            cone_culled: 0u32,
+            pass1_visible: 0u32,
+            pass1_occluded_candidates: 0u32,
+            pass2_disoccluded_visible: 0u32,
+            final_occluded: 0u32,
+            total_emitted_draws: 0u32,
+        },
+    }
+}
+
+pub fn HiZCullBatch.begin_frame(
+    mut batch: HiZCullBatch,
+    cam: HiZCullCamera,
+    frame_index: u32,
+    flags: u32 = HIZ_CULL_FLAGS_ALL,
+) -> () {
+    batch.meshlets.clear()
+    batch.pass1_draws.clear()
+    batch.disoccluded_candidates.clear()
+    batch.pass2_draws.clear()
+    batch.uniforms.camera_pos = cam.position
+    batch.uniforms.near_plane = cam.near_plane
+    batch.uniforms.proj_xy_scale = [cam.proj_x, cam.proj_y]
+    batch.uniforms.flags = flags
+    batch.uniforms.frame_index = frame_index
+    batch.uniforms.pass_kind = HiZCullPassKind.EarlyPreviousHiZ.code()
+}
+
+pub fn HiZCullBatch.push_meshlet(mut batch: HiZCullBatch, bounds: MeshletCullBounds) -> bool {
+    if !std.f32.is_finite(bounds.sphere_radius) || bounds.index_count == 0u32 { return false }
+    batch.meshlets.push(bounds)
+    true
+}
+
+priv fn hiz_make_indirect_cmd(b: MeshletCullBounds, pass_flag: u32) -> IndirectDrawCommand {
+    IndirectDrawCommand {
+        index_count: b.index_count,
+        instance_count: 1u32,
+        first_index: b.first_index,
+        vertex_offset: b.base_vertex,
+        first_instance: b.instance_id,
+        meshlet_id: b.meshlet_id,
+        instance_id: b.instance_id,
+        pass_flags: pass_flag,
+    }
+}
+
+/// Execute Two-Pass Hi-Z culling on CPU (0 heap allocs):
+///   - Pass 1 tests all meshlets (frustum -> backface cone -> previous Hi-Z);
+///     survivors enter `pass1_draws` and occluded ones enter `disoccluded_candidates`.
+///   - Pass 2 re-tests ONLY `disoccluded_candidates` against `current_hiz_pyramid`
+///     (built after rasterizing Pass 1 winners) and emits disoccluded survivors into `pass2_draws`.
+pub fn HiZCullBatch.execute_two_pass_cpu(
+    mut batch: HiZCullBatch,
+    cam: HiZCullCamera,
+    prev_hiz_pyramid: [f32],
+    curr_hiz_pyramid: [f32],
+) -> HiZCullStats {
+    batch.pass1_draws.clear()
+    batch.disoccluded_candidates.clear()
+    batch.pass2_draws.clear()
+
+    let n = batch.meshlets.len()
+    batch.uniforms.meshlet_count = n.to_u32()
+    let flags = batch.uniforms.flags
+    let bias = batch.uniforms.depth_bias
+    let frustum_culled: u32 = 0u32
+    let cone_culled: u32 = 0u32
+
+    // Pass 1: Frustum -> Normal Cone -> Previous Frame Hi-Z.
+    for i in 0u64..n {
+        let b = batch.meshlets[i]
+        let force_vis = (b.flags() & HIZ_MESHLET_FLAG_FORCE_VISIBLE) != 0u32
+        if !force_vis && (flags & HIZ_CULL_FLAG_FRUSTUM) != 0u32 {
+            if !hiz_frustum_sphere_visible(cam, b.sphere_center, b.sphere_radius) {
+                frustum_culled += 1u32
+                continue
+            }
+        }
+        if !force_vis && (flags & HIZ_CULL_FLAG_NORMAL_CONE) != 0u32 {
+            if !hiz_normal_cone_visible(cam.position, b) {
+                cone_culled += 1u32
+                continue
+            }
+        }
+        let pass1_vis = if force_vis || (flags & HIZ_CULL_FLAG_OCCLUSION) == 0u32 {
+            true
+        } else {
+            let proj = hiz_project_sphere(cam, b.sphere_center, b.sphere_radius)
+            hiz_test_bounds_visible(proj, batch.pyramid, prev_hiz_pyramid, bias)
+        }
+        if pass1_vis {
+            batch.pass1_draws.push(hiz_make_indirect_cmd(b, 1u32))
+        } else if (flags & HIZ_CULL_FLAG_TWO_PASS) != 0u32 {
+            batch.disoccluded_candidates.push(i.to_u32())
+        }
+    }
+
+    // Pass 2: Re-test ONLY disoccluded candidates against refreshed current-frame Hi-Z.
+    batch.uniforms.pass_kind = HiZCullPassKind.LateCurrentHiZ.code()
+    let cand_n = batch.disoccluded_candidates.len()
+    let final_occ: u32 = 0u32
+    for ci in 0u64..cand_n {
+        let midx = batch.disoccluded_candidates[ci].to_u64()
+        let b = batch.meshlets[midx]
+        let proj = hiz_project_sphere(cam, b.sphere_center, b.sphere_radius)
+        if hiz_test_bounds_visible(proj, batch.pyramid, curr_hiz_pyramid, bias) {
+            batch.pass2_draws.push(hiz_make_indirect_cmd(b, 2u32))
+        } else {
+            final_occ += 1u32
+        }
+    }
+
+    let p1_vis = batch.pass1_draws.len().to_u32()
+    let p2_vis = batch.pass2_draws.len().to_u32()
+    let stats = HiZCullStats {
+        total_meshlets: n.to_u32(),
+        frustum_culled,
+        cone_culled,
+        pass1_visible: p1_vis,
+        pass1_occluded_candidates: cand_n.to_u32(),
+        pass2_disoccluded_visible: p2_vis,
+        final_occluded: final_occ,
+        total_emitted_draws: p1_vis + p2_vis,
+    }
+    batch.last_stats = stats
+    stats
+}
+
+/// Exact hardware roofline budget for Hi-Z pyramid build + Two-Pass Meshlet Cull
+/// on RTX 4070 Ti (504 GB/s) and Apple M3 Pro (150 GB/s).
+pub fn hiz_cull_roofline_budget(
+    width: u32,
+    height: u32,
+    meshlet_count: u32,
+) -> HiZRooflineBudget {
+    let pyr = HiZPyramidPlan.build(width, height)
+    // Pyramid build: read mip0 + R/W all coarser mips (~2x total_bytes).
+    // Two-pass cull: read 64 B bounds + write ~50% 32 B indirect cmds + 4 Hi-Z taps (~16 B).
+    let pyr_bytes = pyr.total_bytes * 2u64
+    let cull_bytes = meshlet_count.to_u64() * (HIZ_MESHLET_BOUNDS_BYTES + HIZ_INDIRECT_DRAW_CMD_BYTES + 16u64)
+    let total_bytes = pyr_bytes + cull_bytes
+    let total_flops = pyr.total_texels * 6u64 + meshlet_count.to_u64() * 96u64
+
+    let gb = total_bytes.to_f32() / 1.0e9f32
+    let tflops = total_flops.to_f32() / 1.0e12f32
+    let rtx_bw = (gb / HIZ_RTX4070TI_BW_GBS) * 1000.0f32
+    let rtx_cmp = (tflops / HIZ_RTX4070TI_TFLOPS) * 1000.0f32
+    let m3_bw = (gb / HIZ_M3PRO_BW_GBS) * 1000.0f32
+    let m3_cmp = (tflops / HIZ_M3PRO_TFLOPS) * 1000.0f32
+
+    HiZRooflineBudget {
+        total_bytes_moved: total_bytes,
+        total_flops,
+        rtx4070ti_bw_ms: rtx_bw,
+        rtx4070ti_compute_ms: rtx_cmp,
+        rtx4070ti_bound_ms: std.f32.max(rtx_bw, rtx_cmp),
+        m3pro_bw_ms: m3_bw,
+        m3pro_compute_ms: m3_cmp,
+        m3pro_bound_ms: std.f32.max(m3_bw, m3_cmp),
+        arithmetic_intensity: total_flops.to_f32() / std.f32.max(total_bytes.to_f32(), 1.0f32),
+        meshlets_tested: meshlet_count,
+    }
+}

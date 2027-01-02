@@ -1,0 +1,447 @@
+/// Complete Two-Pass Hi-Z GPU-Driven Meshlet Occlusion Culling compute shader
+/// suites (Aaltonen, ACM SIGGRAPH 2015) in HLSL SM 6.6 and Metal 3.1 MSL:
+///   1. `cs_hiz_downsample_reversed_z`: Reversed-Z min-depth reduction with
+///      conservative 3x3 odd-dimension edge reduction (ZERO dropped edge pixels).
+///   2. `cs_hiz_cull_pass1`: Frustum 6-plane + backface normal-cone + previous
+///      frame Hi-Z cull emitting Pass 1 indirect draws + disoccluded candidates.
+///   3. `cs_hiz_cull_pass2`: Re-tests ONLY disoccluded candidates against the
+///      refreshed current-frame Hi-Z -> atomic indirect draw args buffer.
+namespace floki_gpu
+
+pub const HIZ_ENTRY_DOWNSAMPLE_CS: str = "cs_hiz_downsample_reversed_z"
+pub const HIZ_ENTRY_CULL_PASS1_CS: str = "cs_hiz_cull_pass1"
+pub const HIZ_ENTRY_CULL_PASS2_CS: str = "cs_hiz_cull_pass2"
+
+/// Complete HLSL SM 6.6 Two-Pass Hi-Z pyramid & meshlet occlusion cull suite.
+pub fn gpu_hiz_cull_hlsl_source() -> str {
+    """
+// Floki GpuWorld Two-Pass Hi-Z GPU-Driven Meshlet Occlusion Culling (HLSL SM 6.6, Aaltonen 2015)
+struct MeshletCullBounds {
+    float3 sphere_center;
+    float sphere_radius;
+    float3 cone_apex;
+    uint cone_axis_cutoff_snorm8;
+    uint instance_id;
+    uint meshlet_id;
+    uint index_count;
+    uint first_index;
+    int base_vertex;
+    float lod_error;
+    uint material_flags;
+    float lod_parent_error;
+};
+
+struct IndirectDrawCommand {
+    uint index_count;
+    uint instance_count;
+    uint first_index;
+    int vertex_offset;
+    uint first_instance;
+    uint meshlet_id;
+    uint instance_id;
+    uint pass_flags;
+};
+
+struct HiZCullUniforms {
+    float3 camera_pos;
+    float near_plane;
+    float2 proj_xy_scale;
+    uint hiz_width;
+    uint hiz_height;
+    uint hiz_mip_count;
+    uint meshlet_count;
+    float lod_error_threshold_px;
+    float depth_bias;
+    uint pass_kind;
+    uint flags;
+    uint max_indirect_draws;
+    uint frame_index;
+};
+
+struct HiZCameraCB {
+    float4 frustum_planes[6];
+    float4 cam_right;
+    float4 cam_up;
+    float4 cam_forward;
+};
+
+struct HiZDownsampleCB {
+    uint src_width;
+    uint src_height;
+    uint dst_width;
+    uint dst_height;
+    uint odd_edge_mask;
+    uint3 pad0;
+};
+
+cbuffer HiZCullCB : register(b0) { HiZCullUniforms gHiZ; };
+cbuffer HiZCamCB : register(b1) { HiZCameraCB gHiZCam; };
+cbuffer HiZDownCB : register(b2) { HiZDownsampleCB gDown; };
+
+Texture2D<float> gSrcHiZ : register(t0);
+RWTexture2D<float> gDstHiZ : register(u0);
+
+StructuredBuffer<MeshletCullBounds> gMeshlets : register(t1);
+Texture2D<float> gHiZPyramid : register(t2);
+RWStructuredBuffer<IndirectDrawCommand> gIndirectDraws : register(u1);
+RWStructuredBuffer<uint> gDrawCount : register(u2);
+RWStructuredBuffer<uint> gCandidates : register(u3);
+RWStructuredBuffer<uint> gCandidateCount : register(u4);
+StructuredBuffer<uint> gCandidatesSrv : register(t3);
+StructuredBuffer<uint> gCandidateCountSrv : register(t4);
+
+float hiz_unpack_s8(uint b) {
+    int s = int(b & 0xffu);
+    if (s >= 128) s -= 256;
+    return clamp(float(s) / 127.0f, -1.0f, 1.0f);
+}
+
+float4 hiz_unpack_cone(uint p) {
+    return float4(hiz_unpack_s8(p), hiz_unpack_s8(p >> 8u), hiz_unpack_s8(p >> 16u), hiz_unpack_s8(p >> 24u));
+}
+
+[numthreads(8, 8, 1)]
+void cs_hiz_downsample_reversed_z(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= gDown.dst_width || tid.y >= gDown.dst_height) return;
+    uint tap_w = ((gDown.odd_edge_mask & 1u) != 0u) ? 3u : 2u;
+    uint tap_h = ((gDown.odd_edge_mask & 2u) != 0u) ? 3u : 2u;
+    uint max_x = gDown.src_width - 1u;
+    uint max_y = gDown.src_height - 1u;
+    uint2 base = tid.xy * 2u;
+    float min_z = 1.0f;
+    for (uint oy = 0u; oy < tap_h; ++oy) {
+        uint sy = min(base.y + oy, max_y);
+        for (uint ox = 0u; ox < tap_w; ++ox) {
+            uint sx = min(base.x + ox, max_x);
+            min_z = min(min_z, gSrcHiZ.Load(int3(int(sx), int(sy), 0)));
+        }
+    }
+    gDstHiZ[tid.xy] = min_z;
+}
+
+bool hiz_frustum_visible(float3 center, float radius) {
+    [unroll]
+    for (uint i = 0u; i < 6u; ++i) {
+        float4 pl = gHiZCam.frustum_planes[i];
+        if (dot(pl.xyz, center) + pl.w < -radius) return false;
+    }
+    return true;
+}
+
+bool hiz_cone_visible(MeshletCullBounds b) {
+    if (((b.material_flags >> 16u) & 1u) != 0u) return true;
+    float4 cone = hiz_unpack_cone(b.cone_axis_cutoff_snorm8);
+    if (cone.w >= 0.99f) return true;
+    float3 rel = b.cone_apex - gHiZ.camera_pos;
+    float len = length(rel);
+    if (len <= 1e-5f) return true;
+    return dot(rel / len, cone.xyz) < cone.w;
+}
+
+bool hiz_occlusion_visible(float3 center, float radius) {
+    float3 rel = center - gHiZ.camera_pos;
+    float cx = dot(rel, gHiZCam.cam_right.xyz);
+    float cy = dot(rel, gHiZCam.cam_up.xyz);
+    float cz = dot(rel, gHiZCam.cam_forward.xyz);
+    if (cz - radius <= gHiZ.near_plane) return true;
+
+    float r2 = radius * radius;
+    float min_nx = -1.0f, max_nx = 1.0f;
+    float dx2 = cx * cx + cz * cz - r2;
+    if (dx2 > 1e-6f) {
+        float tx = sqrt(dx2);
+        float lz = cz * tx + cx * radius;
+        float rz = cz * tx - cx * radius;
+        if (lz > 1e-5f) min_nx = clamp(((cx * tx - cz * radius) / lz) * gHiZ.proj_xy_scale.x, -1.0f, 1.0f);
+        if (rz > 1e-5f) max_nx = clamp(((cx * tx + cz * radius) / rz) * gHiZ.proj_xy_scale.x, -1.0f, 1.0f);
+    }
+    float min_ny = -1.0f, max_ny = 1.0f;
+    float dy2 = cy * cy + cz * cz - r2;
+    if (dy2 > 1e-6f) {
+        float ty = sqrt(dy2);
+        float lz = cz * ty + cy * radius;
+        float rz = cz * ty - cy * radius;
+        if (lz > 1e-5f) min_ny = clamp(((cy * ty - cz * radius) / lz) * gHiZ.proj_xy_scale.y, -1.0f, 1.0f);
+        if (rz > 1e-5f) max_ny = clamp(((cy * ty + cz * radius) / rz) * gHiZ.proj_xy_scale.y, -1.0f, 1.0f);
+    }
+
+    float2 uv_min = float2(saturate(min_nx * 0.5f + 0.5f), saturate(0.5f - max_ny * 0.5f));
+    float2 uv_max = float2(saturate(max_nx * 0.5f + 0.5f), saturate(0.5f - min_ny * 0.5f));
+    float max_px = max((uv_max.x - uv_min.x) * float(gHiZ.hiz_width), (uv_max.y - uv_min.y) * float(gHiZ.hiz_height));
+    uint mip = clamp((max_px <= 1.0f) ? 0u : uint(ceil(log2(max_px))), 0u, gHiZ.hiz_mip_count - 1u);
+    uint mw = max(1u, gHiZ.hiz_width >> mip);
+    uint mh = max(1u, gHiZ.hiz_height >> mip);
+    uint x0 = min(uint(floor(uv_min.x * float(mw))), mw - 1u);
+    uint x1 = min(uint(floor(uv_max.x * float(mw))), mw - 1u);
+    uint y0 = min(uint(floor(uv_min.y * float(mh))), mh - 1u);
+    uint y1 = min(uint(floor(uv_max.y * float(mh))), mh - 1u);
+
+    float z00 = gHiZPyramid.Load(int3(int(x0), int(y0), int(mip)));
+    float z10 = gHiZPyramid.Load(int3(int(x1), int(y0), int(mip)));
+    float z01 = gHiZPyramid.Load(int3(int(x0), int(y1), int(mip)));
+    float z11 = gHiZPyramid.Load(int3(int(x1), int(y1), int(mip)));
+    float min_occ_z = min(min(z00, z10), min(z01, z11));
+    float nearest_z = gHiZ.near_plane / max(cz - radius, gHiZ.near_plane);
+    return !(nearest_z < min_occ_z - gHiZ.depth_bias);
+}
+
+IndirectDrawCommand hiz_make_cmd(MeshletCullBounds b, uint pass_flag) {
+    IndirectDrawCommand c;
+    c.index_count = b.index_count;
+    c.instance_count = 1u;
+    c.first_index = b.first_index;
+    c.vertex_offset = b.base_vertex;
+    c.first_instance = b.instance_id;
+    c.meshlet_id = b.meshlet_id;
+    c.instance_id = b.instance_id;
+    c.pass_flags = pass_flag;
+    return c;
+}
+
+[numthreads(64, 1, 1)]
+void cs_hiz_cull_pass1(uint3 tid : SV_DispatchThreadID) {
+    uint idx = tid.x;
+    if (idx >= gHiZ.meshlet_count) return;
+    MeshletCullBounds b = gMeshlets[idx];
+    bool force_vis = (((b.material_flags >> 16u) & 2u) != 0u);
+    if (!force_vis && (gHiZ.flags & 1u) != 0u && !hiz_frustum_visible(b.sphere_center, b.sphere_radius)) return;
+    if (!force_vis && (gHiZ.flags & 2u) != 0u && !hiz_cone_visible(b)) return;
+    bool vis = force_vis || ((gHiZ.flags & 4u) == 0u) || hiz_occlusion_visible(b.sphere_center, b.sphere_radius);
+    if (vis) {
+        uint slot;
+        InterlockedAdd(gDrawCount[0], 1u, slot);
+        if (slot < gHiZ.max_indirect_draws) gIndirectDraws[slot] = hiz_make_cmd(b, 1u);
+    } else if ((gHiZ.flags & 8u) != 0u) {
+        uint cslot;
+        InterlockedAdd(gCandidateCount[0], 1u, cslot);
+        if (cslot < gHiZ.max_indirect_draws) gCandidates[cslot] = idx;
+    }
+}
+
+[numthreads(64, 1, 1)]
+void cs_hiz_cull_pass2(uint3 tid : SV_DispatchThreadID) {
+    uint cidx = tid.x;
+    if (cidx >= gCandidateCountSrv[0]) return;
+    uint midx = gCandidatesSrv[cidx];
+    MeshletCullBounds b = gMeshlets[midx];
+    if (hiz_occlusion_visible(b.sphere_center, b.sphere_radius)) {
+        uint slot;
+        InterlockedAdd(gDrawCount[0], 1u, slot);
+        if (slot < gHiZ.max_indirect_draws) gIndirectDraws[slot] = hiz_make_cmd(b, 2u);
+    }
+}
+"""
+}
+
+/// Complete Metal 3.1 MSL Two-Pass Hi-Z pyramid & meshlet occlusion cull suite
+/// with `static_assert` ABI parity proofs.
+pub fn gpu_hiz_cull_metal_source() -> str {
+    """
+#include <metal_stdlib>
+using namespace metal;
+
+struct MeshletCullBounds {
+    packed_float3 sphere_center;
+    float sphere_radius;
+    packed_float3 cone_apex;
+    uint cone_axis_cutoff_snorm8;
+    uint instance_id;
+    uint meshlet_id;
+    uint index_count;
+    uint first_index;
+    int base_vertex;
+    float lod_error;
+    uint material_flags;
+    float lod_parent_error;
+};
+static_assert(sizeof(MeshletCullBounds) == 64, "MeshletCullBounds must be 64 B");
+
+struct IndirectDrawCommand {
+    uint index_count;
+    uint instance_count;
+    uint first_index;
+    int vertex_offset;
+    uint first_instance;
+    uint meshlet_id;
+    uint instance_id;
+    uint pass_flags;
+};
+static_assert(sizeof(IndirectDrawCommand) == 32, "IndirectDrawCommand must be 32 B");
+
+struct HiZCullUniforms {
+    packed_float3 camera_pos;
+    float near_plane;
+    float2 proj_xy_scale;
+    uint hiz_width;
+    uint hiz_height;
+    uint hiz_mip_count;
+    uint meshlet_count;
+    float lod_error_threshold_px;
+    float depth_bias;
+    uint pass_kind;
+    uint flags;
+    uint max_indirect_draws;
+    uint frame_index;
+};
+static_assert(sizeof(HiZCullUniforms) == 64, "HiZCullUniforms must be 64 B");
+
+struct HiZCameraCB {
+    float4 frustum_planes[6];
+    float4 cam_right;
+    float4 cam_up;
+    float4 cam_forward;
+};
+
+struct HiZDownsampleCB {
+    uint src_width;
+    uint src_height;
+    uint dst_width;
+    uint dst_height;
+    uint odd_edge_mask;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+inline float hiz_unpack_s8(uint b) {
+    int s = int(b & 0xffu);
+    if (s >= 128) s -= 256;
+    return clamp(float(s) / 127.0f, -1.0f, 1.0f);
+}
+
+kernel void cs_hiz_downsample_reversed_z(
+    uint2 tid [[thread_position_in_grid]],
+    constant HiZDownsampleCB& d [[buffer(0)]],
+    texture2d<float> src_hiz [[texture(0)]],
+    texture2d<float, access::write> dst_hiz [[texture(1)]]
+) {
+    if (tid.x >= d.dst_width || tid.y >= d.dst_height) return;
+    uint tap_w = ((d.odd_edge_mask & 1u) != 0u) ? 3u : 2u;
+    uint tap_h = ((d.odd_edge_mask & 2u) != 0u) ? 3u : 2u;
+    uint max_x = d.src_width - 1u;
+    uint max_y = d.src_height - 1u;
+    uint2 base = tid * 2u;
+    float min_z = 1.0f;
+    for (uint oy = 0u; oy < tap_h; ++oy) {
+        uint sy = min(base.y + oy, max_y);
+        for (uint ox = 0u; ox < tap_w; ++ox) {
+            uint sx = min(base.x + ox, max_x);
+            min_z = min(min_z, src_hiz.read(uint2(sx, sy)).x);
+        }
+    }
+    dst_hiz.write(float4(min_z, 0.0f, 0.0f, 0.0f), tid);
+}
+
+inline bool hiz_occlusion_visible(
+    float3 center,
+    float radius,
+    constant HiZCullUniforms& u,
+    constant HiZCameraCB& cam,
+    texture2d<float> hiz_tex
+) {
+    float3 rel = center - float3(u.camera_pos);
+    float cx = dot(rel, cam.cam_right.xyz);
+    float cy = dot(rel, cam.cam_up.xyz);
+    float cz = dot(rel, cam.cam_forward.xyz);
+    if (cz - radius <= u.near_plane) return true;
+    float r2 = radius * radius;
+    float min_nx = -1.0f, max_nx = 1.0f;
+    float dx2 = cx * cx + cz * cz - r2;
+    if (dx2 > 1e-6f) {
+        float tx = sqrt(dx2);
+        float lz = cz * tx + cx * radius;
+        float rz = cz * tx - cx * radius;
+        if (lz > 1e-5f) min_nx = clamp(((cx * tx - cz * radius) / lz) * u.proj_xy_scale.x, -1.0f, 1.0f);
+        if (rz > 1e-5f) max_nx = clamp(((cx * tx + cz * radius) / rz) * u.proj_xy_scale.x, -1.0f, 1.0f);
+    }
+    float min_ny = -1.0f, max_ny = 1.0f;
+    float dy2 = cy * cy + cz * cz - r2;
+    if (dy2 > 1e-6f) {
+        float ty = sqrt(dy2);
+        float lz = cz * ty + cy * radius;
+        float rz = cz * ty - cy * radius;
+        if (lz > 1e-5f) min_ny = clamp(((cy * ty - cz * radius) / lz) * u.proj_xy_scale.y, -1.0f, 1.0f);
+        if (rz > 1e-5f) max_ny = clamp(((cy * ty + cz * radius) / rz) * u.proj_xy_scale.y, -1.0f, 1.0f);
+    }
+    float2 umin = float2(saturate(min_nx * 0.5f + 0.5f), saturate(0.5f - max_ny * 0.5f));
+    float2 umax = float2(saturate(max_nx * 0.5f + 0.5f), saturate(0.5f - min_ny * 0.5f));
+    float max_px = max((umax.x - umin.x) * float(u.hiz_width), (umax.y - umin.y) * float(u.hiz_height));
+    uint mip = clamp((max_px <= 1.0f) ? 0u : uint(ceil(log2(max_px))), 0u, u.hiz_mip_count - 1u);
+    uint mw = max(1u, u.hiz_width >> mip);
+    uint mh = max(1u, u.hiz_height >> mip);
+    uint x0 = min(uint(floor(umin.x * float(mw))), mw - 1u);
+    uint x1 = min(uint(floor(umax.x * float(mw))), mw - 1u);
+    uint y0 = min(uint(floor(umin.y * float(mh))), mh - 1u);
+    uint y1 = min(uint(floor(umax.y * float(mh))), mh - 1u);
+    float z00 = hiz_tex.read(uint2(x0, y0), mip).x;
+    float z10 = hiz_tex.read(uint2(x1, y0), mip).x;
+    float z01 = hiz_tex.read(uint2(x0, y1), mip).x;
+    float z11 = hiz_tex.read(uint2(x1, y1), mip).x;
+    float min_occ_z = min(min(z00, z10), min(z01, z11));
+    float nearest_z = u.near_plane / max(cz - radius, u.near_plane);
+    return !(nearest_z < min_occ_z - u.depth_bias);
+}
+
+kernel void cs_hiz_cull_pass1(
+    uint idx [[thread_position_in_grid]],
+    constant HiZCullUniforms& u [[buffer(0)]],
+    constant HiZCameraCB& cam [[buffer(1)]],
+    device const MeshletCullBounds* meshlets [[buffer(2)]],
+    device IndirectDrawCommand* draws [[buffer(3)]],
+    device atomic_uint* draw_count [[buffer(4)]],
+    device uint* candidates [[buffer(5)]],
+    device atomic_uint* cand_count [[buffer(6)]],
+    texture2d<float> prev_hiz [[texture(0)]]
+) {
+    if (idx >= u.meshlet_count) return;
+    MeshletCullBounds b = meshlets[idx];
+    bool force_vis = (((b.material_flags >> 16u) & 2u) != 0u);
+    float3 sc = float3(b.sphere_center);
+    if (!force_vis && (u.flags & 1u) != 0u) {
+        for (uint i = 0u; i < 6u; ++i) {
+            if (dot(cam.frustum_planes[i].xyz, sc) + cam.frustum_planes[i].w < -b.sphere_radius) return;
+        }
+    }
+    if (!force_vis && (u.flags & 2u) != 0u && (((b.material_flags >> 16u) & 1u) == 0u)) {
+        float cut = hiz_unpack_s8(b.cone_axis_cutoff_snorm8 >> 24u);
+        if (cut < 0.99f) {
+            float3 axis = float3(hiz_unpack_s8(b.cone_axis_cutoff_snorm8), hiz_unpack_s8(b.cone_axis_cutoff_snorm8 >> 8u), hiz_unpack_s8(b.cone_axis_cutoff_snorm8 >> 16u));
+            float3 rel = float3(b.cone_apex) - float3(u.camera_pos);
+            float l = length(rel);
+            if (l > 1e-5f && dot(rel / l, axis) >= cut) return;
+        }
+    }
+    bool vis = force_vis || ((u.flags & 4u) == 0u) || hiz_occlusion_visible(sc, b.sphere_radius, u, cam, prev_hiz);
+    if (vis) {
+        uint slot = atomic_fetch_add_explicit(draw_count, 1u, memory_order_relaxed);
+        if (slot < u.max_indirect_draws) {
+            draws[slot] = IndirectDrawCommand { b.index_count, 1u, b.first_index, b.base_vertex, b.instance_id, b.meshlet_id, b.instance_id, 1u };
+        }
+    } else if ((u.flags & 8u) != 0u) {
+        uint cslot = atomic_fetch_add_explicit(cand_count, 1u, memory_order_relaxed);
+        if (cslot < u.max_indirect_draws) candidates[cslot] = idx;
+    }
+}
+
+kernel void cs_hiz_cull_pass2(
+    uint cidx [[thread_position_in_grid]],
+    constant HiZCullUniforms& u [[buffer(0)]],
+    constant HiZCameraCB& cam [[buffer(1)]],
+    device const MeshletCullBounds* meshlets [[buffer(2)]],
+    device const uint* candidates [[buffer(3)]],
+    device const uint* cand_count [[buffer(4)]],
+    device IndirectDrawCommand* draws [[buffer(5)]],
+    device atomic_uint* draw_count [[buffer(6)]],
+    texture2d<float> curr_hiz [[texture(0)]]
+) {
+    if (cidx >= cand_count[0]) return;
+    MeshletCullBounds b = meshlets[candidates[cidx]];
+    if (hiz_occlusion_visible(float3(b.sphere_center), b.sphere_radius, u, cam, curr_hiz)) {
+        uint slot = atomic_fetch_add_explicit(draw_count, 1u, memory_order_relaxed);
+        if (slot < u.max_indirect_draws) {
+            draws[slot] = IndirectDrawCommand { b.index_count, 1u, b.first_index, b.base_vertex, b.instance_id, b.meshlet_id, b.instance_id, 2u };
+        }
+    }
+}
+"""
+}

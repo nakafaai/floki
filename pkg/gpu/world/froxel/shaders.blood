@@ -1,0 +1,410 @@
+/// Complete Frostbite 3D Froxel Volumetrics (Hillaire, ACM SIGGRAPH 2015)
+/// compute and screen-space lookup shader suites in HLSL SM 6.6 and Metal 3.1 MSL:
+///   1. `cs_froxel_inject`: Light + shadow + local volume scattering/extinction
+///      injection with Henyey-Greenstein phase, Halton jitter, and temporal
+///      reprojection with 3x3x3 neighborhood clamping.
+///   2. `cs_froxel_raymarch`: Front-to-back analytical transmittance raymarch
+///      with exact zero-NaN limit at `sigma_t == 0`.
+///   3. `apply_froxel_volumetrics`: Screen-space trilinear lookup & HDR apply.
+namespace floki_gpu
+
+pub const FROXEL_ENTRY_INJECT_CS: str = "cs_froxel_inject"
+pub const FROXEL_ENTRY_RAYMARCH_CS: str = "cs_froxel_raymarch"
+pub const FROXEL_ENTRY_APPLY_HELPER: str = "apply_froxel_volumetrics"
+
+/// Complete HLSL SM 6.6 Frostbite 3D Froxel Volumetrics compute + apply suite.
+pub fn gpu_froxel_hlsl_source() -> str {
+    """
+// Floki GpuWorld Frostbite Frustum-Aligned 3D Froxel Volumetrics (HLSL SM 6.6, Hillaire 2015)
+struct FroxelGridUniforms {
+    uint3 grid_dims;
+    uint local_volume_count;
+    float3 inv_grid_dims;
+    float near_plane;
+    float far_plane;
+    float log_far_over_near;
+    float inv_log_far_over_near;
+    float temporal_blend;
+    float3 halton_jitter;
+    uint light_flags_packed;
+};
+
+struct FroxelCameraUniforms {
+    float4x4 inv_view_proj;
+    float4x4 prev_view_proj;
+    float3 camera_pos;
+    float base_extinction;
+    float3 ambient_scatter;
+    float height_fog_falloff;
+};
+
+struct LocalFogVolume {
+    float3 center;
+    float density;
+    float3 half_extents;
+    float extinction_scale;
+    float3 albedo_rgb;
+    float phase_g;
+    uint emissive_rg_f16;
+    uint emissive_b_falloff_f16;
+    uint shape_flags;
+    float height_falloff;
+};
+
+struct FroxelLightInput {
+    float3 pos_or_dir;
+    float range;
+    float3 color;
+    float intensity;
+    float3 spot_dir;
+    uint kind_cos_packed;
+};
+
+cbuffer FroxelCB : register(b0) {
+    FroxelGridUniforms gFroxel;
+    FroxelCameraUniforms gFroxelCam;
+};
+
+StructuredBuffer<LocalFogVolume> gFogVolumes : register(t0);
+StructuredBuffer<FroxelLightInput> gFroxelLights : register(t1);
+Texture3D<float4> gFroxelHistory : register(t2);
+Texture2D<float> gShadowAtlas : register(t3);
+Texture3D<float4> gFroxelInjectedTex : register(t4);
+Texture3D<float4> gFroxelIntegratedTex : register(t5);
+RWTexture3D<float4> gFroxelInjectOut : register(u0);
+RWTexture3D<float4> gFroxelIntegratedOut : register(u1);
+SamplerState gFroxelLinearClamp : register(s0);
+
+static const float FROXEL_FOUR_PI = 12.5663706144f;
+
+float froxel_slice_depth(float slice_f) {
+    float t = saturate(slice_f * gFroxel.inv_grid_dims.z);
+    return gFroxel.near_plane * exp(t * gFroxel.log_far_over_near);
+}
+
+float froxel_depth_to_slice(float linear_z) {
+    float z = clamp(linear_z, gFroxel.near_plane, gFroxel.far_plane);
+    return log(z / gFroxel.near_plane) * gFroxel.inv_log_far_over_near * float(gFroxel.grid_dims.z);
+}
+
+float froxel_henyey_greenstein(float cos_theta, float g) {
+    float gc = clamp(g, -0.95f, 0.95f);
+    float g2 = gc * gc;
+    float denom = max(1.0f + g2 - 2.0f * gc * clamp(cos_theta, -1.0f, 1.0f), 1e-4f);
+    return (1.0f - g2) / (FROXEL_FOUR_PI * denom * sqrt(denom));
+}
+
+float froxel_eval_local_density(LocalFogVolume v, float3 wp) {
+    float3 r = (wp - v.center) / max(v.half_extents, float3(0.05f, 0.05f, 0.05f));
+    uint shape = v.shape_flags & 0xfu;
+    float nd = (shape == 1u) ? length(r) : ((shape == 2u) ? max(length(r.xz), abs(r.y)) : max(abs(r.x), max(abs(r.y), abs(r.z))));
+    if (nd >= 1.0f) return 0.0f;
+    float edge = max(f16tof32(v.emissive_b_falloff_f16 >> 16u), 1e-4f);
+    float fade = (nd <= 1.0f - edge) ? 1.0f : smoothstep(0.0f, 1.0f, (1.0f - nd) / edge);
+    float hw = (v.height_falloff > 0.0f) ? exp(-saturate((r.y + 1.0f) * 0.5f) * v.height_falloff) : 1.0f;
+    return v.density * fade * hw;
+}
+
+float3 froxel_world_pos(float3 uvw, float linear_z) {
+    float2 ndc_xy = float2(uvw.x * 2.0f - 1.0f, 1.0f - uvw.y * 2.0f);
+    float4 far_h = mul(gFroxelCam.inv_view_proj, float4(ndc_xy, 0.0f, 1.0f));
+    float3 far_p = far_h.xyz / max(abs(far_h.w), 1e-6f);
+    float3 ray_d = normalize(far_p - gFroxelCam.camera_pos);
+    return gFroxelCam.camera_pos + ray_d * linear_z;
+}
+
+[numthreads(8, 8, 4)]
+void cs_froxel_inject(uint3 tid : SV_DispatchThreadID) {
+    if (any(tid >= gFroxel.grid_dims)) return;
+    float3 cell_f = float3(tid) + 0.5f + gFroxel.halton_jitter;
+    float3 uvw = saturate(cell_f * gFroxel.inv_grid_dims);
+    float lin_z = froxel_slice_depth(cell_f.z);
+    float3 wp = froxel_world_pos(uvw, lin_z);
+    float3 view_dir = normalize(wp - gFroxelCam.camera_pos);
+
+    float sigma_t = gFroxelCam.base_extinction * exp(-max(wp.y, 0.0f) * gFroxelCam.height_fog_falloff);
+    float3 albedo = float3(0.85f, 0.88f, 0.92f);
+    float phase_g = 0.55f;
+    float3 emissive = float3(0.0f, 0.0f, 0.0f);
+
+    for (uint vi = 0u; vi < gFroxel.local_volume_count; ++vi) {
+        LocalFogVolume v = gFogVolumes[vi];
+        float d = froxel_eval_local_density(v, wp);
+        if (d > 0.0f) {
+            float st = d * v.extinction_scale;
+            float w = st / max(sigma_t + st, 1e-5f);
+            albedo = lerp(albedo, v.albedo_rgb, w);
+            phase_g = lerp(phase_g, v.phase_g, w);
+            sigma_t += st;
+            emissive += float3(f16tof32(v.emissive_rg_f16 & 0xffffu), f16tof32(v.emissive_rg_f16 >> 16u), f16tof32(v.emissive_b_falloff_f16 & 0xffffu)) * d;
+        }
+    }
+
+    float3 in_scat = gFroxelCam.ambient_scatter * sigma_t + emissive;
+    uint light_n = gFroxel.light_flags_packed & 0xffffu;
+    for (uint li = 0u; li < light_n; ++li) {
+        FroxelLightInput l = gFroxelLights[li];
+        uint kind = l.kind_cos_packed & 0xfu;
+        float3 to_l;
+        float atten = 1.0f;
+        if (kind == 0u) {
+            to_l = normalize(-l.pos_or_dir);
+        } else {
+            float3 delta = l.pos_or_dir - wp;
+            float dist = length(delta);
+            if (dist >= l.range) continue;
+            to_l = delta / max(dist, 1e-5f);
+            float f = saturate(1.0f - dist / l.range);
+            atten = (f * f) / max(dist * dist, 0.25f);
+            if (kind == 1u) {
+                float outer_c = f16tof32(l.kind_cos_packed >> 16u);
+                float cos_a = dot(-to_l, normalize(l.spot_dir));
+                atten *= smoothstep(outer_c, min(outer_c + 0.12f, 1.0f), cos_a);
+            }
+        }
+        float phase = froxel_henyey_greenstein(dot(view_dir, to_l), phase_g);
+        in_scat += l.color * (l.intensity * atten * phase * sigma_t) * albedo;
+    }
+
+    float4 current = float4(in_scat, sigma_t);
+    uint flags = gFroxel.light_flags_packed >> 16u;
+    if ((flags & 1u) != 0u && gFroxel.temporal_blend > 0.0f) {
+        float4 prev_clip = mul(gFroxelCam.prev_view_proj, float4(wp, 1.0f));
+        if (prev_clip.w > gFroxel.near_plane) {
+            float2 prev_uv = float2(prev_clip.x / prev_clip.w * 0.5f + 0.5f, 0.5f - prev_clip.y / prev_clip.w * 0.5f);
+            float prev_w = froxel_depth_to_slice(prev_clip.w) * gFroxel.inv_grid_dims.z;
+            if (all(prev_uv >= 0.0f) && all(prev_uv <= 1.0f) && prev_w >= 0.0f && prev_w <= 1.0f) {
+                float4 hist = gFroxelHistory.SampleLevel(gFroxelLinearClamp, float3(prev_uv, prev_w), 0.0f);
+                // Neighborhood clamp prevents temporal smearing on fast lights/camera cuts.
+                float4 lo = current * 0.25f;
+                float4 hi = max(current * 2.5f, float4(0.05f, 0.05f, 0.05f, 0.02f));
+                hist = clamp(hist, lo, hi);
+                current = lerp(current, hist, gFroxel.temporal_blend);
+            }
+        }
+    }
+    gFroxelInjectOut[tid] = current;
+}
+
+[numthreads(8, 8, 1)]
+void cs_froxel_raymarch(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= gFroxel.grid_dims.x || tid.y >= gFroxel.grid_dims.y) return;
+    float3 accum_scat = float3(0.0f, 0.0f, 0.0f);
+    float accum_t = 1.0f;
+    float prev_z = gFroxel.near_plane;
+    for (uint k = 0u; k < gFroxel.grid_dims.z; ++k) {
+        float next_z = froxel_slice_depth(float(k + 1u));
+        float dz = max(next_z - prev_z, 1e-5f);
+        prev_z = next_z;
+        float4 cell = gFroxelInjectedTex.Load(int4(int(tid.x), int(tid.y), int(k), 0));
+        float3 s = max(cell.rgb, 0.0f);
+        float sigma_t = max(cell.a, 0.0f);
+        float step_t = exp(-sigma_t * dz);
+        float3 slice_int = (sigma_t <= 1e-6f) ? (s * dz) : ((s - s * step_t) / sigma_t);
+        accum_scat += accum_t * slice_int;
+        accum_t *= step_t;
+        gFroxelIntegratedOut[uint3(tid.x, tid.y, k)] = float4(accum_scat, accum_t);
+    }
+}
+
+float3 apply_froxel_volumetrics(float2 screen_uv, float linear_depth, float3 scene_hdr) {
+    float slice_w = froxel_depth_to_slice(linear_depth) * gFroxel.inv_grid_dims.z;
+    float4 vol = gFroxelIntegratedTex.SampleLevel(gFroxelLinearClamp, float3(screen_uv, saturate(slice_w)), 0.0f);
+    return scene_hdr * vol.a + vol.rgb;
+}
+"""
+}
+
+/// Complete Metal 3.1 MSL Frostbite 3D Froxel Volumetrics shader suite with `static_assert`.
+pub fn gpu_froxel_metal_source() -> str {
+    """
+#include <metal_stdlib>
+using namespace metal;
+
+struct FroxelGridUniforms {
+    packed_uint3 grid_dims;
+    uint local_volume_count;
+    packed_float3 inv_grid_dims;
+    float near_plane;
+    float far_plane;
+    float log_far_over_near;
+    float inv_log_far_over_near;
+    float temporal_blend;
+    packed_float3 halton_jitter;
+    uint light_flags_packed;
+};
+static_assert(sizeof(FroxelGridUniforms) == 64, "FroxelGridUniforms must be 64 B");
+
+struct FroxelCameraUniforms {
+    float4x4 inv_view_proj;
+    float4x4 prev_view_proj;
+    packed_float3 camera_pos;
+    float base_extinction;
+    packed_float3 ambient_scatter;
+    float height_fog_falloff;
+};
+
+struct LocalFogVolume {
+    packed_float3 center;
+    float density;
+    packed_float3 half_extents;
+    float extinction_scale;
+    packed_float3 albedo_rgb;
+    float phase_g;
+    uint emissive_rg_f16;
+    uint emissive_b_falloff_f16;
+    uint shape_flags;
+    float height_falloff;
+};
+static_assert(sizeof(LocalFogVolume) == 64, "LocalFogVolume must be 64 B");
+
+struct FroxelLightInput {
+    packed_float3 pos_or_dir;
+    float range;
+    packed_float3 color;
+    float intensity;
+    packed_float3 spot_dir;
+    uint kind_cos_packed;
+};
+static_assert(sizeof(FroxelLightInput) == 48, "FroxelLightInput must be 48 B");
+
+inline float froxel_slice_depth(float slice_f, constant FroxelGridUniforms& u) {
+    return u.near_plane * exp(saturate(slice_f * u.inv_grid_dims[2]) * u.log_far_over_near);
+}
+
+inline float froxel_depth_to_slice(float linear_z, constant FroxelGridUniforms& u) {
+    float z = clamp(linear_z, u.near_plane, u.far_plane);
+    return log(z / u.near_plane) * u.inv_log_far_over_near * float(u.grid_dims[2]);
+}
+
+inline float froxel_henyey_greenstein(float cos_theta, float g) {
+    float gc = clamp(g, -0.95f, 0.95f);
+    float g2 = gc * gc;
+    float denom = max(1.0f + g2 - 2.0f * gc * clamp(cos_theta, -1.0f, 1.0f), 1e-4f);
+    return (1.0f - g2) / (12.5663706144f * denom * sqrt(denom));
+}
+
+inline float froxel_eval_local_density(LocalFogVolume v, float3 wp) {
+    float3 r = (wp - float3(v.center)) / max(float3(v.half_extents), float3(0.05f));
+    uint shape = v.shape_flags & 0xfu;
+    float nd = (shape == 1u) ? length(r) : ((shape == 2u) ? max(length(r.xz), abs(r.y)) : max(abs(r.x), max(abs(r.y), abs(r.z))));
+    if (nd >= 1.0f) return 0.0f;
+    float edge = max(float(as_type<half>(ushort(v.emissive_b_falloff_f16 >> 16u))), 1e-4f);
+    float fade = (nd <= 1.0f - edge) ? 1.0f : smoothstep(0.0f, 1.0f, (1.0f - nd) / edge);
+    float hw = (v.height_falloff > 0.0f) ? exp(-saturate((r.y + 1.0f) * 0.5f) * v.height_falloff) : 1.0f;
+    return v.density * fade * hw;
+}
+
+kernel void cs_froxel_inject(
+    uint3 tid [[thread_position_in_grid]],
+    constant FroxelGridUniforms& u [[buffer(0)]],
+    constant FroxelCameraUniforms& cam [[buffer(1)]],
+    device const LocalFogVolume* volumes [[buffer(2)]],
+    device const FroxelLightInput* lights [[buffer(3)]],
+    texture3d<float> history_tex [[texture(0)]],
+    texture3d<float, access::write> inject_out [[texture(1)]]
+) {
+    constexpr sampler sLinear(coord::normalized, address::clamp_to_edge, filter::linear);
+    uint3 dims = uint3(u.grid_dims);
+    if (any(tid >= dims)) return;
+    float3 cell_f = float3(tid) + 0.5f + float3(u.halton_jitter);
+    float3 uvw = saturate(cell_f * float3(u.inv_grid_dims));
+    float lin_z = froxel_slice_depth(cell_f.z, u);
+    float4 far_h = cam.inv_view_proj * float4(uvw.x * 2.0f - 1.0f, 1.0f - uvw.y * 2.0f, 0.0f, 1.0f);
+    float3 ray_d = normalize(far_h.xyz / max(abs(far_h.w), 1e-6f) - float3(cam.camera_pos));
+    float3 wp = float3(cam.camera_pos) + ray_d * lin_z;
+
+    float sigma_t = cam.base_extinction * exp(-max(wp.y, 0.0f) * cam.height_fog_falloff);
+    float3 albedo = float3(0.85f, 0.88f, 0.92f);
+    float phase_g = 0.55f;
+    float3 emissive = float3(0.0f);
+    for (uint vi = 0u; vi < u.local_volume_count; ++vi) {
+        LocalFogVolume v = volumes[vi];
+        float d = froxel_eval_local_density(v, wp);
+        if (d > 0.0f) {
+            float st = d * v.extinction_scale;
+            float w = st / max(sigma_t + st, 1e-5f);
+            albedo = mix(albedo, float3(v.albedo_rgb), w);
+            phase_g = mix(phase_g, v.phase_g, w);
+            sigma_t += st;
+            emissive += float3(float(as_type<half>(ushort(v.emissive_rg_f16 & 0xffffu))), float(as_type<half>(ushort(v.emissive_rg_f16 >> 16u))), float(as_type<half>(ushort(v.emissive_b_falloff_f16 & 0xffffu)))) * d;
+        }
+    }
+    float3 in_scat = float3(cam.ambient_scatter) * sigma_t + emissive;
+    uint light_n = u.light_flags_packed & 0xffffu;
+    for (uint li = 0u; li < light_n; ++li) {
+        FroxelLightInput l = lights[li];
+        uint kind = l.kind_cos_packed & 0xfu;
+        float3 to_l;
+        float atten = 1.0f;
+        if (kind == 0u) {
+            to_l = normalize(-float3(l.pos_or_dir));
+        } else {
+            float3 delta = float3(l.pos_or_dir) - wp;
+            float dist = length(delta);
+            if (dist >= l.range) continue;
+            to_l = delta / max(dist, 1e-5f);
+            float f = saturate(1.0f - dist / l.range);
+            atten = (f * f) / max(dist * dist, 0.25f);
+            if (kind == 1u) {
+                float outer_c = float(as_type<half>(ushort(l.kind_cos_packed >> 16u)));
+                atten *= smoothstep(outer_c, min(outer_c + 0.12f, 1.0f), dot(-to_l, normalize(float3(l.spot_dir))));
+            }
+        }
+        in_scat += float3(l.color) * (l.intensity * atten * froxel_henyey_greenstein(dot(ray_d, to_l), phase_g) * sigma_t) * albedo;
+    }
+    float4 cur = float4(in_scat, sigma_t);
+    if (((u.light_flags_packed >> 16u) & 1u) != 0u && u.temporal_blend > 0.0f) {
+        float4 pclip = cam.prev_view_proj * float4(wp, 1.0f);
+        if (pclip.w > u.near_plane) {
+            float2 puv = float2(pclip.x / pclip.w * 0.5f + 0.5f, 0.5f - pclip.y / pclip.w * 0.5f);
+            float pw = froxel_depth_to_slice(pclip.w, u) * u.inv_grid_dims[2];
+            if (all(puv >= 0.0f) && all(puv <= 1.0f) && pw >= 0.0f && pw <= 1.0f) {
+                float4 hist = clamp(history_tex.sample(sLinear, float3(puv, pw), level(0.0f)), cur * 0.25f, max(cur * 2.5f, float4(0.05f, 0.05f, 0.05f, 0.02f)));
+                cur = mix(cur, hist, u.temporal_blend);
+            }
+        }
+    }
+    inject_out.write(cur, tid);
+}
+
+kernel void cs_froxel_raymarch(
+    uint2 tid [[thread_position_in_grid]],
+    constant FroxelGridUniforms& u [[buffer(0)]],
+    texture3d<float> injected_tex [[texture(0)]],
+    texture3d<float, access::write> integrated_out [[texture(1)]]
+) {
+    uint3 dims = uint3(u.grid_dims);
+    if (tid.x >= dims.x || tid.y >= dims.y) return;
+    float3 accum_scat = float3(0.0f);
+    float accum_t = 1.0f;
+    float prev_z = u.near_plane;
+    for (uint k = 0u; k < dims.z; ++k) {
+        float next_z = froxel_slice_depth(float(k + 1u), u);
+        float dz = max(next_z - prev_z, 1e-5f);
+        prev_z = next_z;
+        float4 cell = injected_tex.read(uint3(tid.x, tid.y, k));
+        float3 s = max(cell.rgb, 0.0f);
+        float sigma_t = max(cell.a, 0.0f);
+        float step_t = exp(-sigma_t * dz);
+        float3 slice_int = (sigma_t <= 1e-6f) ? (s * dz) : ((s - s * step_t) / sigma_t);
+        accum_scat += accum_t * slice_int;
+        accum_t *= step_t;
+        integrated_out.write(float4(accum_scat, accum_t), uint3(tid.x, tid.y, k));
+    }
+}
+
+inline float3 apply_froxel_volumetrics(
+    float2 screen_uv,
+    float linear_depth,
+    float3 scene_hdr,
+    constant FroxelGridUniforms& u,
+    texture3d<float> integrated_tex
+) {
+    constexpr sampler sLinear(coord::normalized, address::clamp_to_edge, filter::linear);
+    float w = froxel_depth_to_slice(linear_depth, u) * u.inv_grid_dims[2];
+    float4 vol = integrated_tex.sample(sLinear, float3(screen_uv, saturate(w)), level(0.0f));
+    return scene_hdr * vol.a + vol.rgb;
+}
+"""
+}

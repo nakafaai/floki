@@ -1,0 +1,244 @@
+/// Unit tests verifying Two-Pass Hi-Z GPU-Driven Meshlet Occlusion Culling
+/// (Aaltonen, ACM SIGGRAPH 2015):
+///   - Exact ABI layouts (`64 B` bounds, `32 B` indirect draw, `64 B` uniforms)
+///   - Conservative Reversed-Z odd-dimension `3x3` edge reduction (ZERO dropped edge pixels!)
+///   - Frustum 6-plane + backface normal-cone culling correctness
+///   - Spacecraft corridor bulkhead simulation proving 100% visible pass (ZERO
+///     false culling), >= 50% behind-wall occluded cull rate, and Pass-2 disocclusion
+///   - `@budget(max_heap_allocs: 0)` steady-state two-pass cull execution
+///   - Roofline budget & HLSL/Metal/WGSL parity with zero em dashes
+namespace floki_gpu
+
+priv fn hiz_has_em_dash(text: str) -> bool {
+    for ch in text.chars() {
+        if ch == 0x2014u32 { return true }
+    }
+    false
+}
+
+/// Fill a Reversed-Z depth buffer (`w x h`) with an occluding bulkhead wall
+/// spanning `[wall_x0..wall_x1, wall_y0..wall_y1]` at depth `wall_rz` and `0.0` outside.
+priv fn fill_corridor_bulkhead_depth(
+    mut buf: Vec<f32>,
+    w: u32,
+    h: u32,
+    wall_x0: u32,
+    wall_x1: u32,
+    wall_y0: u32,
+    wall_y1: u32,
+    wall_rz: f32,
+) -> () {
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let in_wall = x >= wall_x0 && x < wall_x1 && y >= wall_y0 && y < wall_y1
+            buf[y.to_u64() * w.to_u64() + x.to_u64()] = if in_wall { wall_rz } else { 0.0f32 }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hiz_two_pass(
+    mut batch: HiZCullBatch,
+    cam: HiZCullCamera,
+    mut prev_pyr: Vec<f32>,
+    mut curr_pyr: Vec<f32>,
+) -> HiZCullStats {
+    hiz_build_pyramid_in_place(batch.pyramid, mut prev_pyr)
+    hiz_build_pyramid_in_place(batch.pyramid, mut curr_pyr)
+    batch.begin_frame(cam, 42u32, HIZ_CULL_FLAGS_ALL)
+    // 40 visible meshlets in front of bulkhead (z in 2.2..5.2 m).
+    for i in 0u32..40u32 {
+        let fi = i.to_f32()
+        let x = -1.2f32 + (i % 8u32).to_f32() * 0.34f32
+        let y = 0.6f32 + (i / 8u32).to_f32() * 0.35f32
+        let z = 2.2f32 + (fi * 0.07f32)
+        let _ = batch.push_meshlet(MeshletCullBounds.new(
+            [x, y, z],
+            0.25f32,
+            [x, y, z],
+            [0.0f32, 0.0f32, -1.0f32],
+            0.25f32,
+            i,
+            i,
+            192u32,
+        ))
+    }
+    // 60 occluded meshlets behind the bulkhead (z in 8.5..18.0 m).
+    for j in 0u32..60u32 {
+        let fj = j.to_f32()
+        let x = -1.0f32 + (j % 10u32).to_f32() * 0.22f32
+        let y = 0.7f32 + ((j / 10u32) % 6u32).to_f32() * 0.28f32
+        let z = 8.5f32 + fj * 0.15f32
+        let _ = batch.push_meshlet(MeshletCullBounds.new(
+            [x, y, z],
+            0.25f32,
+            [x, y, z],
+            [0.0f32, 0.0f32, -1.0f32],
+            0.25f32,
+            40u32 + j,
+            40u32 + j,
+            192u32,
+        ))
+    }
+    batch.execute_two_pass_cpu(cam, prev_pyr.view_of(), curr_pyr.view_of())
+}
+
+test "Hi-Z Cull ABI layouts obey exact <= 64 B / <= 32 B contracts and cone round-trip" {
+    assert std.mem.size_of<MeshletCullBounds>() == HIZ_MESHLET_BOUNDS_BYTES
+    assert std.mem.size_of<IndirectDrawCommand>() == HIZ_INDIRECT_DRAW_CMD_BYTES
+    assert std.mem.size_of<HiZCullUniforms>() == HIZ_CULL_UNIFORMS_BYTES
+    assert std.mem.size_of<HiZMipLevelDesc>() == HIZ_MIP_LEVEL_DESC_BYTES
+    assert std.mem.size_of<HiZCullStats>() == HIZ_CULL_STATS_BYTES
+    assert std.mem.size_of<HiZRooflineBudget>() == HIZ_ROOFLINE_BUDGET_BYTES
+
+    let packed = hiz_pack_normal_cone([0.0f32, 0.0f32, -1.0f32], 0.5f32)
+    let u = hiz_unpack_normal_cone(packed)
+    assert std.f32.abs(u[2] + 1.0f32) < 0.01f32
+    assert std.f32.abs(u[3] - 0.5f32) < 0.02f32
+
+    let plan_1080p = HiZPyramidPlan.build(1920u32, 1080u32)
+    assert plan_1080p.mip_count == 11u32
+    assert plan_1080p.mips[0u64].dst_width == 1920u32 && plan_1080p.mips[0u64].dst_height == 1080u32
+    // 1080 -> 540 -> 270 -> 135 (odd!) -> mip 4 must flag HIZ_ODD_EDGE_Y!
+    assert (plan_1080p.mips[4u64].odd_edge_mask & HIZ_ODD_EDGE_Y) != 0u32
+    let last_m = plan_1080p.mips[(plan_1080p.mip_count - 1u32).to_u64()]
+    assert last_m.dst_width == 1u32 && last_m.dst_height == 1u32
+}
+
+test "Reversed-Z conservative odd-dimension 3x3 Hi-Z reduction never drops edge pixels" {
+    // Test odd 9x7 -> 4x3 reduction: place a far-background hole (z = 0.0) strictly on the
+    // rightmost column (x = 8) and bottom row (y = 6), while everywhere else is near (z = 0.9).
+    let src = Vec.filled<f32>(9u64 * 7u64, 0.9f32)
+    src[6u64 * 9u64 + 8u64] = 0.0f32
+    let dst = Vec.filled<f32>(4u64 * 3u64, 1.0f32)
+    hiz_reduce_level_reversed_z(src.view_of(), 0u64, 9u32, 7u32, mut dst, 0u64, 4u32, 3u32)
+    // Bottom-right destination texel (3, 2) MUST see the (8, 6) hole via conservative 3x3 tap!
+    assert dst[2u64 * 4u64 + 3u64] == 0.0f32
+    // Interior texel (0, 0) stays 0.9.
+    assert std.f32.abs(dst[0u64] - 0.9f32) < 1.0e-6f32
+
+    // Full pyramid on odd 135x67 with a single 0.0 hole at (134, 66): mip 1..top must propagate 0.0!
+    let odd_plan = HiZPyramidPlan.build(135u32, 67u32)
+    let pyr = Vec.filled<f32>(odd_plan.total_texels, 0.85f32)
+    pyr[66u64 * 135u64 + 134u64] = 0.0f32
+    hiz_build_pyramid_in_place(odd_plan, mut pyr)
+    let top_off = odd_plan.mip_offsets[(odd_plan.mip_count - 1u32).to_u64()].to_u64()
+    assert pyr[top_off] == 0.0f32
+}
+
+test "Hi-Z frustum 6-plane and backface normal-cone culling reject only non-visible meshlets" {
+    let cam = HiZCullCamera.perspective(
+        [0.0f32, 1.5f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        1.0471975f32,
+        16.0f32 / 9.0f32,
+        0.1f32,
+        100.0f32,
+    )
+    assert hiz_frustum_sphere_visible(cam, [0.0f32, 1.5f32, 5.0f32], 0.5f32)
+    assert !hiz_frustum_sphere_visible(cam, [0.0f32, 1.5f32, -5.0f32], 0.5f32)
+    assert !hiz_frustum_sphere_visible(cam, [30.0f32, 1.5f32, 5.0f32], 0.5f32)
+
+    let front_meshlet = MeshletCullBounds.new(
+        [0.0f32, 1.5f32, 5.0f32],
+        0.4f32,
+        [0.0f32, 1.5f32, 5.0f32],
+        [0.0f32, 0.0f32, -1.0f32],
+        0.2f32,
+        1u32,
+        1u32,
+        128u32,
+    )
+    let back_meshlet = MeshletCullBounds.new(
+        [0.0f32, 1.5f32, 5.0f32],
+        0.4f32,
+        [0.0f32, 1.5f32, 5.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        0.2f32,
+        2u32,
+        2u32,
+        128u32,
+    )
+    let dbl_meshlet = MeshletCullBounds.new(
+        [0.0f32, 1.5f32, 5.0f32],
+        0.4f32,
+        [0.0f32, 1.5f32, 5.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        0.2f32,
+        3u32,
+        3u32,
+        128u32,
+    ).with_draw_meta(0i32, 0.0f32, 0u16, HIZ_MESHLET_FLAG_DOUBLE_SIDED)
+    assert hiz_normal_cone_visible(cam.position, front_meshlet)
+    assert !hiz_normal_cone_visible(cam.position, back_meshlet)
+    assert hiz_normal_cone_visible(cam.position, dbl_meshlet)
+}
+
+test "Spacecraft corridor bulkhead oracle: 100% visible pass, >= 50% culled, Pass-2 disocclusion, 0 allocs" {
+    let hiz_w: u32 = 160u32
+    let hiz_h: u32 = 90u32
+    let batch = HiZCullBatch.with_capacity(hiz_w, hiz_h, 256u64)
+    let cam = HiZCullCamera.perspective(
+        [0.0f32, 1.5f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        1.0471975f32,
+        16.0f32 / 9.0f32,
+        0.1f32,
+        100.0f32,
+    )
+    // Solid bulkhead at z = 6.0 m (Reversed-Z = 0.1 / 6.0 = 0.016667) spans the full corridor view.
+    let wall_rz = cam.near_plane / 6.0f32
+    let prev_pyr = Vec.filled<f32>(batch.pyramid.total_texels, 0.0f32)
+    let curr_pyr = Vec.filled<f32>(batch.pyramid.total_texels, 0.0f32)
+    fill_corridor_bulkhead_depth(mut prev_pyr, hiz_w, hiz_h, 0u32, hiz_w, 0u32, hiz_h, wall_rz)
+    fill_corridor_bulkhead_depth(mut curr_pyr, hiz_w, hiz_h, 0u32, hiz_w, 0u32, hiz_h, wall_rz)
+
+    let stats = zero_alloc_hiz_two_pass(mut batch, cam, mut prev_pyr, mut curr_pyr)
+    assert stats.total_meshlets == 100u32
+    assert stats.frustum_culled == 0u32
+    assert stats.cone_culled == 0u32
+    // 100% of the 40 visible front-of-bulkhead meshlets pass (ZERO false culling!).
+    assert stats.pass1_visible == 40u32
+    assert stats.total_emitted_draws == 40u32
+    // 100% of the 60 behind-bulkhead meshlets are occluded (60% cull rate >= 50%!).
+    assert stats.final_occluded == 60u32
+
+    // Dynamic Pass-2 disocclusion test: bulkhead slides open in current frame (curr_pyr = 0.0),
+    // so Pass 2 MUST recover all 60 disoccluded behind-wall meshlets!
+    fill_corridor_bulkhead_depth(mut curr_pyr, hiz_w, hiz_h, 0u32, 0u32, 0u32, 0u32, 0.0f32)
+    let disocc_stats = zero_alloc_hiz_two_pass(mut batch, cam, mut prev_pyr, mut curr_pyr)
+    assert disocc_stats.pass1_visible == 40u32
+    assert disocc_stats.pass1_occluded_candidates == 60u32
+    assert disocc_stats.pass2_disoccluded_visible == 60u32
+    assert disocc_stats.total_emitted_draws == 100u32
+    assert disocc_stats.final_occluded == 0u32
+
+    let roof = hiz_cull_roofline_budget(1920u32, 1080u32, 65536u32)
+    assert roof.meshlets_tested == 65536u32
+    assert roof.rtx4070ti_bound_ms < 0.15f32
+    assert roof.m3pro_bound_ms < 0.35f32
+}
+
+test "Hi-Z Cull HLSL SM 6.6, Metal 3.1 MSL, and WGSL shaders expose all entries with zero em dashes" {
+    let hlsl = gpu_hiz_cull_hlsl_source()
+    let msl = gpu_hiz_cull_metal_source()
+    let wgsl = gpu_hiz_cull_wgsl_source()
+    for src in [hlsl.clone(), msl.clone(), wgsl.clone()] {
+        assert !hiz_has_em_dash(src)
+        assert src.contains(HIZ_ENTRY_DOWNSAMPLE_CS)
+        assert src.contains(HIZ_ENTRY_CULL_PASS1_CS)
+        assert src.contains(HIZ_ENTRY_CULL_PASS2_CS)
+        assert src.contains("MeshletCullBounds")
+        assert src.contains("IndirectDrawCommand")
+    }
+    assert hlsl.contains("InterlockedAdd")
+    assert msl.contains("static_assert(sizeof(MeshletCullBounds) == 64")
+    assert msl.contains("static_assert(sizeof(IndirectDrawCommand) == 32")
+    assert msl.contains("static_assert(sizeof(HiZCullUniforms) == 64")
+    assert msl.contains("atomic_fetch_add_explicit")
+    assert wgsl.contains("atomicAdd")
+}
