@@ -334,10 +334,10 @@ The [CLI entry](dispatch/entrypoint.blood) selects native services by mode. Read
 | Command | Output |
 | --- | --- |
 | `floki game view . --inspect` | Read the initial picture, press right, then press left. Print tick, state digest, draw count including the HUD, sample interval and nonzero PCM word count. This uses no graphics or sound device. |
-| `floki game view . --readback` | On Windows, render the same observations to a 640 by 360 D3D11 surface and include the SHA-256 of each RGBA readback. This opens no visible window. |
+| `floki game view . --readback` | On Windows, render the same observations to a 640 by 360 D3D12 `DxWorldPresenter` surface and include the SHA-256 of each RGBA readback. This opens no visible window. |
 | `floki game view . --audio-preview` | On Windows, play up to the first 24 ticks (100 ms) through the default WASAPI endpoint, with no keyboard input or window. This can produce sound. The unmodified starter supplies silence. Each complete group of eight ticks reports `picture_slot`, the final tick, 1,600 stereo frames and `canvas_sha256` for the draw commands including the HUD. A short final group keeps its audio without inventing a picture or padding the track. The digest covers commands before presentation. |
-| `floki game view . --probe-av` | On Windows, present up to three frames on a hidden D3D11 swap chain. Submit their stereo samples through a WASAPI stream with verified zero gain. The test leaves session and system volume alone. |
-| `floki game view . --window --audio` | On Windows, open a local D3D11 window and WASAPI output. The starter maps A and D, the arrows, mouse buttons, D-pad and left stick to movement. Esc exits. |
+| `floki game view . --probe-av` | On Windows, present up to three frames on a hidden D3D12 Flip-Model swap chain. Submit their stereo samples through a WASAPI stream with verified zero gain. The test leaves session and system volume alone. |
+| `floki game view . --window --audio` | On Windows, open a local D3D12 window and WASAPI output. The starter maps A and D, the arrows, mouse buttons, D-pad and left stick to movement. Esc opens the Pause Menu. |
 
 The CLI validates the desktop receipt before starting the executable in agent mode. The [stream](game/stream.blood) requires `ready` with the selected level index, effective seed, capped tick limit, plan digest and `bindings_hex` before the host opens a device. Every frame must match its expected tick and audio interval. Each sample row includes the zero-based `input_tick` (`none` for the opening frame), the exact newline-terminated command in `request_hex`, the finished `hud_hex` and the SHA-256 of the original little-endian PCM16 payload in `pcm16le_sha256`. An empty audio payload hashes zero bytes. The device probe checks the converted samples before accepting a presentation or reporting a drain. The host rejects malformed or late replies.
 
@@ -359,9 +359,7 @@ The fixture moves a cooked wall from 2 m to 4 m and replays the same actions
 to check capsule contact, depth, a door pose and shadow visibility.
 On a reserved Windows adapter, use
 `blood --frozen test pkg/cli/game/presentation/parity_tests.blood --engine native --tag hardware --show-output`.
-It prints adapter IDs and four readback hashes. Each frame checks nine
-interior pixel centres against the [CPU reference](game/presentation/oracle_tests.blood)
-within two RGBA8 codes per RGB channel, then checks the overlay and HUD.
+It prints D3D12 adapter IDs (`feature_level=49152`), syncs the resident catalog once (`0 B` static re-upload on repeat calls), prints four readback hashes, checks wall/marker/door/shadow/HUD features and straight-alpha overlay pixels, and confirms a flat 2D canvas clears cleanly right after a 3D world frame.
 
 The title's [input map](../player/input_map.blood) assigns action IDs and values to controls. Use `.Press` for one action per press and `.Held` for a value on each active tick followed by a single zero on release. Inspection, readback and the combined probe simulate right and left arrow taps through this map. An unbound arrow produces no action. The checks stop early if the level ends.
 
