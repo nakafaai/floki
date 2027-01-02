@@ -59,6 +59,26 @@ The [reference cases](contact/panel_tests.blood) include a box with 50 mm half e
 
 [Collision geometry and exact predicates](geometry.blood) provide `Obb` (containment, closest point, support, uninflated 15-axis SAT `intersects_obb` (with optional contact slop) with rounding bounds proportional only to accumulated terms), `Triangle` (scale-invariant normal, area, `barycentric`, `barycentric_checked`, collapsed-edge-safe Voronoi `closest_point`, and relative-parallelism Moller-Trumbore `ray_intersect`), scale-invariant `ConvexHull` GJK/EPA (`gjk_intersect` ranking supports in translated, power-of-two scaled frames with exact rounding-band tie resolution and returning `Separated`, `Intersecting`, or `Indeterminate`, and `epa_penetration` (with optional iteration limit) validating seed witnesses against the supplied hulls, simplex rank, outward winding, and non-negative support gaps), and three-tier adaptive exact `orient2d` / `orient2d_checked` and `orient3d` / `orient3d_checked` predicates combining underflow/subnormal-guarded fast floating-point filters, exponent-scaled Shewchuk expansions on exact `TwoDiff` pairs, and an exact arbitrary-precision signed integer fallback across all finite binary64 scales.
 
+## Measure diffuse transfer from a triangle
+
+Use [Triangle.projected_solid_angle](projected_solid_angle.blood) for one unoccluded, uniformly radiating face. Supply its vertices and the receiving point in the same frame in metres. Wind the vertices so `(b - a) × (c - a)` points out of the emitting side. The receiver normal points into the receiving hemisphere and can have any finite, nonzero length.
+
+```blood
+let projected_sr = patch.projected_solid_angle(receiver_m, receiver_normal)?
+let irradiance_w_m2 = radiance_w_m2_sr * projected_sr
+let view_factor = projected_sr / std.f64.PI
+```
+
+The result is the integral of the receiver cosine over the visible hemisphere occupied by the face, in projected steradians from zero to π. It already accounts for source area, both cosines and inverse-square falloff. Multiply by radiance once, or use the differential-to-patch view factor above with diffuse radiosity in W/m². For a mesh, sum disjoint visible triangles once and resolve occlusion separately. A closed inward-facing surface around the point fills π projected steradians.
+
+The query returns zero for a back face, a coplanar receiver (including exact contact), or a patch wholly below the horizon. Nonfinite coordinates, a zero or nonfinite normal, and collinear vertices fail validation. There is no minimum distance. As the gap tends to zero above an interior point with opposing normals, the integral tends to π.
+
+Every horizon crossing uses the original coordinates. The query forms the edge plane and its intersection with the horizon using the [orientation predicates' integer arithmetic](geometry.blood), then normalizes the resulting directions in `f64`. It also reconstructs the plane this way for nearly parallel or opposite rays, where a very small offset can determine the arc.
+
+If rounding collapses the clipped polygon to fewer than three resolved edges, the query fails with `.OutOfRange`. A resolved polygon can still yield a subnormal value or round to zero when its area underflows. An integral outside the physical range by more than roundoff also fails with `.OutOfRange`.
+
+[Goral et al. (1984), equations 9 to 12](https://people.computing.clemson.edu/~ekp/courses/dpa8090/assets/papers/1984Goral.pdf) give the diffuse form-factor convention. The implementation clips the polygon to the receiving hemisphere as in [Peters (2021), section 3.1](https://momentsingraphics.de/Media/Siggraph2021/peters2021-brdf_importance_sampling_for_polygonal_lights-paper.pdf) and applies [Lambert's polygon integral](https://www.cs.cornell.edu/courses/cs5625/2019sp/slides/09area-lights.pdf#page=3). Each oriented great-circle edge contributes half its angle times the dot of its unit pole with the receiver normal. The angle uses `atan2(|u × v|, u · v)`. The [tests](projected_solid_angle_tests.blood) compare the result with a direct area integral and the square of half-width 1 m at height `h`, whose axial projection is `4 atan(1 / sqrt(1 + h²)) / sqrt(1 + h²)`.
+
 ## Check a person's route and working space
 
 An open leaf can clear a table and still leave a person trapped. Use [WorkingSpace](contact/routes.blood) for a supported route. Supply the person's occupied dimensions, the assembly and the surrounding solids in world metres. Use the same signed +Y yaw as the [box sweep](contact/hinge.blood). Construct each `BodyMotion` with its centre at both ends, half extents down to the soles and absolute start and end yaw. The centre moves on a line while yaw varies linearly. Allow for clothes, carried objects and stride.
