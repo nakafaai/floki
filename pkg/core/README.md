@@ -6,17 +6,19 @@
 
 Use `project` for a single boundary and `partition` for an interval. `index_at` assigns a discrete position to its owning interval. When adjacent boundaries coincide, the earlier interval is empty. The direct conversion avoids losing sub-tick precision. Reversed intervals, zero rate components and results outside the target integer domain fail.
 
-The [integer clocks](core.blood) and [rational clocks](clock.blood) use the same checked `timeline.Timebase` conversion for nanoseconds. A negative timestamp or a result outside the destination range fails. Direct clock-to-clock projection uses wide integers and falls back to big integers for large rate products. Converting through nanoseconds first can lose an audio sample at a simulation cut. `TimeNs` and `FrameIndex` carry no JSON derives; `floki_title` and `floki_player` depend only on `floki_core` error, clock and identity primitives without reaching JSON codecs.
+The [integer clocks](types.blood) and [rational clocks](clock.blood) use the same checked `timeline.Timebase` conversion for nanoseconds. A negative timestamp or a result outside the destination range fails. Direct clock-to-clock projection uses wide integers and falls back to big integers for large rate products. Converting through nanoseconds first can lose an audio sample at a simulation cut. `TimeNs` and `FrameIndex` carry no JSON derives; `floki_title` and `floki_player` depend only on `floki_core` error, clock and identity primitives without reaching JSON codecs.
 
 ## Reproducible seeds
 
-`Seed.next()` advances the serialized 64-bit state with wrapping addition and the standard SplitMix64 mixer. `Seed.unit()` uses its upper 53 bits to produce a value in `[0, 1)`. The [seed tests](core_tests.blood) check fixed values and wraparound.
+`Seed.next()` advances the serialized 64-bit state with wrapping addition and the standard SplitMix64 mixer. `Seed.unit()` uses its upper 53 bits to produce a value in `[0, 1)`. The [seed tests](types_tests.blood) check fixed values and wraparound.
 
 ## Frame exchange
 
 The [core manifest](package.blood) uses the built-in `.Blood` source for `abi` and `timeline`. The [workspace pin](../../workspace.blood) selects their release and the [lock](../../package.lock) fixes the content. When updating a Git dependency on `floki_core` or `floki_math`, refresh the consuming workspace's lock to include both packages. The C, Metal and HLSL derives run without host capabilities or native imports. Run `blood --frozen test pkg/core` after fetching dependencies to check layouts and frame conversions on the CPU.
 
 [Driver records](ffi.blood) retain their version 1 layout for the native v1 driver. The [frame codec](frame_v2.blood) accepts only the current 48-byte little-endian v2 record with a size, feature mask, optional explicit view and high frame word. `decode_frame` rejects a 32-byte v1 capture and every other version without conversion; `FramePacketV2.encode` writes the canonical 48-byte record.
+
+[Binary little-endian codecs](binary_le.blood) provide shared scalar word splitting (`split_u64`, `join_u64`), IEEE-754 float writers (`push_f32_le`, `push_f64_le`), and truncation-safe `std.bytes.Reader` decoders (`read_u32_le`, `read_f32_le`, `read_u64_le`, `read_f64_le`) used by downstream ABI and checkpoint modules.
 
 ## Stable identities and replay
 

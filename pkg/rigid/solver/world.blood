@@ -1,0 +1,532 @@
+/// `RigidWorld` construction, body/joint/bond/wall builders, impulse and
+/// external coupling APIs, momentum audits, and GPU ABI exports.
+namespace floki_rigid
+
+pub fn RigidWorld.new(
+    gravity: floki_math.Vec3,
+    seed: floki_core.Seed,
+    config: RigidConfig,
+    budget: floki_sim_core.SolverBudget,
+) -> RigidWorld fails { Error } {
+    if !gravity.is_finite() { fail .NonFinite { field: "gravity" } }
+    config.validate()?
+    budget.validate() catch { inner => fail .SimCore { inner } }
+    if config.substeps > budget.max_substeps {
+        fail .BudgetExceeded {
+            resource: "substeps",
+            limit: budget.max_substeps.to_u64(),
+            requested: config.substeps.to_u64(),
+        }
+    }
+    let ledger = floki_sim_core.CouplingLedger.new(budget) catch { inner => fail .SimCore { inner } }
+    let chip_cap = std.num.min(config.max_debris_chips, budget.max_bodies.to_u64())
+    RigidWorld {
+        tick: 0,
+        seed,
+        gravity,
+        config: config.clone(),
+        budget,
+        bodies: Vec.new<RigidBody>(),
+        body_id_to_index: Map.new<u32, u64>(),
+        joints: Vec.new<RigidJoint>(),
+        bonds: Vec.new<FractureBond>(),
+        manifolds: Map.new<ContactPairKey, ContactManifold>(),
+        prev_tick_contact_pairs: Set.new<ContactPairKey>(),
+        debris: DebrisSystem.new(chip_cap),
+        coupling_ledger: move ledger,
+        impact_events: Vec.new<RigidImpactEvent>(),
+        fracture_events: Vec.new<FractureEvent>(),
+        joint_break_events: Vec.new<JointBreakEvent>(),
+        next_body_id: 1,
+        next_joint_id: 1,
+        next_bond_id: 1,
+        next_fracture_ordinal: 1,
+    }
+}
+
+pub fn RigidWorld.add_body(
+    mut world: RigidWorld,
+    kind: BodyKind,
+    move shape: CollisionShape,
+    position: floki_math.Vec3,
+    orientation: floki_math.Quat,
+    mass: f64,
+    material: RigidMaterial,
+    linear_damping: f64,
+    angular_damping: f64,
+    is_shard: bool,
+) -> u32 fails { Error } {
+    world.budget.check_bodies(world.bodies.len() + 1) catch { inner => fail .SimCore { inner } }
+    if !position.is_finite() || !std.f64.is_finite(mass) ||
+        !std.f64.is_finite(linear_damping) || !std.f64.is_finite(angular_damping) {
+        fail .NonFinite { field: "rigid_body" }
+    }
+    if linear_damping < 0.0 || angular_damping < 0.0 {
+        fail .InvalidParam { field: "rigid_body.damping" }
+    }
+    material.validate()?
+    let (eff_mass, inv_mass, inv_inertia): (f64, f64, floki_math.Vec3) = match kind {
+        .Dynamic => {
+            if mass <= 0.0 { fail .InvalidParam { field: "rigid_body.mass" } }
+            (mass, 1.0 / mass, compute_local_inv_inertia(shape, mass))
+        },
+        .Static | .Kinematic => (0.0, 0.0, floki_math.vec3(0.0, 0.0, 0.0)),
+    }
+    let id = world.next_body_id
+    world.next_body_id += 1
+    let sid = floki_core.StableId.named(.Entity, "floki_rigid.body", "$id") catch {
+        _ => fail .Core { field: "stable_id" },
+    }
+    let idx = world.bodies.len()
+    world.body_id_to_index.insert(id, idx)
+    world.bodies.push(RigidBody {
+        id,
+        stable_id: sid,
+        kind,
+        position,
+        orientation: quat_normalize(orientation),
+        linear_vel: floki_math.vec3(0.0, 0.0, 0.0),
+        angular_vel: floki_math.vec3(0.0, 0.0, 0.0),
+        mass: eff_mass,
+        inv_mass,
+        inv_inertia_local: inv_inertia,
+        linear_damping,
+        angular_damping,
+        shape: move shape,
+        material,
+        sleeping: false,
+        sleep_timer: 0.0,
+        is_shard,
+        external_force: floki_math.vec3(0.0, 0.0, 0.0),
+        external_torque: floki_math.vec3(0.0, 0.0, 0.0),
+    })
+    id
+}
+
+pub fn RigidWorld.add_static_plane(
+    mut world: RigidWorld,
+    normal: floki_math.Vec3,
+    offset: f64,
+    material: RigidMaterial,
+) -> u32 fails { Error } {
+    let shape = CollisionShape.static_plane(normal, offset)?
+    world.add_body(
+        .Static, move shape,
+        floki_math.vec3(0.0, 0.0, 0.0), floki_math.Quat.IDENTITY,
+        0.0, material, 0.0, 0.0, false,
+    )?
+}
+
+pub fn RigidWorld.add_box(
+    mut world: RigidWorld,
+    kind: BodyKind,
+    half_extents: floki_math.Vec3,
+    position: floki_math.Vec3,
+    orientation: floki_math.Quat,
+    mass: f64,
+    material: RigidMaterial,
+) -> u32 fails { Error } {
+    let shape = CollisionShape.box3(half_extents.x, half_extents.y, half_extents.z)?
+    world.add_body(kind, move shape, position, orientation, mass, material, 0.05, 0.08, false)?
+}
+
+pub fn RigidWorld.add_sphere(
+    mut world: RigidWorld,
+    kind: BodyKind,
+    radius: f64,
+    position: floki_math.Vec3,
+    mass: f64,
+    material: RigidMaterial,
+) -> u32 fails { Error } {
+    let shape = CollisionShape.sphere(radius)?
+    world.add_body(kind, move shape, position, floki_math.Quat.IDENTITY, mass, material, 0.02, 0.05, false)?
+}
+
+pub fn RigidWorld.body_index(world: RigidWorld, body_id: u32) -> u64 fails { Error } {
+    match world.body_id_to_index.lookup(body_id) {
+        .Some(idx) => idx,
+        .None => fail .UnknownBody { body_id },
+    }
+}
+
+pub fn RigidWorld.body_by_id(world: RigidWorld, body_id: u32) -> view RigidBody fails { Error } {
+    let idx = world.body_index(body_id)?
+    world.bodies[idx]
+}
+
+pub fn RigidWorld.set_velocity(
+    mut world: RigidWorld,
+    body_id: u32,
+    linear_vel: floki_math.Vec3,
+    angular_vel: floki_math.Vec3,
+) -> () fails { Error } {
+    if !linear_vel.is_finite() || !angular_vel.is_finite() {
+        fail .NonFinite { field: "velocity" }
+    }
+    let idx = world.body_index(body_id)?
+    world.bodies[idx].linear_vel = linear_vel
+    world.bodies[idx].angular_vel = angular_vel
+    world.bodies[idx].sleeping = false
+    world.bodies[idx].sleep_timer = 0.0
+}
+
+pub fn RigidWorld.set_sleeping(mut world: RigidWorld, body_id: u32, sleeping: bool = false) -> () fails { Error } {
+    let idx = world.body_index(body_id)?
+    world.bodies[idx].sleeping = sleeping
+    if sleeping {
+        world.bodies[idx].linear_vel = floki_math.vec3(0.0, 0.0, 0.0)
+        world.bodies[idx].angular_vel = floki_math.vec3(0.0, 0.0, 0.0)
+        world.bodies[idx].sleep_timer = world.config.sleep.time_to_sleep_s
+    } else {
+        world.bodies[idx].sleep_timer = 0.0
+    }
+}
+
+pub fn RigidWorld.apply_impulse(
+    mut world: RigidWorld,
+    body_id: u32,
+    impulse: floki_math.Vec3,
+    world_point: floki_math.Vec3,
+) -> () fails { Error } {
+    if !impulse.is_finite() || !world_point.is_finite() {
+        fail .NonFinite { field: "impulse" }
+    }
+    let idx = world.body_index(body_id)?
+    if !world.bodies[idx].is_dynamic() { return }
+    let r = world_point.sub(world.bodies[idx].position)
+    let inv_m = world.bodies[idx].inv_mass
+    let inv_i = world_inv_inertia(world.bodies[idx].orientation, world.bodies[idx].inv_inertia_local)
+    world.bodies[idx].linear_vel = world.bodies[idx].linear_vel.add(impulse.scale(inv_m))
+    world.bodies[idx].angular_vel = world.bodies[idx].angular_vel.add(inv_i.transform(r.cross(impulse)))
+    if impulse.length() >= world.config.sleep.wake_impulse_threshold {
+        world.bodies[idx].sleeping = false
+        world.bodies[idx].sleep_timer = 0.0
+    }
+}
+
+pub fn RigidWorld.apply_torque_impulse(
+    mut world: RigidWorld,
+    body_id: u32,
+    torque_impulse: floki_math.Vec3,
+) -> () fails { Error } {
+    if !torque_impulse.is_finite() { fail .NonFinite { field: "torque_impulse" } }
+    let idx = world.body_index(body_id)?
+    if !world.bodies[idx].is_dynamic() { return }
+    let inv_i = world_inv_inertia(world.bodies[idx].orientation, world.bodies[idx].inv_inertia_local)
+    world.bodies[idx].angular_vel = world.bodies[idx].angular_vel.add(inv_i.transform(torque_impulse))
+    if torque_impulse.length() >= world.config.sleep.wake_impulse_threshold {
+        world.bodies[idx].sleeping = false
+        world.bodies[idx].sleep_timer = 0.0
+    }
+}
+
+pub fn RigidWorld.add_joint(
+    mut world: RigidWorld,
+    body_a: u32,
+    body_b: u32,
+    local_anchor_a: floki_math.Vec3,
+    local_anchor_b: floki_math.Vec3,
+    kind: JointKind,
+    break_force_n: f64,
+    break_torque_nm: f64,
+) -> u32 fails { Error } {
+    if body_a == body_b { fail .InvalidTopology { field: "joint.self_link" } }
+    let _ = world.body_index(body_a)?
+    let _ = world.body_index(body_b)?
+    if !local_anchor_a.is_finite() || !local_anchor_b.is_finite() ||
+        !std.f64.is_finite(break_force_n) || !std.f64.is_finite(break_torque_nm) {
+        fail .NonFinite { field: "joint" }
+    }
+    if break_force_n < 0.0 || break_torque_nm < 0.0 {
+        fail .InvalidParam { field: "joint.break_limits" }
+    }
+    let id = world.next_joint_id
+    world.next_joint_id += 1
+    world.joints.push(RigidJoint {
+        id,
+        body_a,
+        body_b,
+        local_anchor_a,
+        local_anchor_b,
+        kind,
+        break_force_n,
+        break_torque_nm,
+        broken: false,
+        broken_tick: .None,
+        acc_lin: floki_math.vec3(0.0, 0.0, 0.0),
+        acc_ang: floki_math.vec3(0.0, 0.0, 0.0),
+        last_force_n: 0.0,
+        last_torque_nm: 0.0,
+    })
+    id
+}
+
+pub fn RigidWorld.add_bond(
+    mut world: RigidWorld,
+    body_a: u32,
+    body_b: u32,
+    material: BondMaterial,
+    world_anchor: floki_math.Vec3,
+    world_normal_a_to_b: floki_math.Vec3,
+    area_m2: f64,
+    break_force_n: f64,
+    shear_limit_n: f64,
+    break_torque_nm: f64,
+) -> u32 fails { Error } {
+    let ia = world.body_index(body_a)?
+    let ib = world.body_index(body_b)?
+    let ba = world.bodies[ia]
+    let bb = world.bodies[ib]
+    let la = world_to_local(ba.position, ba.orientation, world_anchor)
+    let lb = world_to_local(bb.position, bb.orientation, world_anchor)
+    let ln_a = ba.orientation.conjugate().rotate(world_normal_a_to_b)
+    let rot_off = quat_normalize(ba.orientation.conjugate().mul(bb.orientation))
+    let id = world.next_bond_id
+    world.next_bond_id += 1
+    let bond = FractureBond.new(
+        id, body_a, body_b, material, la, lb, ln_a, rot_off,
+        BondLimits { area_m2, break_force_n, shear_limit_n, break_torque_nm },
+    )?
+    world.bonds.push(bond)
+    id
+}
+
+/// Convenience builder creating a bonded `cols x rows` masonry/fracture wall
+/// standing on `base_y` centered horizontally at `(origin_x, origin_z)` with
+/// exact face-adjacent `FractureBond` welds between every neighboring brick.
+/// Returns `(shard_body_ids, bond_ids)`.
+pub fn RigidWorld.add_bonded_wall(
+    mut world: RigidWorld,
+    cols: u32,
+    rows: u32,
+    brick_size: floki_math.Vec3,
+    origin_x: f64,
+    base_y: f64,
+    origin_z: f64,
+    material: BondMaterial,
+    break_force_n: f64,
+    shear_limit_n: f64,
+    break_torque_nm: f64,
+) -> (Vec<u32>, Vec<u32>) fails { Error } {
+    if cols == 0 || rows == 0 { fail .InvalidParam { field: "wall.dimensions" } }
+    if !brick_size.is_finite() || brick_size.x <= 0.0 || brick_size.y <= 0.0 || brick_size.z <= 0.0 {
+        fail .InvalidParam { field: "wall.brick_size" }
+    }
+    let spec = material.spec()
+    let he = brick_size.scale(0.5)
+    let vol = brick_size.x * brick_size.y * brick_size.z
+    let brick_mass = vol * spec.density_kg_m3
+    let surf = RigidMaterial {
+        restitution: spec.restitution,
+        friction: spec.friction,
+        density: spec.density_kg_m3,
+        combine_rule: .Min,
+    }
+    let body_ids = Vec.with_capacity<u32>((cols * rows).to_u64())
+    let bond_ids = Vec.new<u32>()
+    let start_x = origin_x - 0.5 * (cols.to_f64() - 1.0) * brick_size.x
+
+    for r in 0..rows {
+        let cy = base_y + (r.to_f64() + 0.5) * brick_size.y
+        for c in 0..cols {
+            let cx = start_x + c.to_f64() * brick_size.x
+            let shape = CollisionShape.box3(he.x, he.y, he.z)?
+            let bid = world.add_body(
+                .Dynamic, move shape,
+                floki_math.vec3(cx, cy, origin_z), floki_math.Quat.IDENTITY,
+                brick_mass, surf, 0.06, 0.1, true,
+            )?
+            body_ids.push(bid)
+        }
+    }
+
+    // Horizontal and vertical interface bonds.
+    let area_x = brick_size.y * brick_size.z
+    let area_y = brick_size.x * brick_size.z
+    for r in 0..rows {
+        for c in 0..cols {
+            let idx = (r * cols + c).to_u64()
+            let id_curr = body_ids[idx]
+            let p_curr = world.bodies[world.body_index(id_curr)?].position
+            if c + 1 < cols {
+                let id_right = body_ids[idx + 1]
+                let p_right = world.bodies[world.body_index(id_right)?].position
+                let anchor = p_curr.lerp(p_right, 0.5)
+                let b_id = world.add_bond(
+                    id_curr, id_right, material, anchor, floki_math.vec3(1.0, 0.0, 0.0),
+                    area_x, break_force_n, shear_limit_n, break_torque_nm,
+                )?
+                bond_ids.push(b_id)
+            }
+            if r + 1 < rows {
+                let id_up = body_ids[idx + cols.to_u64()]
+                let p_up = world.bodies[world.body_index(id_up)?].position
+                let anchor = p_curr.lerp(p_up, 0.5)
+                let b_id = world.add_bond(
+                    id_curr, id_up, material, anchor, floki_math.vec3(0.0, 1.0, 0.0),
+                    area_y, break_force_n, shear_limit_n, break_torque_nm,
+                )?
+                bond_ids.push(b_id)
+            }
+        }
+    }
+
+    (move body_ids, move bond_ids)
+}
+
+/// Record a symmetric external two-way coupling exchange (e.g., from Cloth,
+/// SoftBody, Hair, or Fluid) into the shared `floki_sim_core.CouplingLedger`
+/// and apply the impulse directly to the target rigid body.
+pub fn RigidWorld.record_external_coupling(
+    mut world: RigidWorld,
+    external_channel: floki_sim_core.PhysicsChannel,
+    external_body_id: u32,
+    rigid_body_id: u32,
+    frac: f32,
+    world_point: floki_math.Vec3,
+    linear_on_rigid: floki_math.Vec3,
+    angular_on_rigid: floki_math.Vec3,
+) -> () fails { Error } {
+    let idx = world.body_index(rigid_body_id)?
+    world.coupling_ledger.record_exchange(
+        world.tick, frac,
+        external_channel, external_body_id,
+        .Rigid, rigid_body_id,
+        world_point, linear_on_rigid, angular_on_rigid,
+    ) catch { inner => fail .SimCore { inner } }
+    if world.bodies[idx].is_dynamic() {
+        let inv_m = world.bodies[idx].inv_mass
+        let inv_i = world_inv_inertia(world.bodies[idx].orientation, world.bodies[idx].inv_inertia_local)
+        world.bodies[idx].linear_vel = world.bodies[idx].linear_vel.add(linear_on_rigid.scale(inv_m))
+        world.bodies[idx].angular_vel = world.bodies[idx].angular_vel.add(inv_i.transform(angular_on_rigid))
+        world.bodies[idx].sleeping = false
+        world.bodies[idx].sleep_timer = 0.0
+    }
+}
+
+/// Audit strict Newton's 3rd Law global and pairwise momentum balance across
+/// all recorded impulses in the world's `floki_sim_core.CouplingLedger`.
+pub fn RigidWorld.verify_coupling_conservation(
+    world: RigidWorld,
+    tolerance: f64,
+) -> floki_sim_core.ConservationReport fails { Error } {
+    world.coupling_ledger.verify_conservation(tolerance) catch { inner => fail .SimCore { inner } }
+}
+
+/// Total linear momentum (`kg*m/s`) of all dynamic rigid bodies plus debris chips.
+pub fn RigidWorld.total_linear_momentum(world: RigidWorld) -> floki_math.Vec3 {
+    let px = 0.0
+    let py = 0.0
+    let pz = 0.0
+    for b in world.bodies {
+        if !b.is_dynamic() { continue }
+        px += b.mass * b.linear_vel.x
+        py += b.mass * b.linear_vel.y
+        pz += b.mass * b.linear_vel.z
+    }
+    let chip_p = world.debris.total_linear_momentum()
+    floki_math.vec3(px + chip_p.x, py + chip_p.y, pz + chip_p.z)
+}
+
+/// Total angular momentum (`kg*m^2/s`) about world `origin` across dynamic bodies and chips.
+pub fn RigidWorld.total_angular_momentum(world: RigidWorld, origin: floki_math.Vec3) -> floki_math.Vec3 {
+    let lx = 0.0
+    let ly = 0.0
+    let lz = 0.0
+    for b in world.bodies {
+        if !b.is_dynamic() { continue }
+        let r = b.position.sub(origin)
+        let orbital = r.cross(b.linear_vel.scale(b.mass))
+        let iw = world_inertia(b.orientation, b.inv_inertia_local)
+        let spin = iw.transform(b.angular_vel)
+        lx += orbital.x + spin.x
+        ly += orbital.y + spin.y
+        lz += orbital.z + spin.z
+    }
+    for chip in world.debris.chips {
+        let r = chip.position.sub(origin)
+        let orbital = r.cross(chip.velocity.scale(chip.mass))
+        lx += orbital.x
+        ly += orbital.y
+        lz += orbital.z
+    }
+    floki_math.vec3(lx, ly, lz)
+}
+
+/// Export all rigid bodies into GPU ABI `RigidBodyState` records.
+pub fn RigidWorld.export_abi_bodies(world: RigidWorld) -> Vec<RigidBodyState> {
+    let out = Vec.with_capacity<RigidBodyState>(world.bodies.len())
+    for b in world.bodies { out.push(b.to_abi()) }
+    out
+}
+
+/// Export all shapes into GPU ABI `RigidShape` records.
+pub fn RigidWorld.export_abi_shapes(world: RigidWorld) -> Vec<RigidShape> {
+    let out = Vec.with_capacity<RigidShape>(world.bodies.len())
+    for i in 0..world.bodies.len() { out.push(world.bodies[i].to_shape_abi(i.to_u32())) }
+    out
+}
+
+/// Export all active manifold contact points into graph-colored GPU ABI
+/// `ContactConstraint` records.
+pub fn RigidWorld.export_abi_contacts(world: RigidWorld) -> Vec<ContactConstraint> {
+    let keys = world.manifolds.keys_view()
+    let sorted_keys = Vec.with_capacity<ContactPairKey>(keys.len())
+    for k in keys { sorted_keys.push(k) }
+    sorted_keys.sort()
+
+    let is_dyn = Vec.with_capacity<bool>(world.bodies.len())
+    for b in world.bodies { is_dyn.push(b.is_dynamic()) }
+
+    let edge_pairs = Vec.new<(u64, u64)>()
+    let raw = Vec.new<ContactConstraint>()
+    for key in sorted_keys {
+        let .Some(m) = world.manifolds.get_view(key) else { continue }
+        let ia = world.body_id_to_index.lookup(key.body_a) ?? 0
+        let ib = world.body_id_to_index.lookup(key.body_b) ?? 0
+        for pt in m.points {
+            edge_pairs.push((ia, ib))
+            raw.push(ContactConstraint {
+                body_a: ia.to_u32(),
+                body_b: ib.to_u32(),
+                island_id: 0,
+                color_id: 0,
+                px: pt.world_point.x.to_f32(),
+                py: pt.world_point.y.to_f32(),
+                pz: pt.world_point.z.to_f32(),
+                depth: pt.depth.to_f32(),
+                nx: pt.normal.x.to_f32(),
+                ny: pt.normal.y.to_f32(),
+                nz: pt.normal.z.to_f32(),
+                restitution: m.restitution.to_f32(),
+                jn_accum: pt.normal_impulse.to_f32(),
+                jt1_accum: pt.tangent1_impulse.to_f32(),
+                jt2_accum: pt.tangent2_impulse.to_f32(),
+                friction: m.friction.to_f32(),
+            })
+        }
+    }
+    let (colors, _) = color_contact_edges(world.bodies.len(), is_dyn.view_of(), edge_pairs.view_of())
+    for i in 0..raw.len() {
+        raw[i].color_id = colors[i]
+    }
+    raw
+}
+
+/// Export all fracture bonds into GPU ABI `BondedLink` records.
+pub fn RigidWorld.export_abi_bonds(world: RigidWorld) -> Vec<BondedLink> {
+    let out = Vec.with_capacity<BondedLink>(world.bonds.len())
+    for bond in world.bonds {
+        let ia = world.body_id_to_index.lookup(bond.body_a) ?? 0
+        let ba = world.bodies[ia]
+        let wa = ba.position.add(ba.orientation.rotate(bond.local_anchor_a))
+        let wn = ba.orientation.rotate(bond.local_normal_a)
+        out.push(bond.to_abi(wa, wn))
+    }
+    out
+}
+
+/// Export all persistent debris chips into GPU ABI `DebrisChip` records.
+pub fn RigidWorld.export_abi_debris(world: RigidWorld) -> Vec<DebrisChip> {
+    world.debris.export_abi()
+}

@@ -36,7 +36,7 @@ Use the CLI that created the project to reproduce a build. To adopt a newer SDK,
 
 The pinned host supports [streaming MOV delivery](../../docs/mux.md#stream-a-camera). During [offline verification](../film_host/README.md), it releases the decoded frame ledger before reading `delivery.json` and checks both movies against the same per-frame audio digests. The 64 MiB limit applies to each JSON file.
 
-Keep `workspace.blood` and `show/package.blood` unchanged. The starter provides one 150-frame, 30 fps, 1920 by 1080 shot with silent stereo sound. Edit `show/direction.blood` and add Blood files under `show/` with portable filenames. A legacy `film/` directory, extra host sources, nested manifests, links or capability changes fail project validation. Run only trusted projects and binaries.
+Keep `workspace.blood` and `show/package.blood` unchanged. The starter provides one 150-frame, 30 fps, 1920 by 1080 shot with one tracked foreground subject (`id: 1`) and silent stereo placeholder audio. Running `--lint` on the fresh silent starter passes scene and subject coverage (`tracked_entities: 1`, `coverage_complete: true`) and intentionally exits `1` on the strict BS.1770-4 programme audio gate (`LoudnessUnavailable`, `PeakUnavailable`, and `SilenceHole`) until recorded programme audio is supplied. Edit `show/direction.blood` and add Blood files under `show/` with portable filenames. A legacy `film/` directory, extra host sources, nested manifests, links or capability changes fail project validation. Run only trusted projects and binaries.
 
 Both commands validate the project and run `blood --frozen check show` against its lock before downloading anything. SDK resolution is owned by [the local SDK cache](film/sdk_cache.blood) in three deterministic modes:
 
@@ -62,7 +62,7 @@ floki film build my_short.blood [--target ...] [--opt z|3] [--lto full|thin] [--
 floki film run my_short.blood [--sdk-dir PATH] [--opt z|3] [--lto full|thin] [-- binary options]
 ```
 
-The file must be a regular UTF-8 `.blood` source declaring `namespace show`, `pub struct State`, and `pub layer Film(state: State): floki_film_show.FilmShow` with no `std.Unsafe`, `floki_gpu`, or `floki_film_host` references. The CLI validates the source statically (reporting structured issues with `"fix"` hints on invalid paths, syntax markers, or forbidden references), synthesizes a deterministic content-hashed scratch workspace wired to the verified local SDK cache or `--sdk-dir` while keeping `show` capability-free (`caps: []`) and pinned to the SDK's `package.lock`, and compiles `film.main`. `floki film run FILE.blood` caches the compiled binary with a SHA-256 verified `quick-build.json` receipt so repeat runs for unchanged source skip recompilation and forward extra arguments directly to the film binary (defaulting to `--lint` when no binary arguments are supplied). `floki film run DIR` builds a full film project if needed and spawns its binary.
+The file must be a regular UTF-8 `.blood` source declaring `namespace show`, `pub struct State`, and `pub layer Film(state: State): floki_film_show.FilmShow` with no `std.Unsafe`, `floki_gpu`, or `floki_film_host` references. The CLI validates the source statically (reporting structured issues with `"fix"` hints on invalid paths, syntax markers, or forbidden references), fingerprints the resolved SDK tree digest, SDK `package.lock`, host wrapper template, compiler identity (`blood --version` and toolchain env), target/opt/lto flags, and show source digest before declaring any cache hit, synthesizes a content-hashed scratch workspace wired to the verified local SDK cache or `--sdk-dir` while keeping `show` capability-free (`caps: []`), and compiles `film.main`. `floki film run FILE.blood` verifies its schema 2 `quick-build.json` receipt (including SDK tree, lock, compiler, source, and binary digests) so in-place `--sdk-dir` edits, cache tampering, compiler upgrades, or source edits automatically trigger a clean rebuild; unchanged runs reuse the cached binary and forward extra arguments directly (defaulting to `--lint`). `floki film run DIR` verifies the same project, SDK, compiler, and flag fingerprint against `out/.floki-run-receipt.json`, rebuilding automatically whenever project files, `--sdk-dir`, flags, or compiler identity change.
 
 `film verify|render|deliver|serve|watch DIR ...` (and direct `film --serve [DIR] ...` / `film --watch [DIR] [PATH ...]`) spawns the built film binary at `DIR/out/film.exe` on Windows, `DIR/out/film` elsewhere, or `--binary PATH`, maps `verify`/`render`/`deliver`/`serve`/`watch` to `--verify`/`--render`/`--deliver`/`--serve`/`--watch`, strips `--binary`, forwards standard streams and returns its exit code. The film binary runs `--lint`, `--params`, `--set K=V`, `--dump-layout`, `--still`, `--stills`, `--preview`, `--crop`, `--pick`, `--render`, `--verify`, `--deliver`, `--serve` and `--watch`. Windows device capture commands require `--enable-hardware INDEX` and offline optics artifacts; `--deliver` encodes and muxes the requested codec at the requested GOP and QP into a new output directory and verifies the written movies and records (Windows x64 NVIDIA NVENC via `deliver_frames`, and macOS arm64 Apple Silicon Metal 3 + VideoToolbox `.MetalPair`/`.Nv12Upload` + AudioToolbox via `floki_film_host`'s Metal host entry points). `--verify --deliver DIR` verifies a delivery directory offline. The workspace [DAG check](dag.blood) enforces 215 direct package grants across all 49 packages, including `floki_film_host`'s typed Metal grants (`visibility`, `ink`, `pass`, `mtl`, `metal`, `film_pass`, `film_metal`). See [pkg/film_host/README.md](../film_host/README.md) for the runtime contract, delivery output schema, error fields, exact clock arithmetic, cache identity, reports and current gaps, and see [ADR 0008](../../docs/adr/0008-film-runtime-show-boundary.md). The old `film plan` and `film preview` wrapper commands and authored `film.plan.json` files are superseded.
 
@@ -85,6 +85,8 @@ Use a regular, single-link input file and a new output name in an existing, trus
 Exit 0 prints one schema 1 `film_remux` JSON record. Compare `source_sha256`, `video_sha256` and `pcm_sha256` with the approved master. Use `file_bytes` and `sha256` to check the published MP4. The record also gives `output`, `codec` (`"h264"` or `"hevc"`), `width`, `height`, `fps`, `fps_num`, `fps_den`, `timescale`, `sample_delta`, `frames`, `stereo_pairs` and `aac_packets`. The pair count excludes AAC priming and padding. Review decoded playback before release.
 
 Exit 2 indicates invalid arguments. Exit 1 indicates a media, file or reporting error. If writing the report fails after publication, the verified MP4 remains in place. After an interruption inspect any existing files before retrying with a fresh name.
+
+The underlying [floki_interop container stack](../interop/README.md) unifies MOV and MP4 ISO-BMFF handling under `pkg/interop/container/`, preserves exact AAC packet durations and edit lists on MP4 passthrough, and satisfies the regular 25-module folder ceiling without a `pkg/interop` exception in [standards/limits.blood](standards/limits.blood).
 
 ## Inspect, check and map an edit list
 
@@ -562,6 +564,8 @@ The [platform tests](rigid/device_tests.blood) print adapter, plan and
 readback identities, fences and timing brackets. The [observations](rigid/evidence_tests.blood)
 check the captured values and reseal corrupted copies to test rejection.
 
+Decomposing `pkg/rigid/shaders.blood` into [rigid shaders](../rigid/shaders/headers.blood) and `pkg/rigid/solver.blood` into [rigid solver modules](../rigid/solver/world.blood) retired both rigid ceilings from [the limits table](standards/limits.blood), and [proof_beacon.blood](proof_beacon.blood), [proof_beacon_contact.blood](proof_beacon_contact.blood), and [proof_convoy_physics.blood](proof_convoy_physics.blood) align onto `floki_math.Mat3` and `.transform(...)` returned by `floki_rigid`.
+
 ## Verify cloth and strand operations
 
 [Fabric plan tests](fabric/plan_tests.blood) join [deformable uploads](../deformable/README.md#upload-a-fabric-solve) to the [device recipes](../gpu/README.md#dispatch-cloth-and-rod-operations). Run the first command for CPU controls. Reserve the adapter before running the second.
@@ -947,7 +951,7 @@ The [Vulkan compute check](../../docs/vulkan-compute.md) uses the same 72-cell g
 
 ## Measure a guided cargo collapse
 
-[R01 to R08](torture_pile.blood) run for five seconds at 240 Hz. Guides constrain the rotation and depth of the 0.25 m cubes. The [measurements](torture_pile_metrics.blood) cover displacement, peak residual speed, missed supports, per-body impulse imbalance, failed shear limits and event ticks. The hopper uses 256 channels of 16 cubes. R07 changes link topology between existing blocks. R08 uses seeded debris to drive impact shoes. The [guided solver](../rigid/pile_kernels.blood) handles these constraints separately from the six-degree-of-freedom rigid world.
+[R01 to R08](torture_pile.blood) run for five seconds at 240 Hz. Guides constrain the rotation and depth of the 0.25 m cubes. The [measurements](torture_pile_metrics.blood) cover displacement, peak residual speed, missed supports, per-body impulse imbalance, failed shear limits and event ticks. The hopper uses 256 channels of 16 cubes. R07 changes link topology between existing blocks. R08 uses seeded debris to drive impact shoes. The [guided solver](../rigid/pile_kernels/scene.blood) handles these constraints separately from the six-degree-of-freedom rigid world.
 
 ## Inspect a Windows device
 
@@ -1195,7 +1199,7 @@ The [delivery path](showcase_delivery.blood) checks the [ordered frame list](sho
 
 ## Follow a dam break and rising plume
 
-[E01 and E02](torture_continuum.blood) advance for 1,200 ticks at 240 Hz. E01 releases a 384 kg column under gravity and records the first crossing of 1.2 m. E02 heats the lower boundary of a gas volume and tracks the first hot soot at 0.4 m. The [transport checks](torture_continuum_metrics.blood) account for particle mass and grid transfers separately from fuel, smoke and venting. Keep the [resident state](../continuum/effect_kernels.blood) at each step for exact comparisons.
+[E01 and E02](torture_continuum.blood) advance for 1,200 ticks at 240 Hz. E01 releases a 384 kg column under gravity and records the first crossing of 1.2 m. E02 heats the lower boundary of a gas volume and tracks the first hot soot at 0.4 m. The [transport checks](torture_continuum_metrics.blood) account for particle mass and grid transfers separately from fuel, smoke and venting. Keep the [resident state](../continuum/effects/kernels.blood) at each step for exact comparisons.
 
 ## Inspect an Apple device
 
@@ -1244,6 +1248,8 @@ Structured JSON error responses include an additive, deterministic `"fix"` strin
 [S01 through S59](torture_soft.blood) run for 1,200 ticks at 240 Hz. Moving tools, bending forces, torque, paired contact and thin strata load tetrahedral meshes of up to 41,000 nodes. The [measurements](torture_soft_metrics.blood) include signed volume in m³, minimum deformation determinant, elastic plus kinetic energy in joules, peak displacement so far and current maximum distance from rest in millimetres. Each [state record](torture_soft_record.blood) stores one 32-byte little-endian row per node. Seven binary32 values give XYZ displacement in metres, normal impulse in N·s and XYZ velocity in metres per second. A `u32` tick closes the row.
 
 Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_soft_loads_tests.blood` after the frozen check to repeat the [full CPU sweep](torture_soft_loads_tests.blood). The tests check the state size at every tick and require one measured event per case. At tick 1,200 the farthest node must have recovered more than half of the largest displacement reached during the run.
+
+Both [torture_soft_mesh.blood](torture_soft_mesh.blood) and [torture_soft_metrics.blood](torture_soft_metrics.blood) share `floki_math.Mat3` with `pkg/deformable` and `pkg/continuum`, and retiring the four legacy ceilings for `pkg/continuum` (`mpm_apic`, `pyro`, `shaders`) and `pkg/physics` (60 root files) decomposed those solvers into acyclic domain subfolders under the regular limits.
 
 ## Inspect an offline asset pack
 

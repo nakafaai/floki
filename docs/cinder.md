@@ -37,7 +37,7 @@ For a 180-degree shutter centred in each frame, use times `(frame + 0.25 + (stra
 
 ## Follow a parcel
 
-The [source model](../pkg/physics/cinder.blood) reconstructs the last 192 parcel ages at 240 Hz. It includes a history before the first exposure, so the first frame sees a burning fire. Each sample starts from its absolute shutter time. The order of frame requests has no effect on a later frame.
+The [source model](../pkg/physics/studies/cinder/vent.blood) reconstructs the last 192 parcel ages at 240 Hz. It includes a history before the first exposure, so the first frame sees a burning fire. Each sample starts from its absolute shutter time. The order of frame requests has no effect on a later frame.
 
 1. A fissure releases preheated volatiles into a moving air stream. The [billet coordinates](../pkg/render/studies/cinder/fuel.blood) locate a dozen outlets on the wood, including two smouldering sources. Each outlet sets a diameter, a fuel flow and a lateral exit velocity.
 2. Entrained air supplies oxygen and raises the heat capacity of the mixture. The reaction consumes fuel and oxygen. Blue emission follows the power released in fresh gas. As more of the charge burns, soot forms and its thermal radiation becomes dominant. Smouldering wood releases soot from the start.
@@ -55,7 +55,7 @@ The [bark](../pkg/render/studies/cinder/bark.blood) follows the twist of the woo
 
 The pressure pulse parts the banks of the main split around a fixed root. Recess depth, local air access and ash cover set the glow at each vertex. The pulse heats exposed carbon near the vent. The set of emitting triangles stays fixed as the banks move. This is a reduced surface response. Gas transport and oxidation use the separate parcel model above.
 
-[Carbon flakes](../pkg/physics/cinder_spark.blood) leave that same vent. Their birth times sample the pressure release, with occasional independent sparks from other fissures. The solver advances gravity, drag and cooling to the exact shutter time. Oxidation thins the carbon and returns heat to its surface. The [spark geometry](../pkg/render/studies/cinder/spark.blood) follows each flake's orientation. Its apparent streak comes from shutter integration.
+[Carbon flakes](../pkg/physics/studies/cinder/spark.blood) leave that same vent. Their birth times sample the pressure release, with occasional independent sparks from other fissures. The solver advances gravity, drag and cooling to the exact shutter time. Oxidation thins the carbon and returns heat to its surface. The [spark geometry](../pkg/render/studies/cinder/spark.blood) follows each flake's orientation. Its apparent streak comes from shutter integration.
 
 Each [fallen coal](../pkg/render/studies/cinder/clinker.blood) has a lobed body under separate scales of mineral crust. The body and crust sit on the displaced triangles of the ash bed. Gaps between scales expose a hotter layer. An analytic heat response integrates the charge released at the vent and applies a 280 ms cooling time. Heating falls off with distance. This lets the coals brighten after the crack while their dark crust stays in place.
 
@@ -68,12 +68,12 @@ The [film program](../pkg/gpu/film_program.blood) displaces the lookup with a [c
 ## Check the model and measure setup
 
 ```sh
-blood --frozen test pkg/physics/cinder_tests.blood pkg/physics/cinder_spark_tests.blood --engine native
+blood --frozen test pkg/physics/studies/cinder/vent_tests.blood pkg/physics/studies/cinder/spark_tests.blood --engine native
 blood --frozen test pkg/gpu/cinder_medium_tests.blood pkg/render/studies/cinder/scene_tests.blood pkg/render/studies/cinder/motion_tests.blood --engine native
 blood --frozen test pkg/render/studies/cinder/wood_tests.blood pkg/render/studies/cinder/volume_tests.blood --engine native
 ```
 
-The [reaction tests](../pkg/physics/cinder_tests.blood) cover energy, oxygen, soot growth, the divergence of the smaller rolls and repeatable time sampling. The [medium tests](../pkg/render/studies/cinder/volume_tests.blood) reverse the strain, distinguish fresh gas from scattering smoke and check the integral of each band. A host that grades smoke by colour should preserve blue light with high emission relative to extinction at the root.
+The [reaction tests](../pkg/physics/studies/cinder/vent_tests.blood) cover energy, oxygen, soot growth, the divergence of the smaller rolls and repeatable time sampling. The [medium tests](../pkg/render/studies/cinder/volume_tests.blood) reverse the strain, distinguish fresh gas from scattering smoke and check the integral of each band. A host that grades smoke by colour should preserve blue light with high emission relative to extinction at the root.
 
 The [wood tests](../pkg/render/studies/cinder/wood_tests.blood) follow shared edges around the split and across both cuts in the packed film geometry. They check that the lens sees the vent while the wood hides the root. Eight samples spaced 1/120 second apart check the movement, normals and material of each triangle during the release. The remaining CPU checks cover the volume boundary, ash and coal closure, spark flight and framing. Inspect the rendered exposures to judge flame width, visibility through smoke and motion blur.
 

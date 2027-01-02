@@ -47,7 +47,7 @@ The graph takes ownership of its arrays when compiled. Keep the resulting progra
 
 A [window](../pkg/render/comp/pixels.blood) starts at signed pixel center `(x, y)`. X increases rightward and Y downward. The last center is `(x + width - 1, y + height - 1)`. Supply exactly `width * height` samples, left to right and top to bottom. A smaller source window is transparent elsewhere. Operations see transparent black outside the working canvas. Include overscan in the canvas before applying transforms or filters, then request the display crop.
 
-For the [profiled EXR reader](../pkg/interop/exr.blood), use a caller that can already access both packages. The bridge below accepts the explicit ACEScg profile and preserves the data window origin. The caller retains the original metadata and data planes. The render package only consumes core values.
+For the [profiled EXR reader](../pkg/interop/exr/codec.blood), use a caller that can already access both packages. The bridge below accepts the explicit ACEScg profile and preserves the data window origin. The caller retains the original metadata and data planes. The render package only consumes core values.
 
 ```blood
 namespace example_comp

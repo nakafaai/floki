@@ -1,0 +1,438 @@
+/// Streaming fast-start ISO-BMFF remuxer for MP4 (`avc1`/`hvc1`/`hev1`) inputs
+/// and auto-detecting `remux_source` dispatcher (MOV / MP4 / raw Annex-B).
+namespace floki_interop
+
+priv fn read_window_bytes(mut input: MovWindow, offset: u64, length: u64)
+    -> Vec<u8> needs { MovSource } fails { MovDeliveryError } {
+    if length > STREAM_MOOV_LIMIT { fail .Limit }
+    let out = Vec.with_capacity<u8>(length)
+    mov_visit(mut input, offset, length) { piece =>
+        out.push_bytes(piece)
+    } catch { reason => fail .Master(reason) }
+    out
+}
+
+priv fn read_nal_len(mut input: MovWindow, pos: u64, len_sz: u64)
+    -> u64 needs { MovSource } fails { MovDeliveryError } {
+    let raw = mov_field(mut input, pos, len_sz) catch { reason => fail .Master(reason) }
+    let n = 0u64
+    for i in 0..len_sz { n = (n << 8u64) | raw[i].to_u64() }
+    n
+}
+
+priv fn mp4_unique_param(list: [Vec<u8>]) -> Vec<u8> fails { MovDeliveryError } {
+    if list.is_empty() { return [] }
+    let first = list[0].view_of()
+    for i in 1..list.len() {
+        if list[i].view_of() != first { fail .Master(.ParameterSet) }
+    }
+    list[0].clone()
+}
+
+priv fn mp4_passthrough_audio(
+    parsed: ParsedMp4,
+    clock: VideoClock,
+    video_frames: u64,
+) -> AudioIndex fails { MovDeliveryError } {
+    let audio = AudioIndex {}
+    if parsed.audio_tracks.is_empty() { return audio }
+    let at: view AudioTrackInfo = parsed.audio_tracks[0]
+    if !at.is_mp4a || at.sample_rate != AAC_SAMPLE_RATE || at.timescale != AAC_SAMPLE_RATE
+        || at.channels != 2u16 || at.audio_specific_config.is_empty() || at.samples.is_empty()
+    {
+        fail .Master(.Audio)
+    }
+    audio.sizes.reserve(at.samples.len())
+    let coded_total = 0u64
+    for s in at.samples {
+        if s.duration == 0u32 || s.duration > AAC_FRAME_SAMPLES { fail .Clock }
+        coded_total = std.u64.checked_add(coded_total, s.duration.to_u64()) catch { _ => fail .Clock }
+        audio.sizes.push(s.size)
+        let run_n = audio.stts_runs.len()
+        if run_n > 0u64 && audio.stts_runs[run_n - 1u64].1 == s.duration {
+            audio.stts_runs[run_n - 1u64].0 += 1u32
+        } else {
+            audio.stts_runs.push((1u32, s.duration))
+        }
+    }
+    if at.duration != coded_total { fail .Clock }
+    audio.stsd = build_audio_stsd(at.sample_rate, at.channels, at.audio_specific_config.view_of(), DELIVERY_AAC_BITRATE)
+    let exact_int_rate = clock.fps_den == 1u32 && AAC_SAMPLE_RATE % clock.fps_num == 0u32
+    if !at.has_edts {
+        audio.emit_edts = false
+        audio.delay = 0u32
+        audio.samples = coded_total
+        let tol: u64 = if exact_int_rate { 0u64 } else { 1u64 }
+        if !av_duration_within_samples(clock, video_frames, coded_total, tol) { fail .Clock }
+        return audio
+    }
+    if at.elst_entries.len() != 1u64 { fail .Clock }
+    let e = at.elst_entries[0]
+    if e.media_rate_integer != 1i16 || e.media_rate_fraction != 0i16
+        || e.media_time < 0i64 || e.media_time > std.u32.MAX.to_i64()
+        || e.segment_duration == 0u64
+    {
+        fail .Clock
+    }
+    let delay = e.media_time.to_u64()
+    let min_needed = mul_div_floor_u64(e.segment_duration, AAC_SAMPLE_RATE.to_u64(), parsed.movie_timescale.to_u64()) catch {
+        _ => fail .Clock
+    }
+    if delay > coded_total || min_needed > coded_total - delay { fail .Clock }
+    let visible_raw = mul_div_round_u64(e.segment_duration, AAC_SAMPLE_RATE.to_u64(), parsed.movie_timescale.to_u64()) catch {
+        _ => fail .Clock
+    }
+    let visible = std.num.min(visible_raw, coded_total - delay)
+    if visible == 0u64 { fail .Clock }
+    let half_tick = (AAC_SAMPLE_RATE.to_u64() + parsed.movie_timescale.to_u64()) / (2u64 * parsed.movie_timescale.to_u64())
+    if half_tick >= AAC_FRAME_SAMPLES.to_u64() / 2u64 { fail .Clock }
+    let tol = if exact_int_rate && parsed.movie_timescale == clock.timescale {
+        0u64
+    } else {
+        std.num.max(1u64, half_tick)
+    }
+    if !av_duration_within_samples(clock, video_frames, visible, tol) { fail .Clock }
+    let out_seg_dur = mul_div_round_u64(e.segment_duration, clock.timescale.to_u64(), parsed.movie_timescale.to_u64()) catch {
+        _ => fail .Clock
+    }
+    audio.emit_edts = true
+    audio.delay = delay.to_u32()
+    audio.samples = visible
+    audio.edts_segment_duration = .Some(out_seg_dur)
+    audio
+}
+
+priv fn remux_pinned_mp4(
+    mut input: MovWindow,
+    expected_sha256: str,
+    codec_filter: Option<MuxCodec>,
+    expected_rate: Option<(u32, u32)>,
+    emit: (u64, [u8]) -> () fails E,
+) -> MovDelivery needs { MovSource } fails { MovDeliveryError, E } {
+    let top = mov_scan(mut input, 0u64, input.length, 64u64) catch { reason => fail .Master(reason) }
+    let moov_opt: Option<MovBox> = .None
+    let mdat_opt: Option<u64> = .None
+    for bx in top {
+        if bx.tag == FOURCC_MOOV && moov_opt.is_none() { moov_opt = .Some(bx) }
+        else if bx.tag == FOURCC_MDAT && mdat_opt.is_none() { mdat_opt = .Some(bx.box_start) }
+    }
+    let .Some(moov_bx) = moov_opt else { fail .Master(.Structure) }
+    let moov_body = read_window_bytes(mut input, moov_bx.body_start, moov_bx.body_end - moov_bx.body_start)?
+    let parsed = parse_mp4_metadata(moov_body.view_of(), input.length, moov_bx.box_start, mdat_opt) catch {
+        _ => fail .Master(.Structure)
+    }
+    if parsed.video_tracks.len() != 1u64 || parsed.audio_tracks.len() > 1u64 {
+        fail .Master(.Structure)
+    }
+    let vt: view VideoTrackInfo = parsed.video_tracks[0]
+    let codec: MuxCodec = if vt.is_avc1 { .H264 }
+        else if vt.is_hvc1 || vt.is_hev1 { .Hevc }
+        else { fail .Codec }
+    if codec_filter is .Some(want) && codec != want { fail .Codec }
+    if vt.samples.is_empty() || vt.samples.len() > STREAM_MAX_FRAMES || vt.has_ctts_nonzero {
+        fail .Clock
+    }
+    if vt.has_edts {
+        if vt.elst_entries.len() != 1u64 { fail .Clock }
+        let ve = vt.elst_entries[0]
+        let exp_v_seg = mul_div_round_u64(vt.duration, parsed.movie_timescale.to_u64(), vt.timescale.to_u64()) catch {
+            _ => fail .Clock
+        }
+        if ve.media_time != 0i64 || ve.media_rate_integer != 1i16 || ve.media_rate_fraction != 0i16
+            || ve.segment_duration != exp_v_seg
+        {
+            fail .Clock
+        }
+    }
+    let delta = vt.samples[0].duration
+    for s in vt.samples {
+        if s.duration != delta { fail .Clock }
+    }
+    let clock = VideoClock.from_rational(vt.timescale, delta) catch { _ => fail .Clock }
+    if expected_rate is .Some((req_num, req_den)) {
+        let want = VideoClock.from_rational(req_num, req_den) catch { _ => fail .Clock }
+        if clock != want { fail .Clock }
+    }
+
+    let nal_len_sz = 4u64
+    let vps: Vec<u8> = []
+    let sps: Vec<u8> = []
+    let pps: Vec<u8> = []
+    let config_payload: Vec<u8> = []
+    let rewrite_samples = vt.is_hev1
+    match codec {
+        .H264 => {
+            let avc = parse_avcc(vt.avcc.view_of()) catch { _ => fail .Master(.ParameterSet) }
+            nal_len_sz = avc.nal_length_size
+            if nal_len_sz == 0u64 || nal_len_sz > 4u64 { fail .Master(.ParameterSet) }
+            if avc.sps_list.is_empty() || avc.pps_list.is_empty() { fail .Master(.ParameterSet) }
+            sps = mp4_unique_param(avc.sps_list.view_of())?
+            pps = mp4_unique_param(avc.pps_list.view_of())?
+            let sps_info = parse_h264_sps(sps.view_of()) catch { _ => fail .Master(.ParameterSet) }
+            if sps_info.width != vt.width || sps_info.height != vt.height { fail .Master(.Extent) }
+            let mbs = (sps_info.coded_width / 16u32).to_u64() * (sps_info.coded_height / 16u32).to_u64()
+            if !avc_level_allows(sps.view_of(), mbs, clock) { fail .Level }
+            if nal_len_sz != 4u64 {
+                rewrite_samples = true
+                config_payload = build_avcc_payload(sps.view_of(), pps.view_of())
+            } else {
+                config_payload = vt.avcc.clone()
+            }
+        }
+        .Hevc => {
+            let hvc = parse_hvcc(vt.hvcc.view_of()) catch { _ => fail .Master(.ParameterSet) }
+            nal_len_sz = hvc.nal_length_size
+            if nal_len_sz == 0u64 || nal_len_sz > 4u64 { fail .Master(.ParameterSet) }
+            vps = mp4_unique_param(hvc.vps_list.view_of())?
+            sps = mp4_unique_param(hvc.sps_list.view_of())?
+            pps = mp4_unique_param(hvc.pps_list.view_of())?
+            if nal_len_sz != 4u64 || vps.is_empty() || sps.is_empty() || pps.is_empty() {
+                rewrite_samples = true
+            }
+            if !rewrite_samples {
+                let sps_info = parse_hevc_sps(sps.view_of()) catch { _ => fail .Master(.ParameterSet) }
+                if sps_info.width != vt.width || sps_info.height != vt.height { fail .Master(.Extent) }
+                if !hevc_level_allows(sps_info.level_idc, sps_info.coded_width, sps_info.coded_height, clock) {
+                    fail .Level
+                }
+                config_payload = vt.hvcc.clone()
+            }
+        }
+    }
+
+    // Pass 1: inspect every sample through bounded 64 KiB windows, compute stripped
+    // `hvc1`/`avc1` sample sizes, capture/verify any in-band `hev1` VPS/SPS/PPS, and build `stss`.
+    let v_sizes = Vec.with_capacity<u32>(vt.samples.len())
+    let v_sync = Vec.new<u32>()
+    let v_payload = 0u64
+    for i in 0..vt.samples.len() {
+        let s = vt.samples[i]
+        let cur = s.offset
+        let end = s.offset + s.size.to_u64()
+        let out_size = 0u64
+        let is_sync = false
+        while cur < end {
+            if end - cur < nal_len_sz { fail .Master(.Sample) }
+            let nlen = read_nal_len(mut input, cur, nal_len_sz)?
+            cur += nal_len_sz
+            if nlen < 2u64 || nlen > end - cur { fail .Master(.Sample) }
+            let b0 = mov_field(mut input, cur, 1u64) catch { reason => fail .Master(reason) }
+            let head = b0[0]
+            if (head & 0x80u8) != 0u8 { fail .Master(.Sample) }
+            let strip = false
+            match codec {
+                .H264 => {
+                    let k = head & 31u8
+                    if k == 5u8 { is_sync = true }
+                    if k == 7u8 {
+                        if !rewrite_samples { fail .Master(.ParameterSet) }
+                        capture_unique_window_param(mut input, cur, nlen, mut sps)?
+                        strip = true
+                    } else if k == 8u8 {
+                        if !rewrite_samples { fail .Master(.ParameterSet) }
+                        capture_unique_window_param(mut input, cur, nlen, mut pps)?
+                        strip = true
+                    } else if rewrite_samples && k == 9u8 {
+                        strip = true
+                    }
+                }
+                .Hevc => {
+                    let k = hevc_nal_type(head)
+                    if hevc_nal_is_irap(k) { is_sync = true }
+                    if k == 32u8 {
+                        if !rewrite_samples { fail .Master(.ParameterSet) }
+                        capture_unique_window_param(mut input, cur, nlen, mut vps)?
+                        strip = true
+                    } else if k == 33u8 {
+                        if !rewrite_samples { fail .Master(.ParameterSet) }
+                        capture_unique_window_param(mut input, cur, nlen, mut sps)?
+                        strip = true
+                    } else if k == 34u8 {
+                        if !rewrite_samples { fail .Master(.ParameterSet) }
+                        capture_unique_window_param(mut input, cur, nlen, mut pps)?
+                        strip = true
+                    } else if rewrite_samples && k == 35u8 {
+                        strip = true
+                    }
+                }
+            }
+            if !strip { out_size += 4u64 + nlen }
+            cur += nlen
+        }
+        if out_size == 0u64 || out_size > std.u32.MAX.to_u64() { fail .Master(.Sample) }
+        v_sizes.push(out_size.to_u32())
+        if is_sync { v_sync.push((i + 1u64).to_u32()) }
+        v_payload += out_size
+    }
+    if codec == .Hevc && rewrite_samples {
+        let sps_info = parse_hevc_sps(sps.view_of()) catch { _ => fail .Master(.ParameterSet) }
+        if sps_info.width != vt.width || sps_info.height != vt.height { fail .Master(.Extent) }
+        if !hevc_level_allows(sps_info.level_idc, sps_info.coded_width, sps_info.coded_height, clock) {
+            fail .Level
+        }
+        config_payload = build_hvcc_payload(vps.view_of(), sps.view_of(), pps.view_of()) catch {
+            _ => fail .Master(.ParameterSet)
+        }
+    }
+
+    let audio = mp4_passthrough_audio(parsed, clock, vt.samples.len())?
+    let layout = layout_tracks_for(
+        codec, vt.width, vt.height, clock, .None, config_payload.view_of(),
+        v_sizes.view_of(), v_sync.view_of(), v_payload, audio,
+    ) catch { _ => fail .Limit }
+
+    let out_off = 0u64
+    let file_hash = std.crypto.Sha256.new()
+    let video_hash = std.crypto.Sha256.new()
+    emit(out_off, layout.ftyp.view_of())?
+    file_hash.update(layout.ftyp.view_of())
+    out_off += layout.ftyp.len()
+    emit(out_off, layout.moov.view_of())?
+    file_hash.update(layout.moov.view_of())
+    out_off += layout.moov.len()
+    emit_mdat_header(layout.payload) { bytes =>
+        emit(out_off, bytes)?
+        file_hash.update(bytes)
+        out_off += bytes.len()
+    }?
+
+    // Pass 2: stream video samples (rewriting `hev1` / non-4-byte lengths on the fly)
+    // and optional pass-through AAC packets through the 64 KiB read window.
+    let len_buf: [u8; 4] = [0u8; 4]
+    let copy_win = MovWindow { length: input.length, pins: input.pins.clone() }
+    for s in vt.samples {
+        let cur = s.offset
+        let end = s.offset + s.size.to_u64()
+        if !rewrite_samples {
+            while cur < end {
+                let piece = mov_piece(mut input, cur, end) catch { reason => fail .Master(reason) }
+                emit(out_off, piece)?
+                file_hash.update(piece)
+                video_hash.update(piece)
+                out_off += piece.len()
+                cur += piece.len()
+            }
+        } else {
+            while cur < end {
+                let nlen = read_nal_len(mut input, cur, nal_len_sz)?
+                cur += nal_len_sz
+                let b0 = mov_field(mut input, cur, 1u64) catch { reason => fail .Master(reason) }
+                if !annex_is_param_or_aud(codec, b0[0]) {
+                    let sz = nlen.to_u32()
+                    len_buf[0] = ((sz >> 24u32) & 0xFFu32).to_u8()
+                    len_buf[1] = ((sz >> 16u32) & 0xFFu32).to_u8()
+                    len_buf[2] = ((sz >> 8u32) & 0xFFu32).to_u8()
+                    len_buf[3] = (sz & 0xFFu32).to_u8()
+                    emit(out_off, len_buf)?
+                    file_hash.update(len_buf)
+                    video_hash.update(len_buf)
+                    out_off += 4u64
+                    let ncur = cur
+                    let nend = cur + nlen
+                    while ncur < nend {
+                        let piece = mov_piece(mut copy_win, ncur, nend) catch { reason => fail .Master(reason) }
+                        emit(out_off, piece)?
+                        file_hash.update(piece)
+                        video_hash.update(piece)
+                        out_off += piece.len()
+                        ncur += piece.len()
+                    }
+                }
+                cur += nlen
+            }
+        }
+    }
+
+    let audio_hash = std.crypto.Sha256.new()
+    if parsed.audio_tracks.len() == 1u64 {
+        for s in parsed.audio_tracks[0].samples {
+            let cur = s.offset
+            let end = s.offset + s.size.to_u64()
+            while cur < end {
+                let piece = mov_piece(mut input, cur, end) catch { reason => fail .Master(reason) }
+                emit(out_off, piece)?
+                file_hash.update(piece)
+                audio_hash.update(piece)
+                out_off += piece.len()
+                cur += piece.len()
+            }
+        }
+    }
+
+    MovDelivery {
+        source_sha256: expected_sha256.clone(),
+        video_sha256: std.enc.hex_32(video_hash.finish()),
+        pcm_sha256: std.enc.hex_32(audio_hash.finish()),
+        file_bytes: out_off,
+        sha256: std.enc.hex_32(file_hash.finish()),
+        codec,
+        width: vt.width,
+        height: vt.height,
+        fps: clock.nominal_fps(),
+        fps_num: clock.fps_num,
+        fps_den: clock.fps_den,
+        timescale: clock.timescale,
+        sample_delta: clock.sample_delta,
+        frames: v_sizes.len().to_u32(),
+        samples: audio.samples,
+        packets: audio.sizes.len().to_u32(),
+    }
+}
+
+/// Stream-convert an ISO-BMFF MP4 (`avc1`, `hvc1`, or `hev1`, with `moov` before or after `mdat`)
+/// into a fast-start (`moov < mdat`) `hvc1` or `avc1` MP4 with exact rational timing and `co64`.
+pub fn remux_mp4_source(
+    length: u64,
+    expected_sha256: str,
+    codec_filter: Option<MuxCodec>,
+    expected_rate: Option<(u32, u32)>,
+    emit: (u64, [u8]) -> () fails E,
+) -> MovDelivery needs { MovSource } fails { MovDeliveryError, E } {
+    let input = pin_master(length, expected_sha256)?
+    remux_pinned_mp4(mut input, expected_sha256, codec_filter, expected_rate, emit)?
+}
+
+/// Owned-buffer convenience for streaming MP4 (`avc1`/`hvc1`/`hev1`) fast-start remux (`<= 1 GiB`).
+pub fn remux_mp4_bytes(
+    bytes: [u8],
+    expected_sha256: str,
+    codec_filter: Option<MuxCodec>,
+    expected_rate: Option<(u32, u32)>,
+) -> Vec<u8> fails { MovDeliveryError } {
+    if bytes.len() > MUX_MAX_BYTES { fail .Limit }
+    let out = std.bytes.Bytes.new()
+    provide { MovieBytes(bytes) } {
+        let _ = remux_mp4_source(bytes.len(), expected_sha256, codec_filter, expected_rate) { offset, part =>
+            if offset + part.len() > MUX_MAX_BYTES { fail MovDeliveryError.Limit }
+            out.push_bytes(part)
+        }?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Auto-detect and stream-remux a pinned MOV (`qt  `), MP4 (`ftyp`), or raw Annex-B
+/// (`00 00 01` / `00 00 00 01`) source into a fast-start (`moov < mdat`) `avc1`/`hvc1` MP4.
+pub fn remux_source(
+    length: u64,
+    expected_sha256: str,
+    codec_filter: Option<MuxCodec>,
+    rate_opt: Option<(u32, u32)>,
+    emit: (u64, [u8]) -> () fails E,
+) -> MovDelivery needs { MovSource } fails { MovDeliveryError, E } {
+    let input = pin_master(length, expected_sha256)?
+    if length < 4u64 { fail .Master(.Structure) }
+    let sniff_len = std.num.min(length, 16u64)
+    let head = mov_field(mut input, 0u64, sniff_len) catch { reason => fail .Master(reason) }
+    if sniff_len >= 12u64 && std.bytes.eq(head[4..8], "ftyp") {
+        if std.bytes.eq(head[8..12], "qt  ") {
+            return remux_pinned_mov(mut input, expected_sha256, codec_filter, rate_opt, emit)?
+        }
+        return remux_pinned_mp4(mut input, expected_sha256, codec_filter, rate_opt, emit)?
+    }
+    let is_annex = (head[0] == 0u8 && head[1] == 0u8 && head[2] == 1u8)
+        || (head[0] == 0u8 && head[1] == 0u8 && head[2] == 0u8 && head[3] == 1u8)
+    if is_annex {
+        return remux_pinned_annex_b(mut input, expected_sha256, codec_filter, rate_opt, emit)?
+    }
+    fail .Master(.Structure)
+}

@@ -1,0 +1,339 @@
+/// QuickTime MOV readback and strict picture/decoder-config verification for the movies
+/// produced by `MuxMovie`: one AVC or HEVC video track and one 48 kHz stereo float PCM track.
+namespace floki_interop
+
+/// One AVCC/HVCC sample in the movie video track.
+@derive(Copy, Eq)
+pub struct MovVideoSample {
+    pub offset: u64
+    pub bytes: u32
+    pub pts: i64
+    pub duration: u32
+    pub key: bool,
+}
+
+/// One interleaved stereo PCM chunk in the movie audio track.
+@derive(Copy, Eq)
+pub struct MovAudioChunk {
+    pub offset: u64
+    pub bytes: u32
+    pub samples: u64,
+}
+
+/// Parsed video track of a verified movie.
+@derive(Eq)
+pub struct MovVideoTrack {
+    pub codec: MuxCodec,
+    pub width: u32,
+    pub height: u32,
+    pub timescale: u32,
+    pub duration: u64,
+    pub parameter_bytes: u64,
+    pub samples: Vec<MovVideoSample>,
+}
+
+/// Parsed audio track of a verified movie.
+@derive(Eq)
+pub struct MovAudioTrack {
+    pub channels: u32,
+    pub bits: u32,
+    pub flags: u32,
+    pub bytes_per_packet: u32,
+    pub frames_per_packet: u32,
+    pub sample_rate_bits: u64,
+    pub timescale: u32,
+    pub duration: u64,
+    pub sample_count: u64,
+    pub chunks: Vec<MovAudioChunk>,
+}
+
+/// Complete verified movie facts. Digests cover the raw video samples and
+/// the audio bytes in media order.
+pub struct VerifiedMov {
+    pub file_bytes: u64,
+    pub timescale: u32,
+    pub duration: u64,
+    pub mdat_offset: u64,
+    pub mdat_bytes: u64,
+    pub video: MovVideoTrack,
+    pub audio: MovAudioTrack,
+    pub video_sha256: str,
+    pub pcm_sha256: str,
+}
+
+// MuxMovie emits one stable sequence of parameter sets per track. Read
+// their bounded lengths, validate their contents against the sample entry
+// and compare the entire configuration record with the canonical encoding.
+priv fn mov_decoder_config(mut b: MovWindow, box: MovBox, signal: MuxSignal)
+    -> MuxConfig needs { MovSource } fails { MovError } {
+    let avc = signal.codec == .H264
+    let pos = box.body_start + (if avc { 6u64 } else { 23u64 })
+    let count: u64 = if avc { 2 } else { 3 }
+    let config = MuxConfig {}
+    let state = MuxAccess {}
+    for i in 0..count {
+        if !avc { pos += 3 }
+        else if i > 0 { pos += 1 }
+        if pos + 2 > box.body_end { fail .ParameterSet }
+        let n = mov_u16_be(mut b, pos)?.to_u64()
+        pos += 2
+        if n > box.body_end - pos { fail .ParameterSet }
+        let kind = (if avc { 7u64 } else { 32u64 }) + i
+        let nal = mov_field(mut b, pos, n)?
+        mux_parameter(mut state, mut config, signal, kind.to_u8(), nal) catch {
+            MuxError.Color => fail .Color,
+            MuxError.Clock => fail .Clock,
+            _ => fail .ParameterSet,
+        }
+        pos += n
+    }
+    let expected = std.bytes.Bytes.new()
+    if avc { mov_avcc(mut expected, config) }
+    else { mov_hvcc(mut expected, config) }
+    if expected.len() != box.box_end - box.box_start || !mov_matches(mut b, box.box_start, expected.view_of())? {
+        fail .ParameterSet
+    }
+    config
+}
+
+// The slice parser consumes at most 128 bytes. Short units (including
+// delimiters) retain their exact length. A parameter set in a sample is
+// always forbidden. Hash the whole unit, including its length, in blocks.
+priv fn mov_check_picture(mut b: MovWindow, signal: MuxSignal, frame: u32, sample: MovVideoSample,
+    mut config: MuxConfig, mut hash: std.crypto.Sha256) needs { MovSource } fails { MovError } {
+    let packet = MuxPacket {
+        frame, offset: sample.offset, length: sample.bytes.to_u64(), pts: sample.pts.to_u64(),
+        dts: sample.pts.to_u64(), duration: sample.duration.to_u64(), idr: sample.key,
+    }
+    let state = MuxAccess { sets: 3 }
+    let pos = packet.offset
+    let end = pos + packet.length
+    while pos < end {
+        if end - pos < 4 { fail .Sample }
+        let n = mov_u32_be(mut b, pos)?.to_u64()
+        if n == 0 || n > end - pos - 4 { fail .Sample }
+        let prefix = mov_field(mut b, pos + 4, std.num.min(n, MUX_SLICE_PREFIX))?
+        let carried = mux_check_nal(signal, packet, prefix, mut state, mut config) catch {
+            MuxError.Keyframe { .. } => fail .Keyframe,
+            MuxError.ParameterSet => fail .ParameterSet,
+            _ => fail .Sample,
+        }
+        if !carried { fail .ParameterSet }
+        mov_visit(mut b, pos, 4 + n) { bytes => hash.update(bytes) }?
+        pos += 4 + n
+    }
+    mux_finish_picture(signal, packet, state, mut config) catch { _ => fail .Sample }
+}
+
+priv fn mov_parse_video(mut b: MovWindow, head: MovHead, stbl: MovStbl, mdat_start: u64, mdat_end: u64)
+    -> (MovVideoTrack, MuxSignal, MuxConfig) needs { MovSource } fails { MovError } {
+    if head.track_id != 1u32 || !stbl.has_sync { fail .Structure }
+    let frames = stbl.sample_count
+    if frames == 0 || frames > 1000000 || stbl.fixed_size != 0u32 ||
+        stbl.sizes.len() != frames || stbl.chunk_offsets.len() != frames { fail .Table }
+    let (codec, width, height, parameters) = mov_check_video_entry(mut b, stbl.entry)?
+    let parameter_bytes = parameters.body_end - parameters.body_start
+    if head.width_fixed != ((width.to_u64() << 16u64).to_u32()) ||
+        head.height_fixed != ((height.to_u64() << 16u64).to_u32()) { fail .Extent }
+    let durations = mov_expand_stts(stbl.stts, frames)?
+    let signal = MuxSignal {
+        codec, extent: floki_core.Extent { width, height }, fps_num: head.timescale,
+        fps_den: durations[0], frames: frames.to_u32(),
+    }
+    let config = mov_decoder_config(mut b, parameters, signal)?
+    let keys = Vec.filled<bool>(frames, false)
+    let previous_key: u32 = 0
+    for entry in stbl.syncs {
+        if entry <= previous_key || entry.to_u64() > frames { fail .Keyframe }
+        previous_key = entry
+        keys[entry.to_u64() - 1] = true
+    }
+    if !keys[0] { fail .Keyframe }
+    let per = mov_chunk_sizes(stbl.stsc, frames)?
+    for i in 0..frames {
+        if per[i] != 1u64 { fail .Table }
+    }
+    let samples = Vec.with_capacity<MovVideoSample>(frames)
+    let pts: u64 = 0
+    let previous_end: u64 = mdat_start
+    for i in 0..frames {
+        let offset = stbl.chunk_offsets[i]
+        let size = stbl.sizes[i]
+        if offset < mdat_start || offset > mdat_end || size.to_u64() > mdat_end - offset {
+            fail .Sample
+        }
+        if i > 0 && offset < previous_end { fail .Sample }
+        if pts > std.i64.MAX.to_u64() || durations[i].to_u64() > std.i64.MAX.to_u64() - pts {
+            fail .Clock
+        }
+        if durations[i] != signal.fps_den { fail .Clock }
+        samples.push(MovVideoSample {
+            offset, bytes: size, pts: pts.to_i64(), duration: durations[i], key: keys[i],
+        })
+        pts += durations[i].to_u64()
+        previous_end = offset + size.to_u64()
+    }
+    if pts != head.duration { fail .Clock }
+    (MovVideoTrack {
+        codec, width, height, timescale: head.timescale, duration: head.duration,
+        parameter_bytes, samples,
+    }, signal, config)
+}
+
+priv fn mov_parse_audio(mut b: MovWindow, head: MovHead, stbl: MovStbl, mdat_start: u64, mdat_end: u64)
+    -> MovAudioTrack needs { MovSource } fails { MovError } {
+    if head.track_id != 2u32 || stbl.has_sync || head.timescale != 48000u32 ||
+        head.width_fixed != 0u32 || head.height_fixed != 0u32 { fail .Audio }
+    if stbl.fixed_size != 8u32 || !stbl.sizes.is_empty() || stbl.sample_count == 0 ||
+        stbl.sample_count != head.duration { fail .Table }
+    let entry = mov_check_audio_entry(mut b, stbl.entry)?
+    let chunks_n = stbl.chunk_offsets.len()
+    if chunks_n == 0 || chunks_n > 1000000 { fail .Table }
+    let total: u64 = 0
+    for st in stbl.stts {
+        let (n, delta) = st
+        if delta != 1u32 || total + n.to_u64() > stbl.sample_count { fail .Clock }
+        total += n.to_u64()
+    }
+    if total != stbl.sample_count { fail .Clock }
+    let per = mov_chunk_sizes(stbl.stsc, chunks_n)?
+    let chunks = Vec.with_capacity<MovAudioChunk>(chunks_n)
+    let pairs: u64 = 0
+    let previous_end: u64 = mdat_start
+    for i in 0..chunks_n {
+        let samples = per[i]
+        if samples == 0 || samples > 134217728u64 || pairs + samples > stbl.sample_count {
+            fail .Table
+        }
+        let bytes = samples * 8
+        if bytes > 67108864u64 { fail .Audio }
+        let offset = stbl.chunk_offsets[i]
+        if offset < mdat_start || offset > mdat_end || bytes > mdat_end - offset { fail .Audio }
+        if i > 0 && offset < previous_end { fail .Audio }
+        chunks.push(MovAudioChunk { offset, bytes: bytes.to_u32(), samples })
+        pairs += samples
+        previous_end = offset + bytes
+    }
+    if pairs != stbl.sample_count { fail .Table }
+    MovAudioTrack {
+        channels: entry.channels, bits: entry.bits, flags: entry.flags,
+        bytes_per_packet: entry.bytes_per_packet, frames_per_packet: entry.frames_per_packet,
+        sample_rate_bits: entry.sample_rate_bits, timescale: head.timescale,
+        duration: head.duration, sample_count: stbl.sample_count, chunks,
+    }
+}
+
+/// Verify a movie in memory using the same tables, coverage and access
+/// unit checks as a host providing a bounded MovSource.
+pub fn verify_mov(bytes: [u8]) -> VerifiedMov fails { MovError } {
+    provide { MovieBytes(bytes) } {
+        verify_mov_source(bytes.len()) { _, _ => () }?
+    }
+}
+
+/// Verify one immutable movie. The observer receives the SHA-256 of each
+/// complete PCM chunk in track order. Only accept observations on success.
+pub fn verify_mov_source(length: u64, pcm: (u64, [u8; 32]) -> ()) -> VerifiedMov
+    needs { MovSource } fails { MovError } {
+    let b = MovWindow { length }
+    let (movie, _) = verify_mov_window(mut b, pcm)?
+    movie
+}
+
+// Keep the checked parameter sets available to the delivery writer. Never
+// locate a second decoder record by searching the candidate for a tag.
+priv fn verify_mov_window(mut b: MovWindow, pcm: (u64, [u8; 32]) -> ()) -> (VerifiedMov, MuxConfig)
+    needs { MovSource } fails { MovError } {
+    let length = b.length
+    let top = mov_scan(mut b, 0, length, 3)?
+    if top.len() != 3 { fail .Structure }
+    let ftyp = top[0]
+    let mdat = top[1]
+    let moov = top[2]
+    if ftyp.tag != FOURCC_FTYP || mdat.tag != FOURCC_MDAT || moov.tag != FOURCC_MOOV {
+        fail .Structure
+    }
+    if ftyp.box_start != 0 || ftyp.box_end - ftyp.body_start != 12 ||
+        !mov_matches(mut b, ftyp.body_start, "qt  ")? ||
+        mov_u32_be(mut b, ftyp.body_start + 4)? != 0u32 ||
+        !mov_matches(mut b, ftyp.body_start + 8, "qt  ")? { fail .Structure }
+    if mdat.box_start != ftyp.body_end || moov.body_start <= mdat.box_end ||
+        moov.box_end != length { fail .Structure }
+    let mdat_start = mdat.body_start
+    let mdat_end = mdat.body_end
+    if mdat_end <= mdat_start { fail .Coverage }
+
+    let moov_kids = mov_scan(mut b, moov.body_start, moov.body_end, 3)?
+    if moov_kids.len() != 3 || moov_kids[0].tag != FOURCC_MVHD ||
+        moov_kids[1].tag != FOURCC_TRAK || moov_kids[2].tag != FOURCC_TRAK {
+        fail .Structure
+    }
+    let mv = moov_kids[0]
+    if mv.body_end - mv.body_start != 112 || mov_u32_be(mut b, mv.body_start)? != 0x01000000u32 ||
+        !mov_matrix_ok(mut b, mv.body_start + 48)? ||
+        mov_u32_be(mut b, mv.body_start + 108)? != 3u32 { fail .Header }
+    let timescale = mov_u32_be(mut b, mv.body_start + 20)?
+    let duration = mov_u64_be(mut b, mv.body_start + 24)?
+    if timescale == 0u32 || duration == 0u64 { fail .Clock }
+
+    let first = mov_parse_head(mut b, moov_kids[1])?
+    let second = mov_parse_head(mut b, moov_kids[2])?
+    if !first.video || second.video || first.track_id != 1 || second.track_id != 2 { fail .Structure }
+    let video_table = mov_parse_stbl(mut b, first.stbl)?
+    let (video, signal, config) = mov_parse_video(mut b, first, video_table, mdat_start, mdat_end)?
+    let audio_table = mov_parse_stbl(mut b, second.stbl)?
+    let audio = mov_parse_audio(mut b, second, audio_table, mdat_start, mdat_end)?
+    let frames = video.samples.len()
+    if frames == 0 || audio.chunks.len() != frames { fail .Structure }
+    if timescale % video.timescale != 0u32 || timescale % audio.timescale != 0u32 { fail .Clock }
+    let video_movie = std.u64.checked_mul(video.duration, (timescale / video.timescale).to_u64()) catch {
+        _ => fail .Clock,
+    }
+    let audio_movie = std.u64.checked_mul(audio.duration, (timescale / audio.timescale).to_u64()) catch {
+        _ => fail .Clock,
+    }
+    if first.tkhd_duration != video_movie || second.tkhd_duration != audio_movie ||
+        duration != std.num.max(video_movie, audio_movie) { fail .Clock }
+
+    let vhash = std.crypto.Sha256.new()
+    let ahash = std.crypto.Sha256.new()
+    let vi: u64 = 0
+    let ai: u64 = 0
+    let cursor = mdat_start
+    while vi < frames || ai < frames {
+        let voff = if vi < frames { video.samples[vi].offset } else { std.u64.MAX }
+        let aoff = if ai < frames { audio.chunks[ai].offset } else { std.u64.MAX }
+        if voff == aoff { fail .Coverage }
+        if voff < aoff {
+            let sample = video.samples[vi]
+            if sample.offset != cursor { fail .Coverage }
+            let next = std.u64.checked_add(cursor, sample.bytes.to_u64()) catch { _ => fail .Coverage }
+            if next > mdat_end || next > aoff { fail .Coverage }
+            mov_check_picture(mut b, signal, vi.to_u32(), sample, mut config, mut vhash)?
+            cursor = next
+            vi += 1
+        } else {
+            let chunk = audio.chunks[ai]
+            if chunk.offset != cursor { fail .Coverage }
+            let next = std.u64.checked_add(cursor, chunk.bytes.to_u64()) catch { _ => fail .Coverage }
+            if next > mdat_end || next > voff { fail .Coverage }
+            let hash = std.crypto.Sha256.new()
+            mov_visit(mut b, cursor, next - cursor) { bytes =>
+                hash.update(bytes)
+                ahash.update(bytes)
+            }?
+            pcm(ai, hash.finish())
+            cursor = next
+            ai += 1
+        }
+    }
+    if cursor != mdat_end { fail .Coverage }
+
+    let video_sha256 = std.enc.hex_32(vhash.finish())
+    let pcm_sha256 = std.enc.hex_32(ahash.finish())
+    let movie = VerifiedMov {
+        file_bytes: length, timescale, duration, mdat_offset: mdat_start,
+        mdat_bytes: mdat_end - mdat_start, video, audio, video_sha256, pcm_sha256,
+    }
+    (move movie, move config)
+}

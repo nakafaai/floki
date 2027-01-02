@@ -1,0 +1,377 @@
+/// Continuum world state, particle and coupled-body seeding, GPU ABI export,
+/// and bit-exact BLAKE3 state digests for APIC/FLIP and MLS-MPM simulations.
+namespace floki_continuum
+
+/// Full double-precision continuum particle state.
+@derive(Eq)
+pub struct MpmParticle {
+    pub id: u32
+    pub pos: floki_math.Vec3
+    pub vel: floki_math.Vec3
+    pub mass: f64
+    pub volume0: f64
+    pub c_mat: floki_math.Mat3
+    pub f_mat: floki_math.Mat3
+    pub jp: f64
+    pub plastic_strain: f64
+    pub stress_trace: f64
+    pub temperature: f64
+    pub material: ContinuumMaterial
+    pub flags: u32
+}
+
+/// Dynamic or static sphere collider participating in two-way Newton's 3rd Law
+/// coupling with continuum liquid/solids via `floki_sim_core.CouplingLedger`.
+@derive(Eq)
+pub struct CoupledBody {
+    pub body_id: u32
+    pub channel: floki_sim_core.PhysicsChannel
+    pub pos: floki_math.Vec3
+    pub vel: floki_math.Vec3
+    pub radius: f64
+    pub mass: f64
+    pub drag_coeff: f64
+    pub static_body: bool
+    pub submerged_fraction: f64
+}
+
+/// Optional simulation domain wall bounds.
+@derive(Copy, Eq)
+pub struct DomainBounds {
+    pub enabled: bool
+    pub min: floki_math.Vec3
+    pub max: floki_math.Vec3
+    pub sticky: bool
+}
+
+pub fn DomainBounds.unbounded() -> DomainBounds {
+    DomainBounds {
+        enabled: false,
+        min: floki_math.vec3(0.0, 0.0, 0.0),
+        max: floki_math.vec3(1.0, 1.0, 1.0),
+        sticky: false,
+    }
+}
+
+pub fn DomainBounds.box_bounds(min: floki_math.Vec3, max: floki_math.Vec3, sticky: bool) -> DomainBounds fails { Error } {
+    if !min.is_finite() || !max.is_finite() { fail .NonFinite { field: "domain_bounds" } }
+    if min.x >= max.x || min.y >= max.y || min.z >= max.z {
+        fail .InvalidParam { field: "domain_bounds.order" }
+    }
+    DomainBounds { enabled: true, min, max, sticky }
+}
+
+/// Solver configuration for `ContinuumWorld`.
+@derive(Eq)
+pub struct ContinuumConfig {
+    pub dx: f64
+    pub substeps: u32
+    pub pressure_iterations: u32
+    pub enable_pressure_projection: bool
+    pub domain: DomainBounds
+}
+
+pub fn ContinuumConfig.standard(dx: f64, domain: DomainBounds) -> ContinuumConfig {
+    ContinuumConfig {
+        dx,
+        substeps: 4,
+        pressure_iterations: 16,
+        enable_pressure_projection: true,
+        domain,
+    }
+}
+
+/// Unified 240 Hz APIC/FLIP liquid and MLS-MPM elastoplastic continuum world.
+pub struct ContinuumWorld {
+    pub tick: u64
+    pub seed: floki_core.Seed
+    pub gravity: floki_math.Vec3
+    pub config: ContinuumConfig
+    pub budget: floki_sim_core.SolverBudget
+    pub grid: SparseGrid
+    pub particles: Vec<MpmParticle>
+    pub coupled_bodies: Vec<CoupledBody>
+    pub coupling_ledger: floki_sim_core.CouplingLedger
+    priv next_particle_id: u32
+}
+
+pub fn ContinuumWorld.new(
+    gravity: floki_math.Vec3,
+    seed: floki_core.Seed,
+    config: ContinuumConfig,
+    budget: floki_sim_core.SolverBudget,
+) -> ContinuumWorld fails { Error } {
+    if !gravity.is_finite() { fail .NonFinite { field: "continuum_world.gravity" } }
+    if !std.f64.is_finite(config.dx) || config.dx <= 0.0 || config.substeps == 0 {
+        fail .InvalidParam { field: "continuum_world.config" }
+    }
+    if config.substeps > budget.max_substeps {
+        fail .BudgetExceeded {
+            resource: "substeps",
+            limit: budget.max_substeps.to_u64(),
+            requested: config.substeps.to_u64(),
+        }
+    }
+    let grid = SparseGrid.new(config.dx, budget)?
+    let ledger = floki_sim_core.CouplingLedger.new(budget) catch { inner => fail .SimCore { inner } }
+    ContinuumWorld {
+        tick: 0,
+        seed,
+        gravity,
+        config: config.clone(),
+        budget,
+        grid: move grid,
+        particles: Vec.new<MpmParticle>(),
+        coupled_bodies: Vec.new<CoupledBody>(),
+        coupling_ledger: move ledger,
+        next_particle_id: 0,
+    }
+}
+
+/// Add a single continuum particle with explicit mass, rest volume, and constitutive model.
+pub fn ContinuumWorld.add_particle(
+    mut world: ContinuumWorld,
+    pos: floki_math.Vec3,
+    vel: floki_math.Vec3,
+    mass: f64,
+    volume0: f64,
+    material: ContinuumMaterial,
+) -> u32 fails { Error } {
+    if !pos.is_finite() || !vel.is_finite() { fail .NonFinite { field: "particle.kinematics" } }
+    if !std.f64.is_finite(mass) || mass <= 0.0 || !std.f64.is_finite(volume0) || volume0 <= 0.0 {
+        fail .InvalidParam { field: "particle.mass_volume" }
+    }
+    material.validate()?
+    let id = world.next_particle_id
+    world.next_particle_id += 1
+    world.particles.push(MpmParticle {
+        id,
+        pos,
+        vel,
+        mass,
+        volume0,
+        c_mat: mat3_zero(),
+        f_mat: floki_math.Mat3.IDENTITY,
+        jp: 1.0,
+        plastic_strain: 0.0,
+        stress_trace: 0.0,
+        temperature: 300.0,
+        material,
+        flags: PARTICLE_FLAG_ACTIVE,
+    })
+    id
+}
+
+/// Seed a deterministic spherical cluster of continuum particles.
+pub fn ContinuumWorld.add_sphere_cluster(
+    mut world: ContinuumWorld,
+    center: floki_math.Vec3,
+    radius: f64,
+    spacing: f64,
+    initial_vel: floki_math.Vec3,
+    density: f64,
+    material: ContinuumMaterial,
+) -> u64 fails { Error } {
+    if !center.is_finite() || !initial_vel.is_finite() || !std.f64.is_finite(radius) ||
+        !std.f64.is_finite(spacing) || !std.f64.is_finite(density) {
+        fail .NonFinite { field: "sphere_cluster" }
+    }
+    if radius <= 0.0 || spacing <= 0.0 || density <= 0.0 {
+        fail .InvalidParam { field: "sphere_cluster.bounds" }
+    }
+    material.validate()?
+    let vol = spacing * spacing * spacing
+    let mass = density * vol
+    let steps = std.f64.floor(radius / spacing).to_i32()
+    let r2 = radius * radius
+    let added: u64 = 0
+    for iz in -steps..=steps {
+        for iy in -steps..=steps {
+            for ix in -steps..=steps {
+                let ox = ix.to_f64() * spacing
+                let oy = iy.to_f64() * spacing
+                let oz = iz.to_f64() * spacing
+                if ox * ox + oy * oy + oz * oz <= r2 {
+                    let p = floki_math.vec3(center.x + ox, center.y + oy, center.z + oz)
+                    let _ = world.add_particle(p, initial_vel, mass, vol, material)?
+                    added += 1
+                }
+            }
+        }
+    }
+    added
+}
+
+/// Seed a deterministic axis-aligned box block of continuum particles.
+pub fn ContinuumWorld.add_box_block(
+    mut world: ContinuumWorld,
+    min_pt: floki_math.Vec3,
+    max_pt: floki_math.Vec3,
+    spacing: f64,
+    initial_vel: floki_math.Vec3,
+    density: f64,
+    material: ContinuumMaterial,
+) -> u64 fails { Error } {
+    if !min_pt.is_finite() || !max_pt.is_finite() || !initial_vel.is_finite() ||
+        !std.f64.is_finite(spacing) || !std.f64.is_finite(density) {
+        fail .NonFinite { field: "box_block" }
+    }
+    if spacing <= 0.0 || density <= 0.0 || min_pt.x >= max_pt.x || min_pt.y >= max_pt.y || min_pt.z >= max_pt.z {
+        fail .InvalidParam { field: "box_block.bounds" }
+    }
+    material.validate()?
+    let nx = std.f64.floor((max_pt.x - min_pt.x) / spacing).to_u64()
+    let ny = std.f64.floor((max_pt.y - min_pt.y) / spacing).to_u64()
+    let nz = std.f64.floor((max_pt.z - min_pt.z) / spacing).to_u64()
+    let vol = spacing * spacing * spacing
+    let mass = density * vol
+    let added: u64 = 0
+    for kz in 0..nz {
+        for ky in 0..ny {
+            for kx in 0..nx {
+                let p = floki_math.vec3(
+                    min_pt.x + (kx.to_f64() + 0.5) * spacing,
+                    min_pt.y + (ky.to_f64() + 0.5) * spacing,
+                    min_pt.z + (kz.to_f64() + 0.5) * spacing,
+                )
+                let _ = world.add_particle(p, initial_vel, mass, vol, material)?
+                added += 1
+            }
+        }
+    }
+    added
+}
+
+/// Register a rigid or cloth sphere collider for two-way momentum coupling.
+pub fn ContinuumWorld.add_coupled_sphere(
+    mut world: ContinuumWorld,
+    body_id: u32,
+    channel: floki_sim_core.PhysicsChannel,
+    pos: floki_math.Vec3,
+    vel: floki_math.Vec3,
+    radius: f64,
+    mass: f64,
+    drag_coeff: f64,
+    static_body: bool,
+) -> u64 fails { Error } {
+    if !pos.is_finite() || !vel.is_finite() || !std.f64.is_finite(radius) ||
+        !std.f64.is_finite(mass) || !std.f64.is_finite(drag_coeff) {
+        fail .NonFinite { field: "coupled_sphere" }
+    }
+    if radius <= 0.0 || (!static_body && mass <= 0.0) || drag_coeff < 0.0 {
+        fail .InvalidParam { field: "coupled_sphere.params" }
+    }
+    let idx = world.coupled_bodies.len()
+    world.coupled_bodies.push(CoupledBody {
+        body_id,
+        channel,
+        pos,
+        vel,
+        radius,
+        mass,
+        drag_coeff,
+        static_body,
+        submerged_fraction: 0.0,
+    })
+    idx
+}
+
+/// Total linear momentum of all continuum particles (`sum m_p * v_p`).
+pub fn ContinuumWorld.total_particle_momentum(world: ContinuumWorld) -> floki_math.Vec3 {
+    let px = 0.0
+    let py = 0.0
+    let pz = 0.0
+    for p in world.particles {
+        px += p.mass * p.vel.x
+        py += p.mass * p.vel.y
+        pz += p.mass * p.vel.z
+    }
+    floki_math.vec3(px, py, pz)
+}
+
+/// Total linear momentum including all dynamic coupled bodies.
+pub fn ContinuumWorld.total_system_momentum(world: ContinuumWorld) -> floki_math.Vec3 {
+    let p = world.total_particle_momentum()
+    let px = p.x
+    let py = p.y
+    let pz = p.z
+    for b in world.coupled_bodies {
+        if !b.static_body {
+            px += b.mass * b.vel.x
+            py += b.mass * b.vel.y
+            pz += b.mass * b.vel.z
+        }
+    }
+    floki_math.vec3(px, py, pz)
+}
+
+/// Export all continuum particles into GPU-ready 64-byte `@repr(C)` ABI records.
+pub fn ContinuumWorld.export_particles(world: ContinuumWorld) -> Vec<ContinuumParticle> {
+    let out = Vec.with_capacity<ContinuumParticle>(world.particles.len())
+    let inv_dx = world.grid.inv_dx
+    for p in world.particles {
+        let bx = floor_div_8(std.f64.floor(p.pos.x * inv_dx).to_i32())
+        let by = floor_div_8(std.f64.floor(p.pos.y * inv_dx).to_i32())
+        let bz = floor_div_8(std.f64.floor(p.pos.z * inv_dx).to_i32())
+        let h = hash_brick_coord(BrickCoord { bx, by, bz })
+        out.push(ContinuumParticle {
+            px: p.pos.x.to_f32(),
+            py: p.pos.y.to_f32(),
+            pz: p.pos.z.to_f32(),
+            mass: p.mass.to_f32(),
+            vx: p.vel.x.to_f32(),
+            vy: p.vel.y.to_f32(),
+            vz: p.vel.z.to_f32(),
+            volume0: p.volume0.to_f32(),
+            jp: p.jp.to_f32(),
+            stress_trace: p.stress_trace.to_f32(),
+            plastic_strain: p.plastic_strain.to_f32(),
+            temperature: p.temperature.to_f32(),
+            material_kind: p.material.kind_id(),
+            flags: p.flags,
+            particle_id: p.id,
+            cell_hash: h,
+        })
+    }
+    out
+}
+
+/// Compute a bit-exact 32-byte BLAKE3 digest over every particle kinematic,
+/// deformation gradient, plastic strain, and coupled body state.
+pub fn ContinuumWorld.state_digest(world: ContinuumWorld) -> [u8; 32] {
+    let buf = Vec.new<u8>()
+    buf.push_u64_le(world.tick)
+    buf.push_u64_le(world.seed.state)
+    buf.push_u64_le(world.particles.len())
+    for p in world.particles {
+        buf.push_u32_le(p.id)
+        buf.push_u64_le(std.f64.to_bits(p.pos.x))
+        buf.push_u64_le(std.f64.to_bits(p.pos.y))
+        buf.push_u64_le(std.f64.to_bits(p.pos.z))
+        buf.push_u64_le(std.f64.to_bits(p.vel.x))
+        buf.push_u64_le(std.f64.to_bits(p.vel.y))
+        buf.push_u64_le(std.f64.to_bits(p.vel.z))
+        buf.push_u64_le(std.f64.to_bits(p.jp))
+        buf.push_u64_le(std.f64.to_bits(p.plastic_strain))
+        buf.push_u64_le(std.f64.to_bits(p.f_mat.r0.x))
+        buf.push_u64_le(std.f64.to_bits(p.f_mat.r0.y))
+        buf.push_u64_le(std.f64.to_bits(p.f_mat.r0.z))
+        buf.push_u64_le(std.f64.to_bits(p.f_mat.r1.x))
+        buf.push_u64_le(std.f64.to_bits(p.f_mat.r1.y))
+        buf.push_u64_le(std.f64.to_bits(p.f_mat.r1.z))
+        buf.push_u64_le(std.f64.to_bits(p.f_mat.r2.x))
+        buf.push_u64_le(std.f64.to_bits(p.f_mat.r2.y))
+        buf.push_u64_le(std.f64.to_bits(p.f_mat.r2.z))
+    }
+    buf.push_u64_le(world.coupled_bodies.len())
+    for b in world.coupled_bodies {
+        buf.push_u32_le(b.body_id)
+        buf.push_u64_le(std.f64.to_bits(b.pos.x))
+        buf.push_u64_le(std.f64.to_bits(b.pos.y))
+        buf.push_u64_le(std.f64.to_bits(b.pos.z))
+        buf.push_u64_le(std.f64.to_bits(b.vel.x))
+        buf.push_u64_le(std.f64.to_bits(b.vel.y))
+        buf.push_u64_le(std.f64.to_bits(b.vel.z))
+    }
+    std.hash.blake3(buf.view_of())
+}

@@ -1,0 +1,490 @@
+/// ISO/IEC 13818-7 & ISO/IEC 14496-3 48 kHz Stereo 512 kbps AAC-LC channel quantization,
+/// scalefactor gain search, and bitstream coding.
+namespace floki_interop
+
+pub const AAC_SAMPLE_RATE: u32 = 48_000u32
+pub const AAC_FRAME_SAMPLES: u32 = 1024u32
+pub const AAC_ENCODER_DELAY: u32 = 1024u32
+pub const DELIVERY_AAC_BITRATE: u32 = 512_000u32
+priv const AAC_STEREO_CONFIG: [u8; 2] = [0x11, 0x90]
+pub const AAC_MAX_BITS_PER_CHANNEL: u64 = 5_350u64
+pub const AAC_MAX_QUANT: i32 = 8191i32
+
+/// Typed errors raised during Pure-Blood AAC-LC encoding.
+@derive(Copy, Eq)
+pub enum AacError {
+    InvalidClock { fps: u32, frames: u32 },
+    UnsupportedSampleRate { sample_rate: u32 },
+    InvalidPackets,
+}
+
+/// Complete encoded AAC-LC elementary stream ready to mux into ISO-BMFF `mp4a` / `esds` / `elst`.
+pub struct EncodedAacTrack {
+    pub audio_specific_config: Vec<u8>
+    pub encoder_delay: u32
+    pub sample_rate: u32
+    pub channels: u16
+    pub bitrate: u32
+    pub expected_samples: u64
+    pub packets: Vec<Vec<u8>>
+}
+
+priv struct BitWriter {
+    bytes: Vec<u8>
+    acc: u64
+    nbits: u8
+}
+
+priv fn BitWriter.with_buffer(move bytes: Vec<u8>) -> BitWriter {
+    bytes.clear()
+    BitWriter { bytes: move bytes, acc: 0u64, nbits: 0u8 }
+}
+
+priv fn BitWriter.new() -> BitWriter {
+    BitWriter.with_buffer(Vec.with_capacity<u8>(1400u64))
+}
+
+@overflow(wrap)
+@inline
+priv fn BitWriter.write(mut w: BitWriter, val: u32, count: u8) -> () {
+    if count == 0u8 { return }
+    let mask: u64 = if count >= 32u8 { 0xFFFF_FFFFu64 } else { (1u64 << count.to_u64()) - 1u64 }
+    w.acc = (w.acc << count.to_u64()) | (val.to_u64() & mask)
+    w.nbits = w.nbits + count
+    while w.nbits >= 8u8 {
+        w.nbits = w.nbits - 8u8
+        let b = ((w.acc >> w.nbits.to_u64()) & 0xFFu64).to_u8()
+        w.bytes.push(b)
+    }
+}
+
+priv fn BitWriter.finish(move w: BitWriter) -> Vec<u8> {
+    if w.nbits > 0u8 {
+        let pad = 8u8 - w.nbits
+        let b = ((w.acc << pad.to_u64()) & 0xFFu64).to_u8()
+        w.bytes.push(b)
+    }
+    w.bytes
+}
+
+/// Reusable per-worker scratch buffers (0 heap allocations across all packets on a worker thread).
+priv struct WorkerScratch {
+    xl: [f64; 2048]
+    xr: [f64; 2048]
+    u: [f64; 1024]
+    re: Vec<f32>
+    im: Vec<f32>
+    mdct_l: [f64; 1024]
+    mdct_r: [f64; 1024]
+    abs75: [f64; 1024]
+    q_abs: [i32; 1024]
+    cbs: [u8; 49]
+}
+
+priv fn aac_scratch() -> WorkerScratch {
+    WorkerScratch {
+        xl: [0.0f64; 2048],
+        xr: [0.0f64; 2048],
+        u: [0.0f64; 1024],
+        re: Vec.filled<f32>(512u64, 0.0f32),
+        im: Vec.filled<f32>(512u64, 0.0f32),
+        mdct_l: [0.0f64; 1024],
+        mdct_r: [0.0f64; 1024],
+        abs75: [0.0f64; 1024],
+        q_abs: [0i32; 1024],
+        cbs: [0u8; 49],
+    }
+}
+
+/// Hoist `|mdct[k]|^0.75 = sqrt(|v|) * sqrt(sqrt(|v|))` ONCE per channel using 4-wide `f64x4` SIMD,
+/// returning the channel peak so clipping gain candidates can be skipped in O(1).
+@overflow(wrap)
+priv fn precompute_abs75_simd(mdct: [f64; 1024], mut abs75: [f64; 1024]) -> f64 {
+    let peak = 0.0f64
+    let k: u64 = 0u64
+    while k < 1024u64 {
+        let v = std.simd.f64x4.from_array([mdct[k], mdct[k + 1u64], mdct[k + 2u64], mdct[k + 3u64]])
+        let av = std.simd.f64x4.abs(v)
+        let sq = std.simd.f64x4.sqrt(av)
+        let q4 = std.simd.f64x4.sqrt(sq)
+        let arr = std.simd.f64x4.to_array(std.simd.f64x4.mul(sq, q4))
+        abs75[k] = arr[0]
+        abs75[k + 1u64] = arr[1]
+        abs75[k + 2u64] = arr[2]
+        abs75[k + 3u64] = arr[3]
+        if arr[0] > peak { peak = arr[0] }
+        if arr[1] > peak { peak = arr[1] }
+        if arr[2] > peak { peak = arr[2] }
+        if arr[3] > peak { peak = arr[3] }
+        k += 4u64
+    }
+    peak
+}
+
+/// Zero-alloc SIMD quantization pass using hoisted `abs75` and precomputed `scale75`.
+@overflow(wrap)
+priv fn quantize_abs75_into(abs75: [f64; 1024], scale75: f64, mut q_abs: [i32; 1024]) -> bool {
+    let clipped = false
+    let s_vec = std.simd.f64x4.splat(scale75)
+    let r_vec = std.simd.f64x4.splat(0.4054)
+    let max_f = AAC_MAX_QUANT.to_f64()
+    let k: u64 = 0u64
+    while k < 1024u64 {
+        let p = std.simd.f64x4.from_array([abs75[k], abs75[k + 1u64], abs75[k + 2u64], abs75[k + 3u64]])
+        let qv = std.simd.f64x4.to_array(std.simd.f64x4.fma(p, s_vec, r_vec))
+        for j in 0..4u64 {
+            let vf = qv[j]
+            if vf >= max_f {
+                clipped = true
+                q_abs[k + j] = AAC_MAX_QUANT
+            } else {
+                q_abs[k + j] = vf.to_i32()
+            }
+        }
+        k += 4u64
+    }
+    clipped
+}
+
+@overflow(wrap)
+priv fn fill_sfb_codebooks(q_abs: [i32; 1024], mut cbs: [u8; 49]) -> () {
+    for b in 0..49u64 {
+        let lo = SWB_OFFSET_LONG_48K[b].to_u64()
+        let hi = SWB_OFFSET_LONG_48K[b + 1u64].to_u64()
+        let max_abs: i32 = 0i32
+        let k = lo
+        while k < hi && k < 1024u64 {
+            let a = q_abs[k & 1023u64]
+            if a > max_abs { max_abs = a }
+            k += 1u64
+        }
+        cbs[b] = if max_abs == 0i32 { 0u8 }
+            else if max_abs <= 2i32 { 3u8 }
+            else if max_abs <= 7i32 { 7u8 }
+            else { 11u8 }
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn esc_bits_count(abs_val: i32) -> u64 {
+    let n: u64 = 4u64
+    let v = abs_val.to_u64()
+    while (1u64 << (n + 1u64)) <= v { n += 1u64 }
+    (n - 4u64) + 1u64 + n
+}
+
+priv fn write_esc_val(mut w: BitWriter, abs_val: i32) -> () {
+    let n: u8 = 4u8
+    let v = abs_val.to_u32()
+    while (1u32 << (n.to_u32() + 1u32)) <= v { n = n + 1u8 }
+    let prefix_ones = n - 4u8
+    for _ in 0..prefix_ones { w.write(1u32, 1u8) }
+    w.write(0u32, 1u8)
+    w.write(v - (1u32 << n.to_u32()), n)
+}
+
+@overflow(wrap)
+priv fn estimate_channel_bits(q_abs: [i32; 1024], cbs: [u8; 49]) -> u64 {
+    let bits: u64 = 11u64
+    let sfb: u64 = 0u64
+    while sfb < 49u64 {
+        let cb = cbs[sfb]
+        let run: u64 = 1u64
+        while sfb + run < 49u64 {
+            if cbs[sfb + run] != cb { break }
+            run += 1u64
+        }
+        bits += 9u64
+        let rem = run
+        while rem >= 31u64 { bits += 5u64; rem -= 31u64 }
+        if cb != 0u8 { bits += run }
+        sfb += run
+    }
+
+    for b in 0..49u64 {
+        let cb = cbs[b]
+        if cb == 0u8 { continue }
+        let lo = SWB_OFFSET_LONG_48K[b].to_u64()
+        let hi = SWB_OFFSET_LONG_48K[b + 1u64].to_u64()
+        let lim = if hi <= 1024u64 { hi } else { 1024u64 }
+        if cb == 3u8 {
+            let k = lo
+            while k + 3u64 < lim {
+                let a0 = q_abs[k & 1023u64]
+                let a1 = q_abs[(k + 1u64) & 1023u64]
+                let a2 = q_abs[(k + 2u64) & 1023u64]
+                let a3 = q_abs[(k + 3u64) & 1023u64]
+                let c0 = if a0 > 2i32 { 2i32 } else if a0 < 0i32 { 0i32 } else { a0 }
+                let c1 = if a1 > 2i32 { 2i32 } else if a1 < 0i32 { 0i32 } else { a1 }
+                let c2 = if a2 > 2i32 { 2i32 } else if a2 < 0i32 { 0i32 } else { a2 }
+                let c3 = if a3 > 2i32 { 2i32 } else if a3 < 0i32 { 0i32 } else { a3 }
+                let idx = (c0 * 27i32 + c1 * 9i32 + c2 * 3i32 + c3).to_u64()
+                if idx < 81u64 { bits += HCB3_BITS[idx].to_u64() }
+                if a0 != 0i32 { bits += 1u64 }
+                if a1 != 0i32 { bits += 1u64 }
+                if a2 != 0i32 { bits += 1u64 }
+                if a3 != 0i32 { bits += 1u64 }
+                k += 4u64
+            }
+        } else if cb == 7u8 {
+            let k = lo
+            while k + 1u64 < lim {
+                let a0 = q_abs[k & 1023u64]
+                let a1 = q_abs[(k + 1u64) & 1023u64]
+                let idx = (((a0 & 7i32) * 8i32 + (a1 & 7i32)).to_u64()) & 63u64
+                bits += HCB7_BITS[idx].to_u64()
+                if a0 != 0i32 { bits += 1u64 }
+                if a1 != 0i32 { bits += 1u64 }
+                k += 2u64
+            }
+        } else {
+            let k = lo
+            while k + 1u64 < lim {
+                let a0 = q_abs[k & 1023u64]
+                let a1 = q_abs[(k + 1u64) & 1023u64]
+                let c0 = if a0 >= 16i32 { 16i32 } else if a0 < 0i32 { 0i32 } else { a0 }
+                let c1 = if a1 >= 16i32 { 16i32 } else if a1 < 0i32 { 0i32 } else { a1 }
+                let idx = (c0 * 17i32 + c1).to_u64()
+                if idx < 289u64 { bits += HCB11_BITS[idx].to_u64() }
+                if a0 != 0i32 { bits += 1u64 }
+                if a1 != 0i32 { bits += 1u64 }
+                if a0 >= 16i32 { bits += esc_bits_count(a0) }
+                if a1 >= 16i32 { bits += esc_bits_count(a1) }
+                k += 2u64
+            }
+        }
+        if bits > AAC_MAX_BITS_PER_CHANNEL { return bits }
+    }
+    bits
+}
+
+@overflow(wrap)
+priv fn write_spectral_data(
+    mut w: BitWriter,
+    mdct: [f64; 1024],
+    q_abs: [i32; 1024],
+    cbs: [u8; 49],
+) -> () {
+    for b in 0..49u64 {
+        let cb = cbs[b]
+        if cb == 0u8 { continue }
+        let lo = SWB_OFFSET_LONG_48K[b].to_u64()
+        let hi = SWB_OFFSET_LONG_48K[b + 1u64].to_u64()
+        let lim = if hi <= 1024u64 { hi } else { 1024u64 }
+        if cb == 3u8 {
+            let k = lo
+            while k + 3u64 < lim {
+                let k0 = k & 1023u64
+                let k1 = (k + 1u64) & 1023u64
+                let k2 = (k + 2u64) & 1023u64
+                let k3 = (k + 3u64) & 1023u64
+                let a0 = q_abs[k0]
+                let a1 = q_abs[k1]
+                let a2 = q_abs[k2]
+                let a3 = q_abs[k3]
+                let c0 = if a0 > 2i32 { 2i32 } else if a0 < 0i32 { 0i32 } else { a0 }
+                let c1 = if a1 > 2i32 { 2i32 } else if a1 < 0i32 { 0i32 } else { a1 }
+                let c2 = if a2 > 2i32 { 2i32 } else if a2 < 0i32 { 0i32 } else { a2 }
+                let c3 = if a3 > 2i32 { 2i32 } else if a3 < 0i32 { 0i32 } else { a3 }
+                let idx = (c0 * 27i32 + c1 * 9i32 + c2 * 3i32 + c3).to_u64()
+                if idx < 81u64 { w.write(HCB3_CODES[idx].to_u32(), HCB3_BITS[idx]) }
+                if a0 != 0i32 { w.write(if mdct[k0] < 0.0 { 1u32 } else { 0u32 }, 1u8) }
+                if a1 != 0i32 { w.write(if mdct[k1] < 0.0 { 1u32 } else { 0u32 }, 1u8) }
+                if a2 != 0i32 { w.write(if mdct[k2] < 0.0 { 1u32 } else { 0u32 }, 1u8) }
+                if a3 != 0i32 { w.write(if mdct[k3] < 0.0 { 1u32 } else { 0u32 }, 1u8) }
+                k += 4u64
+            }
+        } else if cb == 7u8 {
+            let k = lo
+            while k + 1u64 < lim {
+                let k0 = k & 1023u64
+                let k1 = (k + 1u64) & 1023u64
+                let a0 = q_abs[k0]
+                let a1 = q_abs[k1]
+                let idx = (((a0 & 7i32) * 8i32 + (a1 & 7i32)).to_u64()) & 63u64
+                w.write(HCB7_CODES[idx].to_u32(), HCB7_BITS[idx])
+                if a0 != 0i32 { w.write(if mdct[k0] < 0.0 { 1u32 } else { 0u32 }, 1u8) }
+                if a1 != 0i32 { w.write(if mdct[k1] < 0.0 { 1u32 } else { 0u32 }, 1u8) }
+                k += 2u64
+            }
+        } else {
+            let k = lo
+            while k + 1u64 < lim {
+                let k0 = k & 1023u64
+                let k1 = (k + 1u64) & 1023u64
+                let a0 = q_abs[k0]
+                let a1 = q_abs[k1]
+                let c0 = if a0 >= 16i32 { 16i32 } else if a0 < 0i32 { 0i32 } else { a0 }
+                let c1 = if a1 >= 16i32 { 16i32 } else if a1 < 0i32 { 0i32 } else { a1 }
+                let idx = (c0 * 17i32 + c1).to_u64()
+                if idx < 289u64 { w.write(HCB11_CODES[idx].to_u32(), HCB11_BITS[idx]) }
+                if a0 != 0i32 { w.write(if mdct[k0] < 0.0 { 1u32 } else { 0u32 }, 1u8) }
+                if a1 != 0i32 { w.write(if mdct[k1] < 0.0 { 1u32 } else { 0u32 }, 1u8) }
+                if a0 >= 16i32 { write_esc_val(mut w, a0) }
+                if a1 >= 16i32 { write_esc_val(mut w, a1) }
+                k += 2u64
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn search_ics_gain(
+    mdct: [f64; 1024],
+    tbl: AacTables,
+    mut abs75: [f64; 1024],
+    mut q_abs: [i32; 1024],
+    mut cbs: [u8; 49],
+) -> (u8, u64, bool) {
+    let peak = precompute_abs75_simd(mdct, mut abs75)
+    if peak == 0.0f64 {
+        for k in 0..1024u64 { q_abs[k] = 0i32 }
+        for b in 0..49u64 { cbs[b] = 0u8 }
+        return (60u8, 25u64, true)
+    }
+
+    let lo_gain: u32 = 60u32
+    let hi_gain: u32 = 255u32
+    let best_gain: u8 = 255u8
+    let best_bits: u64 = 0u64
+    let loaded_gain: u32 = 256u32
+    while lo_gain <= hi_gain {
+        let mid = (lo_gain + hi_gain) / 2u32
+        let scale75 = tbl.gain_scale75[(mid & 255u32).to_u64()]
+        if peak * scale75 + 0.4054 >= 8191.000001 {
+            lo_gain = mid + 1u32
+            continue
+        }
+        let clipped = quantize_abs75_into(abs75, scale75, mut q_abs)
+        if clipped {
+            loaded_gain = 256u32
+            lo_gain = mid + 1u32
+            continue
+        }
+        fill_sfb_codebooks(q_abs, mut cbs)
+        loaded_gain = mid
+        let bits = estimate_channel_bits(q_abs, cbs)
+        if bits <= AAC_MAX_BITS_PER_CHANNEL {
+            best_gain = mid.to_u8()
+            best_bits = bits
+            if mid == 0u32 { break }
+            hi_gain = mid - 1u32
+        } else {
+            lo_gain = mid + 1u32
+        }
+    }
+
+    if best_bits == 0u64 {
+        let _ = quantize_abs75_into(abs75, tbl.gain_scale75[best_gain.to_u64()], mut q_abs)
+        fill_sfb_codebooks(q_abs, mut cbs)
+        loaded_gain = best_gain.to_u32()
+        best_bits = estimate_channel_bits(q_abs, cbs)
+    }
+    (best_gain, best_bits, loaded_gain == best_gain.to_u32())
+}
+
+@overflow(wrap)
+priv fn write_ics_channel(
+    mut w: BitWriter,
+    mdct: [f64; 1024],
+    best_gain: u8,
+    q_abs: [i32; 1024],
+    cbs: [u8; 49],
+) -> () {
+    w.write(best_gain.to_u32(), 8u8)
+    let sfb: u64 = 0u64
+    while sfb < 49u64 {
+        let cb = cbs[sfb]
+        let run: u64 = 1u64
+        while sfb + run < 49u64 {
+            if cbs[sfb + run] != cb { break }
+            run += 1u64
+        }
+        w.write(cb.to_u32(), 4u8)
+        let rem = run
+        while rem >= 31u64 { w.write(31u32, 5u8); rem -= 31u64 }
+        w.write(rem.to_u32(), 5u8)
+        sfb += run
+    }
+
+    let sf_zero_code = HCB_SF_CODES[60]
+    let sf_zero_bits = HCB_SF_BITS[60]
+    for b in 0..49u64 {
+        if cbs[b] != 0u8 { w.write(sf_zero_code, sf_zero_bits) }
+    }
+    w.write(0u32, 3u8)
+    write_spectral_data(mut w, mdct, q_abs, cbs)
+}
+
+priv fn encode_ics_channel(
+    mut w: BitWriter,
+    mdct: [f64; 1024],
+    tbl: AacTables,
+    mut abs75: [f64; 1024],
+    mut q_abs: [i32; 1024],
+    mut cbs: [u8; 49],
+) -> () {
+    let (best_gain, _, ready) = search_ics_gain(mdct, tbl, mut abs75, mut q_abs, mut cbs)
+    if !ready {
+        let _ = quantize_abs75_into(abs75, tbl.gain_scale75[best_gain.to_u64()], mut q_abs)
+        fill_sfb_codebooks(q_abs, mut cbs)
+    }
+    write_ics_channel(mut w, mdct, best_gain, q_abs, cbs)
+}
+
+priv fn encode_ics_channel_fixed(
+    mut w: BitWriter,
+    mdct: [f64; 1024],
+    tbl: AacTables,
+    best_gain: u8,
+    mut abs75: [f64; 1024],
+    mut q_abs: [i32; 1024],
+    mut cbs: [u8; 49],
+) -> () {
+    let _ = precompute_abs75_simd(mdct, mut abs75)
+    let _ = quantize_abs75_into(abs75, tbl.gain_scale75[best_gain.to_u64()], mut q_abs)
+    fill_sfb_codebooks(q_abs, mut cbs)
+    write_ics_channel(mut w, mdct, best_gain, q_abs, cbs)
+}
+
+priv fn write_cpe_header(mut w: BitWriter) -> () {
+    w.write(1u32, 3u8)
+    w.write(0u32, 4u8)
+    w.write(1u32, 1u8)
+    w.write(0u32, 1u8)
+    w.write(0u32, 2u8)
+    w.write(1u32, 1u8)
+    w.write(49u32, 6u8)
+    w.write(0u32, 1u8)
+    w.write(2u32, 2u8)
+}
+
+priv fn encode_stereo_mdct_fixed(
+    tbl: AacTables,
+    packed_gains: u16,
+    mut sc: WorkerScratch,
+    move buffer: Vec<u8>,
+) -> Vec<u8> {
+    let gain_l = ((packed_gains >> 8u16) & 0xFFu16).to_u8()
+    let gain_r = (packed_gains & 0xFFu16).to_u8()
+    let w = BitWriter.with_buffer(move buffer)
+    write_cpe_header(mut w)
+    encode_ics_channel_fixed(mut w, sc.mdct_l, tbl, gain_l, mut sc.abs75, mut sc.q_abs, mut sc.cbs)
+    encode_ics_channel_fixed(mut w, sc.mdct_r, tbl, gain_r, mut sc.abs75, mut sc.q_abs, mut sc.cbs)
+    w.write(7u32, 3u8)
+    BitWriter.finish(move w)
+}
+
+priv fn encode_stereo_mdct_search(
+    tbl: AacTables,
+    mut sc: WorkerScratch,
+    move buffer: Vec<u8>,
+) -> Vec<u8> {
+    let w = BitWriter.with_buffer(move buffer)
+    write_cpe_header(mut w)
+    encode_ics_channel(mut w, sc.mdct_l, tbl, mut sc.abs75, mut sc.q_abs, mut sc.cbs)
+    encode_ics_channel(mut w, sc.mdct_r, tbl, mut sc.abs75, mut sc.q_abs, mut sc.cbs)
+    w.write(7u32, 3u8)
+    BitWriter.finish(move w)
+}

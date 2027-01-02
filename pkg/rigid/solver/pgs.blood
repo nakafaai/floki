@@ -1,0 +1,528 @@
+/// Substep broadphase/narrowphase manifold refresh, island wake propagation,
+/// Sequential-Impulse / Projected Gauss-Seidel constraint solver, split-impulse
+/// stabilization, isotropic Coulomb friction cone, and 48 kHz impact onset.
+namespace floki_rigid
+
+priv fn match_warm_impulse(
+    prev: Option<view ContactManifold>,
+    c: NarrowphaseContact,
+    warm_factor: f64,
+) -> (f64, f64, f64, u32) {
+    let .Some(pm) = prev else { return (0.0, 0.0, 0.0, 0) }
+    // First match exact feature_id; fallback to spatial proximity (< 0.03 m).
+    for pt in pm.points {
+        if pt.feature_id == c.feature_id && pt.world_point.sub(c.world_point).length() < 0.08 {
+            return (
+                pt.normal_impulse * warm_factor,
+                pt.tangent1_impulse * warm_factor,
+                pt.tangent2_impulse * warm_factor,
+                pt.age_ticks + 1,
+            )
+        }
+    }
+    let best_d = 0.03
+    let best_n = 0.0
+    let best_t1 = 0.0
+    let best_t2 = 0.0
+    let best_age: u32 = 0
+    for pt in pm.points {
+        let d = pt.world_point.sub(c.world_point).length()
+        if d < best_d {
+            best_d = d
+            best_n = pt.normal_impulse * warm_factor
+            best_t1 = pt.tangent1_impulse * warm_factor
+            best_t2 = pt.tangent2_impulse * warm_factor
+            best_age = pt.age_ticks + 1
+        }
+    }
+    (best_n, best_t1, best_t2, best_age)
+}
+
+priv struct SubstepManifoldBatch {
+    priv active_keys: Vec<ContactPairKey>
+    priv broadphase_pairs: u64
+    priv active_islands: u64
+    priv sleeping_islands: u64
+}
+
+/// Run swept-CCD broadphase, narrowphase manifold refresh, and island wake propagation.
+priv fn refresh_substep_manifolds(
+    mut world: RigidWorld,
+    dt: f64,
+    mut this_tick_pairs: Set<ContactPairKey>,
+) -> SubstepManifoldBatch fails { Error } {
+    let n = world.bodies.len()
+
+    // Build intact-bond lookup set so welded shards transfer stress through
+    // their FractureBond rather than redundant fighting contact constraints.
+    let intact_bond_pairs = Set.new<ContactPairKey>()
+    for bond in world.bonds {
+        if !bond.broken {
+            let _ = intact_bond_pairs.insert(ContactPairKey.canonical(bond.body_a, bond.body_b))
+        }
+    }
+
+    // Swept-CCD broadphase directly through `floki_sim_core` (zero duplication).
+    let swept = Vec.with_capacity<floki_sim_core.SweptBody>(n)
+    for b in world.bodies {
+        swept.push(b.swept_body(dt, 0.01)?)
+    }
+    let bp_pairs = floki_sim_core.broadphase_swept_ccd(
+        swept.view_of(), 0.0, world.budget,
+    ) catch { inner => fail .SimCore { inner } }
+    let bp_count = bp_pairs.len()
+
+    // Narrowphase + persistent warm-started contact manifold update.
+    let next_manifolds = Map.new<ContactPairKey, ContactManifold>()
+    let active_keys = Vec.new<ContactPairKey>()
+
+    for pair in bp_pairs {
+        let key = ContactPairKey.canonical(pair.min_id, pair.max_id)
+        if intact_bond_pairs.contains(key) { continue }
+        let ia = world.body_index(key.body_a)?
+        let ib = world.body_index(key.body_b)?
+        let ba = world.bodies[ia]
+        let bb = world.bodies[ib]
+        if !ba.is_dynamic() && !bb.is_dynamic() { continue }
+
+        // Preserve cached sleeping manifolds without recomputing narrowphase (O(active)).
+        let a_inactive = !ba.is_dynamic() || ba.sleeping
+        let b_inactive = !bb.is_dynamic() || bb.sleeping
+        if a_inactive && b_inactive {
+            if world.manifolds.remove(key) is .Some(cached) {
+                let _ = this_tick_pairs.insert(key)
+                next_manifolds.insert(key, move cached)
+                active_keys.push(key)
+            }
+            continue
+        }
+
+        let raw_contacts = collide_shapes(ba, bb, world.config.max_epa_depth)
+        if raw_contacts.is_empty() { continue }
+
+        let prev_m = world.manifolds.get_view(key)
+        let pts = Vec.with_capacity<ManifoldPoint>(raw_contacts.len())
+        for rc in raw_contacts {
+            let (jn, jt1, jt2, age) = match_warm_impulse(prev_m, rc, world.config.warm_start_factor)
+            let (t1, t2) = build_tangent_basis(rc.normal)
+            pts.push(ManifoldPoint {
+                feature_id: rc.feature_id,
+                local_a: rc.local_a,
+                local_b: rc.local_b,
+                world_point: rc.world_point,
+                normal: rc.normal,
+                tangent1: t1,
+                tangent2: t2,
+                depth: rc.depth,
+                normal_impulse: jn,
+                tangent1_impulse: jt1,
+                tangent2_impulse: jt2,
+                age_ticks: age,
+            })
+        }
+        let rest = combine_restitution(
+            ba.material.restitution, ba.material.combine_rule,
+            bb.material.restitution, bb.material.combine_rule,
+        )
+        let fric = std.f64.sqrt(ba.material.friction * bb.material.friction)
+        let _ = this_tick_pairs.insert(key)
+        next_manifolds.insert(key, ContactManifold {
+            pair: key,
+            points: move pts,
+            restitution: rest,
+            friction: fric,
+        })
+        active_keys.push(key)
+    }
+    world.manifolds = move next_manifolds
+
+    // Deterministic Constraint Island Builder + immediate island wake propagation.
+    let island_nodes = Vec.with_capacity<IslandNode>(n)
+    for b in world.bodies {
+        island_nodes.push(IslandNode {
+            body_id: b.id,
+            dynamic: b.is_dynamic(),
+            sleeping: b.sleeping,
+        })
+    }
+    let island_edges = Vec.new<IslandEdge>()
+    for key in active_keys {
+        let ia = world.body_index(key.body_a)?
+        let ib = world.body_index(key.body_b)?
+        if world.bodies[ia].is_dynamic() && world.bodies[ib].is_dynamic() {
+            island_edges.push(IslandEdge { idx_a: ia, idx_b: ib })
+        }
+    }
+    for joint in world.joints {
+        if joint.broken { continue }
+        let ia = world.body_index(joint.body_a)?
+        let ib = world.body_index(joint.body_b)?
+        if world.bodies[ia].is_dynamic() && world.bodies[ib].is_dynamic() {
+            island_edges.push(IslandEdge { idx_a: ia, idx_b: ib })
+        }
+    }
+    for bond in world.bonds {
+        if bond.broken { continue }
+        let ia = world.body_index(bond.body_a)?
+        let ib = world.body_index(bond.body_b)?
+        if world.bodies[ia].is_dynamic() && world.bodies[ib].is_dynamic() {
+            island_edges.push(IslandEdge { idx_a: ia, idx_b: ib })
+        }
+    }
+
+    let island_res = build_constraint_islands(island_nodes.view_of(), island_edges.view_of())
+    for isl in island_res.islands {
+        if !isl.sleeping {
+            for bi in isl.body_indices {
+                if world.bodies[bi].sleeping {
+                    world.bodies[bi].sleeping = false
+                    world.bodies[bi].sleep_timer = 0.0
+                }
+            }
+        }
+    }
+
+    SubstepManifoldBatch {
+        active_keys: move active_keys,
+        broadphase_pairs: bp_count,
+        active_islands: island_res.active_island_count,
+        sleeping_islands: island_res.sleeping_island_count,
+    }
+}
+
+/// Run velocity integration, PGS iterations over joints/bonds/contacts, pose
+/// integration, and exact 48 kHz impact onset emission for one substep.
+priv fn solve_substep_constraints(
+    mut world: RigidWorld,
+    tick: u64,
+    substep: u32,
+    frac: f32,
+    dt: f64,
+    active_keys: [ContactPairKey],
+    mut emitted_onset_this_tick: Set<ContactPairKey>,
+) -> u64 fails { Error } {
+    let n = world.bodies.len()
+    let lin_v = Vec.with_capacity<floki_math.Vec3>(n)
+    let ang_v = Vec.with_capacity<floki_math.Vec3>(n)
+    let pseudo_v = Vec.filled<floki_math.Vec3>(n, floki_math.vec3(0.0, 0.0, 0.0))
+    let pseudo_w = Vec.filled<floki_math.Vec3>(n, floki_math.vec3(0.0, 0.0, 0.0))
+    let inv_inertias = Vec.with_capacity<floki_math.Mat3>(n)
+    let zero_m = mat3_zero()
+
+    for i in 0..n {
+        let b = world.bodies[i]
+        if b.is_dynamic() && !b.sleeping {
+            let inv_i = world_inv_inertia(b.orientation, b.inv_inertia_local)
+            let lin_damp = 1.0 / (1.0 + b.linear_damping * dt)
+            let ang_damp = 1.0 / (1.0 + b.angular_damping * dt)
+            let dv = world.gravity.add(b.external_force.scale(b.inv_mass)).scale(dt)
+            let dw = inv_i.transform(b.external_torque).scale(dt)
+            inv_inertias.push(move inv_i)
+            lin_v.push(b.linear_vel.add(dv).scale(lin_damp))
+            ang_v.push(b.angular_vel.add(dw).scale(ang_damp))
+        } else {
+            inv_inertias.push(zero_m.clone())
+            lin_v.push(b.linear_vel)
+            ang_v.push(b.angular_vel)
+        }
+    }
+
+    // Collect active (non-sleeping) manifolds into flat work arrays for deterministic SI/PGS.
+    let active_m_keys = Vec.new<ContactPairKey>()
+    let active_m_ia = Vec.new<u64>()
+    let active_m_ib = Vec.new<u64>()
+    let active_m_list = Vec.new<ContactManifold>()
+    let active_m_closing = Vec.new<f64>()
+
+    for key in active_keys {
+        let ia = world.body_index(key.body_a)?
+        let ib = world.body_index(key.body_b)?
+        let ba = world.bodies[ia]
+        let bb = world.bodies[ib]
+        let a_active = ba.is_dynamic() && !ba.sleeping
+        let b_active = bb.is_dynamic() && !bb.sleeping
+        if !a_active && !b_active { continue }
+        let .Some(m) = world.manifolds.remove(key) else { continue }
+
+        // Measure pre-solve closing speed along contact normal for restitution and impact onset.
+        let max_close = 0.0
+        for pt in m.points {
+            let ra = pt.world_point.sub(ba.position)
+            let rb = pt.world_point.sub(bb.position)
+            let vr = lin_v[ib].add(ang_v[ib].cross(rb)).sub(lin_v[ia].add(ang_v[ia].cross(ra)))
+            let close = -vr.dot(pt.normal)
+            if close > max_close { max_close = close }
+        }
+        active_m_keys.push(key)
+        active_m_ia.push(ia)
+        active_m_ib.push(ib)
+        active_m_list.push(move m)
+        active_m_closing.push(max_close)
+    }
+
+    // Track per-manifold applied impulse totals for exact impact onset + CouplingLedger.
+    let m_count = active_m_list.len()
+    let m_lin_b = Vec.filled<floki_math.Vec3>(m_count, floki_math.vec3(0.0, 0.0, 0.0))
+    let m_ang_b = Vec.filled<floki_math.Vec3>(m_count, floki_math.vec3(0.0, 0.0, 0.0))
+    let m_jn_total = Vec.filled<f64>(m_count, 0.0)
+
+    // Apply warm-starting impulses before PGS iterations.
+    for mi in 0..m_count {
+        let ia = active_m_ia[mi]
+        let ib = active_m_ib[mi]
+        let ba = world.bodies[ia]
+        let bb = world.bodies[ib]
+        let ima = if ba.is_dynamic() && !ba.sleeping { ba.inv_mass } else { 0.0 }
+        let imb = if bb.is_dynamic() && !bb.sleeping { bb.inv_mass } else { 0.0 }
+        let inv_ia = inv_inertias[ia]
+        let inv_ib = inv_inertias[ib]
+        for pi in 0..active_m_list[mi].points.len() {
+            let pt = active_m_list[mi].points[pi]
+            let j_vec = pt.normal.scale(pt.normal_impulse)
+                .add(pt.tangent1.scale(pt.tangent1_impulse))
+                .add(pt.tangent2.scale(pt.tangent2_impulse))
+            if j_vec.length() > 0.0 {
+                let ra = pt.world_point.sub(ba.position)
+                let rb = pt.world_point.sub(bb.position)
+                apply_body_impulse(mut lin_v, mut ang_v, ia, ima, inv_ia, ra, j_vec.scale(-1.0))
+                apply_body_impulse(mut lin_v, mut ang_v, ib, imb, inv_ib, rb, j_vec)
+                m_lin_b[mi] = m_lin_b[mi].add(j_vec)
+                m_ang_b[mi] = m_ang_b[mi].add(rb.cross(j_vec))
+                m_jn_total[mi] += pt.normal_impulse
+            }
+        }
+    }
+
+    // Reset per-substep joint and bond impulse accumulators.
+    for ji in 0..world.joints.len() {
+        world.joints[ji].acc_lin = floki_math.vec3(0.0, 0.0, 0.0)
+        world.joints[ji].acc_ang = floki_math.vec3(0.0, 0.0, 0.0)
+    }
+    for bi in 0..world.bonds.len() {
+        world.bonds[bi].acc_lin = floki_math.vec3(0.0, 0.0, 0.0)
+        world.bonds[bi].acc_ang = floki_math.vec3(0.0, 0.0, 0.0)
+    }
+
+    let pseudo_jn = Vec.with_capacity<Vec<f64>>(m_count)
+    for mi in 0..m_count {
+        pseudo_jn.push(Vec.filled<f64>(active_m_list[mi].points.len(), 0.0))
+    }
+
+    // Sequential-Impulse / Projected Gauss-Seidel iterations over contacts, joints, and bonds.
+    for iter in 0..world.config.velocity_iterations {
+        for ji in 0..world.joints.len() {
+            if world.joints[ji].broken { continue }
+            let ia = world.body_index(world.joints[ji].body_a)?
+            let ib = world.body_index(world.joints[ji].body_b)?
+            let step = ConstraintStep { ia, ib, dt, baumgarte: world.config.baumgarte_beta, use_split: world.config.use_split_impulse }
+            let (djl, dja) = solve_joint_iter(
+                mut lin_v, mut ang_v, mut pseudo_v, mut pseudo_w,
+                world.bodies.view_of(), inv_inertias.view_of(), world.joints[ji], step,
+            )
+            world.joints[ji].acc_lin = world.joints[ji].acc_lin.add(djl)
+            world.joints[ji].acc_ang = world.joints[ji].acc_ang.add(dja)
+        }
+
+        for bi in 0..world.bonds.len() {
+            if world.bonds[bi].broken { continue }
+            let ia = world.body_index(world.bonds[bi].body_a)?
+            let ib = world.body_index(world.bonds[bi].body_b)?
+            let step = ConstraintStep { ia, ib, dt, baumgarte: world.config.baumgarte_beta, use_split: world.config.use_split_impulse }
+            let (djl, dja) = solve_weld_6dof(
+                mut lin_v, mut ang_v, mut pseudo_v, mut pseudo_w,
+                world.bodies.view_of(), inv_inertias.view_of(), step,
+                world.bonds[bi].local_anchor_a, world.bonds[bi].local_anchor_b, world.bonds[bi].local_rot_offset,
+            )
+            world.bonds[bi].acc_lin = world.bonds[bi].acc_lin.add(djl)
+            world.bonds[bi].acc_ang = world.bonds[bi].acc_ang.add(dja)
+        }
+
+        for mi in 0..m_count {
+            let ia = active_m_ia[mi]
+            let ib = active_m_ib[mi]
+            let ba = world.bodies[ia]
+            let bb = world.bodies[ib]
+            let ima = if ba.is_dynamic() && !ba.sleeping { ba.inv_mass } else { 0.0 }
+            let imb = if bb.is_dynamic() && !bb.sleeping { bb.inv_mass } else { 0.0 }
+            let inv_ia = inv_inertias[ia]
+            let inv_ib = inv_inertias[ib]
+            let rest = active_m_list[mi].restitution
+            let fric = active_m_list[mi].friction
+            let close_spd = active_m_closing[mi]
+            let rest_bias = if close_spd > world.config.restitution_vel_threshold {
+                rest * close_spd
+            } else {
+                0.0
+            }
+
+            for pi in 0..active_m_list[mi].points.len() {
+                let pt = active_m_list[mi].points[pi]
+                let ra = pt.world_point.sub(ba.position)
+                let rb = pt.world_point.sub(bb.position)
+                let n_vec = pt.normal
+
+                // Normal constraint.
+                let v_rel = lin_v[ib].add(ang_v[ib].cross(rb)).sub(lin_v[ia].add(ang_v[ia].cross(ra)))
+                let vn = v_rel.dot(n_vec)
+                let ran = ra.cross(n_vec)
+                let rbn = rb.cross(n_vec)
+                let k_n = ima + imb + ran.dot(inv_ia.transform(ran)) + rbn.dot(inv_ib.transform(rbn))
+                if k_n <= 1.0e-15 { continue }
+
+                let pen_err = std.f64.max(pt.depth - world.config.slop, 0.0)
+                let pos_vel_bias = if world.config.use_split_impulse {
+                    0.0
+                } else {
+                    (world.config.baumgarte_beta / dt) * pen_err
+                }
+                let djn = (-(vn) + std.f64.max(pos_vel_bias, rest_bias)) / k_n
+                let new_jn = std.f64.max(pt.normal_impulse + djn, 0.0)
+                let apply_jn = new_jn - pt.normal_impulse
+                pt.normal_impulse = new_jn
+
+                let jn_vec = n_vec.scale(apply_jn)
+                apply_body_impulse(mut lin_v, mut ang_v, ia, ima, inv_ia, ra, jn_vec.scale(-1.0))
+                apply_body_impulse(mut lin_v, mut ang_v, ib, imb, inv_ib, rb, jn_vec)
+                m_lin_b[mi] = m_lin_b[mi].add(jn_vec)
+                m_ang_b[mi] = m_ang_b[mi].add(rb.cross(jn_vec))
+                m_jn_total[mi] += apply_jn
+
+                // Split-impulse positional stabilization (pseudo-velocity only, zero energy injection).
+                if world.config.use_split_impulse && pen_err > 0.0 && iter < world.config.position_iterations {
+                    let pv_rel = pseudo_v[ib].add(pseudo_w[ib].cross(rb))
+                        .sub(pseudo_v[ia].add(pseudo_w[ia].cross(ra)))
+                    let pvn = pv_rel.dot(n_vec)
+                    let p_bias = (world.config.baumgarte_beta / dt) * pen_err
+                    let dpjn = (p_bias - pvn) / k_n
+                    let old_p = pseudo_jn[mi][pi]
+                    let new_p = std.f64.max(old_p + dpjn, 0.0)
+                    let apply_p = new_p - old_p
+                    pseudo_jn[mi][pi] = new_p
+                    let pj_vec = n_vec.scale(apply_p)
+                    apply_body_impulse(mut pseudo_v, mut pseudo_w, ia, ima, inv_ia, ra, pj_vec.scale(-1.0))
+                    apply_body_impulse(mut pseudo_v, mut pseudo_w, ib, imb, inv_ib, rb, pj_vec)
+                }
+
+                // Isotropic Coulomb friction cone projection.
+                let v_rel_t = lin_v[ib].add(ang_v[ib].cross(rb)).sub(lin_v[ia].add(ang_v[ia].cross(ra)))
+                let t1 = pt.tangent1
+                let t2 = pt.tangent2
+                let vt1 = v_rel_t.dot(t1)
+                let vt2 = v_rel_t.dot(t2)
+
+                let rat1 = ra.cross(t1)
+                let rbt1 = rb.cross(t1)
+                let k_t1 = ima + imb + rat1.dot(inv_ia.transform(rat1)) + rbt1.dot(inv_ib.transform(rbt1))
+
+                let rat2 = ra.cross(t2)
+                let rbt2 = rb.cross(t2)
+                let k_t2 = ima + imb + rat2.dot(inv_ia.transform(rat2)) + rbt2.dot(inv_ib.transform(rbt2))
+
+                let djt1 = if k_t1 > 1.0e-15 { -vt1 / k_t1 } else { 0.0 }
+                let djt2 = if k_t2 > 1.0e-15 { -vt2 / k_t2 } else { 0.0 }
+
+                let cand_t1 = pt.tangent1_impulse + djt1
+                let cand_t2 = pt.tangent2_impulse + djt2
+                let max_f = fric * pt.normal_impulse
+                let mag_t = std.f64.sqrt(cand_t1 * cand_t1 + cand_t2 * cand_t2)
+                if mag_t > max_f && mag_t > 1.0e-15 {
+                    let scale = max_f / mag_t
+                    cand_t1 = cand_t1 * scale
+                    cand_t2 = cand_t2 * scale
+                }
+
+                let apply_t1 = cand_t1 - pt.tangent1_impulse
+                let apply_t2 = cand_t2 - pt.tangent2_impulse
+                pt.tangent1_impulse = cand_t1
+                pt.tangent2_impulse = cand_t2
+
+                let jt_vec = t1.scale(apply_t1).add(t2.scale(apply_t2))
+                apply_body_impulse(mut lin_v, mut ang_v, ia, ima, inv_ia, ra, jt_vec.scale(-1.0))
+                apply_body_impulse(mut lin_v, mut ang_v, ib, imb, inv_ib, rb, jt_vec)
+                m_lin_b[mi] = m_lin_b[mi].add(jt_vec)
+                m_ang_b[mi] = m_ang_b[mi].add(rb.cross(jt_vec))
+
+                active_m_list[mi].points[pi] = pt
+            }
+        }
+    }
+
+    // Write back solved velocities and integrate poses (real + split pseudo-velocity).
+    for i in 0..n {
+        if world.bodies[i].kind == .Static || world.bodies[i].sleeping { continue }
+        if world.bodies[i].is_dynamic() {
+            world.bodies[i].linear_vel = lin_v[i]
+            world.bodies[i].angular_vel = ang_v[i]
+        }
+        let pos_v = world.bodies[i].linear_vel.add(pseudo_v[i])
+        let pos_w = world.bodies[i].angular_vel.add(pseudo_w[i])
+        world.bodies[i].position = world.bodies[i].position.add(pos_v.scale(dt))
+        world.bodies[i].orientation = quat_integrate(world.bodies[i].orientation, pos_w, dt)
+    }
+
+    // Re-insert updated manifolds and emit exact 48 kHz Impact Onset events.
+    let new_impacts: u64 = 0
+    for mi in 0..m_count {
+        let key = active_m_keys[mi]
+        let m = active_m_list[mi].clone()
+        let jn_sum = m_jn_total[mi]
+
+        if !world.prev_tick_contact_pairs.contains(key) &&
+            !emitted_onset_this_tick.contains(key) &&
+            jn_sum >= world.config.impact_onset_min_impulse_ns {
+            let _ = emitted_onset_this_tick.insert(key)
+            let ia = active_m_ia[mi]
+            let ib = active_m_ib[mi]
+            let ch_a = world.bodies[ia].channel()
+            let ch_b = world.bodies[ib].channel()
+
+            let px = 0.0
+            let py = 0.0
+            let pz = 0.0
+            let nx = 0.0
+            let ny = 0.0
+            let nz = 0.0
+            let plen = m.points.len().to_f64()
+            for pt in m.points {
+                px += pt.world_point.x
+                py += pt.world_point.y
+                pz += pt.world_point.z
+                nx += pt.normal.x
+                ny += pt.normal.y
+                nz += pt.normal.z
+            }
+            let avg_p = floki_math.vec3(px / plen, py / plen, pz / plen)
+            let avg_n = safe_unit(floki_math.vec3(nx, ny, nz), m.points[0].normal)
+
+            world.coupling_ledger.record_exchange(
+                tick, frac, ch_a, key.body_a, ch_b, key.body_b,
+                avg_p, m_lin_b[mi], m_ang_b[mi],
+            ) catch { inner => fail .SimCore { inner } }
+
+            let rec_count = world.coupling_ledger.len()
+            let action_rec = world.coupling_ledger.records()[rec_count - 2]
+            let sample_idx = action_rec.audio_sample_48khz() catch { inner => fail .SimCore { inner } }
+            world.impact_events.push(RigidImpactEvent {
+                tick,
+                substep,
+                frac,
+                sample_idx,
+                body_a: key.body_a,
+                body_b: key.body_b,
+                channel_a: ch_a,
+                channel_b: ch_b,
+                point: avg_p,
+                normal: avg_n,
+                linear_impulse: m_lin_b[mi],
+                angular_impulse: m_ang_b[mi],
+                normal_impulse_ns: jn_sum,
+                closing_speed_m_s: active_m_closing[mi],
+                coupling_impulse: action_rec,
+            })
+            new_impacts += 1
+        }
+
+        world.manifolds.insert(key, move m)
+    }
+    new_impacts
+}
