@@ -2,15 +2,15 @@
 
 ## Approved built-in recipes
 
-Floki licenses the three Pure Blood built-in calibration recipes below under `MIT OR Apache-2.0`. You may choose the [MIT license](../LICENSE-MIT) or [Apache License 2.0](../LICENSE-APACHE). The approval covers the exact canonical outputs listed here. Each Pure Blood recipe in [graph.blood](../pkg/graph/graph.blood), [presets.blood](../pkg/core/presets.blood) and [provenance_recipes.blood](../pkg/cli/provenance_recipes.blood) builds its data directly in memory from typed primitives without reading external assets or legacy JSON fixture files.
+Floki licenses the three Pure Blood built-in calibration recipes below under `MIT OR Apache-2.0`. You may choose the [MIT license](../LICENSE-MIT) or [Apache License 2.0](../LICENSE-APACHE). The approval covers the exact canonical outputs listed here. Each Pure Blood recipe in [manifest.blood](../pkg/graph/manifest.blood), [presets.blood](../pkg/core/presets.blood) and [recipes.blood](../pkg/cli/provenance/recipes.blood) builds its data directly in memory from typed primitives without reading external assets or legacy JSON fixture files.
 
 | Built-in recipe | CLI spec / API | Recipe ID | Bytes | SHA-256 |
 | --- | --- | --- | ---: | --- |
-| [Calibration studio](../pkg/graph/graph.blood) | `builtin:calibration-studio` / `floki_graph.calibration_studio()` | `recipe:calibration-studio-v1` | 6002 | `a856f44aaf7fd4d7a3384e816f16887cbe0ed3a2902b6374decd668f81fd2871` |
-| [Block study](../pkg/graph/graph.blood) | `builtin:block-study` / `floki_graph.block_study()` | `recipe:block-study-v1` | 3117 | `7a4f8dffa2f39c797a28bc0b0e49010dee39219617ae566cdf14a1bd3ab10b97` |
+| [Calibration studio](../pkg/graph/manifest.blood) | `builtin:calibration-studio` / `floki_graph.calibration_studio()` | `recipe:calibration-studio-v1` | 6002 | `a856f44aaf7fd4d7a3384e816f16887cbe0ed3a2902b6374decd668f81fd2871` |
+| [Block study](../pkg/graph/manifest.blood) | `builtin:block-study` / `floki_graph.block_study()` | `recipe:block-study-v1` | 3117 | `7a4f8dffa2f39c797a28bc0b0e49010dee39219617ae566cdf14a1bd3ab10b97` |
 | [Gray steps](../pkg/core/presets.blood) | `floki_core.gray_steps()` | `recipe:gray-steps-v1` | 289 | `bc9bac6987e197b0fd9f1816a2446fba05d48a75070dbe16a322dfb2462cae47` |
 
-This file is the distribution record for these three Pure Blood built-in recipes. Each `evidence_sha256` in the in-memory [built-in origin ledger](../pkg/cli/provenance_recipes.blood) is the SHA-256 of this complete Markdown file in UTF-8 with LF endings and a final newline. The [provenance tests](../pkg/cli/provenance_tests.blood) compare this record, the built-in ledger and the regenerated recipe bytes directly in memory. Changes to this record require a new evidence digest and ledger review.
+This file is the distribution record for these three Pure Blood built-in recipes. Each `evidence_sha256` in the in-memory [built-in origin ledger](../pkg/cli/provenance/recipes.blood) is the SHA-256 of this complete Markdown file in UTF-8 with LF endings and a final newline. The [provenance tests](../pkg/cli/provenance/audit_tests.blood) compare this record, the built-in ledger and the regenerated recipe bytes directly in memory. Changes to this record require a new evidence digest and ledger review.
 
 ## What to measure
 
@@ -18,7 +18,7 @@ The calibration studio (`builtin:calibration-studio`, `floki_graph.calibration_s
 
 - `wide` starts at zero. The first whip reaches its midpoint at 375 ms. The target is at x = 0.5 m, the solver is on tick 90 and the sync cue starts at sample 18,000 on the 48 kHz clock.
 - `detail` owns the cut at one second, tick 240. The shot has its own timed whip and a portrait lens boost of eight degrees. The two-second endpoint is exclusive.
-- The [calibration tests](../pkg/cli/provenance_calibration_tests.blood) check the room, rig, camera pair and exact sample interval. The scene deliberately has a single cue and an initially off-axis target. Production verification can reject its quota and framing even when its provenance passes.
+- The [calibration tests](../pkg/cli/provenance/calibration_tests.blood) check the room, rig, camera pair and exact sample interval. The scene deliberately has a single cue and an initially off-axis target. Production verification can reject its quota and framing even when its provenance passes.
 
 Block study (`builtin:block-study`, `floki_graph.block_study()`) isolates a horizontal camera move past a unit cube. Gray steps (`floki_core.gray_steps()`) supplies the same achromatic preset as a standalone style.
 
@@ -38,7 +38,7 @@ The first invocation inventories the three Pure Blood built-in recipes against `
 | `passed` | Both checks passed and every row has an approved distribution decision, supported license and evidence reference. |
 | `issues` | Each issue gives a code and a one-based ledger position. Zero means the whole pack. Paths, user-supplied values and host diagnostics are omitted. |
 
-The [handler](../pkg/cli/provenance.blood) returns 0 for an accepted pack or built-in audit, 1 for rejection or I/O failure and 2 for incorrect arguments. A valid invocation writes one JSON report when stdout is available. The Blood API `floki_cli.audit_builtin_recipes(record, reviewed)` verifies the three built-in recipes purely in memory without filesystem access; `floki_cli.audit_builtin_provenance(record_path, reviewed)` and `floki_cli.audit_provenance(root, reviewed)` take an `Option<str>` pin and require only `std.sys.Fs`. The CLI adapter `floki_cli.provenance(args)` also uses `std.sys.Stdio`. No network, Git subprocess, device or pack writes are needed.
+The [handler](../pkg/cli/provenance/audit.blood) returns 0 for an accepted pack or built-in audit, 1 for rejection or I/O failure and 2 for incorrect arguments. A valid invocation writes one JSON report when stdout is available. The Blood API `floki_cli.audit_builtin_recipes(record, reviewed)` verifies the three built-in recipes purely in memory without filesystem access; `floki_cli.audit_builtin_provenance(record_path, reviewed)` and `floki_cli.audit_provenance(root, reviewed)` take an `Option<str>` pin and require only `std.sys.Fs`. The CLI adapter `floki_cli.provenance(args)` also uses `std.sys.Stdio`. No network, Git subprocess, device or pack writes are needed.
 
 ## Pack format
 
@@ -53,6 +53,6 @@ For external offline asset packs, place one UTF-8 `provenance.json` at the root 
 | `distribution`, `license` | Only `approved` can pass. Use `pending` and `NOASSERTION` for missing decisions or `restricted` for excluded assets. The three built-in originals require `MIT OR Apache-2.0`. Other supported labels are `MIT`, `Apache-2.0`, `CC0-1.0`, `CC-BY-4.0` and `OFL-1.1`. |
 | `evidence_sha256` | Digest of a separate rights decision, distinct from the asset and source record digests. Use `null` for missing evidence. |
 
-The [directory reader](../pkg/cli/provenance_files.blood) compares two inventories, checks file identity during each read and rejects links, special files, non-UTF-8 names and empty subdirectories. Keep the staging root and its ancestors stable. The walk cannot guarantee an atomic snapshot. Limits are 512 assets, 512 subdirectories, eight path components, 80 bytes per component, 240 bytes per relative path, 512 KiB per ledger, 64 MiB per asset and 512 MiB of assets in total.
+The [directory reader](../pkg/cli/provenance/files.blood) compares two inventories, checks file identity during each read and rejects links, special files, non-UTF-8 names and empty subdirectories. Keep the staging root and its ancestors stable. The walk cannot guarantee an atomic snapshot. Limits are 512 assets, 512 subdirectories, eight path components, 80 bytes per component, 240 bytes per relative path, 512 KiB per ledger, 64 MiB per asset and 512 MiB of assets in total.
 
 For other packs, the reviewer must verify external source and rights records, check attribution and retain the evidence. The offline checker validates reference formats and binds them to the independently pinned ledger. It cannot authenticate an external reviewer or infer a license from an asset's contents.
