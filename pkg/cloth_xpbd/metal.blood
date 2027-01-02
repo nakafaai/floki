@@ -1,0 +1,653 @@
+namespace floki_cloth_xpbd
+
+/// Complete standalone Metal 3 compute translation unit matching
+/// `HLSL_CLOTH_XPBD_SRC` bit-for-bit using `simd_sum`, `simd_any`, `simd_max`,
+/// `fma`-backed exact IEEE-754 `sqrt` and `div`, and 32,212 B threadgroup SRAM.
+pub const MSL_CLOTH_XPBD_SRC: str = """
+${MSL_PREAMBLE}
+
+kernel void floki_cloth_xpbd_step(
+    device const ClothXpbdJob  *jobs          [[buffer(0)]],
+    device const ClothXpbdVert *in_verts      [[buffer(1)]],
+    device const ClothXpbdFace *faces         [[buffer(2)]],
+    device const uint          *vface_offsets [[buffer(3)]],
+    device const uint          *vface_indices [[buffer(4)]],
+    device const ClothXpbdLink *links         [[buffer(5)]],
+    device const uint          *color_offsets [[buffer(6)]],
+    device const ClothXpbdRun  *runs          [[buffer(7)]],
+    device const ClothXpbdPin  *pins          [[buffer(8)]],
+#if defined(FLOKI_CLOTH_SPHERE)
+    device const ClothSphere   *spheres      [[buffer(9)]],
+    device       ClothXpbdVert *out_verts     [[buffer(10)]],
+    device       ClothXpbdMeta *out_meta      [[buffer(11)]],
+    device       uint          *out_contacts  [[buffer(12)]],
+#else
+    device       ClothXpbdVert *out_verts     [[buffer(9)]],
+    device       ClothXpbdMeta *out_meta      [[buffer(10)]],
+#endif
+    uint3 group     [[threadgroup_position_in_grid]],
+    uint lane       [[thread_index_in_threadgroup]],
+    uint simd_lane  [[thread_index_in_simdgroup]],
+    uint simd_idx   [[simdgroup_index_in_threadgroup]],
+    uint simd_cnt   [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float sPx[FLOKI_CLOTH_MAX_VERTS];
+    threadgroup float sPy[FLOKI_CLOTH_MAX_VERTS];
+    threadgroup float sPz[FLOKI_CLOTH_MAX_VERTS];
+    threadgroup float sOx[FLOKI_CLOTH_MAX_VERTS];
+    threadgroup float sOy[FLOKI_CLOTH_MAX_VERTS];
+    threadgroup float sOz[FLOKI_CLOTH_MAX_VERTS];
+    threadgroup float sW[FLOKI_CLOTH_MAX_VERTS];
+    threadgroup float sScratch[FLOKI_CLOTH_MAX_LINKS];
+    threadgroup uint  sLkAB[FLOKI_CLOTH_SRAM_LINKS];
+    threadgroup float sLkRest[FLOKI_CLOTH_SRAM_LINKS];
+    threadgroup float sLkAlpha[FLOKI_CLOTH_SRAM_LINKS];
+    threadgroup float sLkDenom[FLOKI_CLOTH_SRAM_LINKS];
+    threadgroup float sPinSx[FLOKI_CLOTH_MAX_PINS];
+    threadgroup float sPinSy[FLOKI_CLOTH_MAX_PINS];
+    threadgroup float sPinSz[FLOKI_CLOTH_MAX_PINS];
+    threadgroup uint  sColorOff[FLOKI_CLOTH_MAX_COLORS + 1u];
+    threadgroup float sRed0[FLOKI_CLOTH_RED_SIZE];
+    threadgroup float sRed1[FLOKI_CLOTH_RED_SIZE];
+    threadgroup uint  sURed[FLOKI_CLOTH_RED_SIZE];
+    threadgroup uint  sFault;
+    threadgroup uint  sFaultTick;
+    threadgroup float sFaultVal;
+    threadgroup uint  sFlag;
+
+    ClothXpbdJob job = jobs[group.x];
+#if defined(FLOKI_CLOTH_SPHERE)
+    if (job.ckpt_meta_base != 0u) {
+        ClothXpbdMeta prior = out_meta[job.ckpt_meta_base - 1u];
+        if (prior.fault_code != FLOKI_CLOTH_FAULT_NONE) {
+            if (lane == 0u) out_meta[job.ckpt_meta_base] = prior;
+            return;
+        }
+    }
+#endif
+    uint n = job.vert_count;
+    uint nf = job.face_count;
+    uint nl = job.link_count;
+    uint nc = job.color_count;
+    bool cacheLinks = (nl <= FLOKI_CLOTH_SRAM_LINKS);
+
+    for (uint vBase = 0u; vBase < n; vBase += FLOKI_CLOTH_GROUP_SIZE) {
+        uint v = vBase + lane;
+        if (v < n) {
+            ClothXpbdVert sv = in_verts[job.state_base + v];
+#if defined(FLOKI_CLOTH_SPHERE)
+            if (job.ckpt_meta_base != 0u) {
+                sv = out_verts[job.ckpt_base - n + v];
+            }
+#endif
+            sPx[v] = sv.px;
+            sPy[v] = sv.py;
+            sPz[v] = sv.pz;
+            sOx[v] = sv.ox;
+            sOy[v] = sv.oy;
+            sOz[v] = sv.oz;
+            sW[v]  = in_verts[job.vert_base + v].inv_kg;
+        }
+    }
+    for (uint cBase = 0u; cBase <= nc; cBase += FLOKI_CLOTH_GROUP_SIZE) {
+        uint ci = cBase + lane;
+        if (ci <= nc) {
+            sColorOff[ci] = color_offsets[job.color_base + ci];
+        }
+    }
+    if (lane == 0u) {
+        sFault = FLOKI_CLOTH_FAULT_NONE;
+        sFaultTick = job.start_tick;
+        sFaultVal = 0.0f;
+        sFlag = 0u;
+    }
+    SYNC_GRID;
+
+    float gravStepX = job.grav_x * job.dt2;
+    float gravStepY = job.grav_y * job.dt2;
+    float gravStepZ = job.grav_z * job.dt2;
+
+    uint faultNode = 0u;
+    uint curTick = job.start_tick;
+    uint curTorn = job.initial_torn;
+    uint ckptIdx = 0u;
+    uint activeLinks = 0u;
+
+    for (uint runIdx = 0u; runIdx < job.run_count; ++runIdx) {
+        ClothXpbdRun run = runs[job.run_base + runIdx];
+
+        if (sFault == FLOKI_CLOTH_FAULT_NONE) {
+            for (uint vBase = 0u; vBase < n; vBase += FLOKI_CLOTH_GROUP_SIZE) {
+                uint v = vBase + lane;
+                if (v < n) sW[v] = in_verts[job.vert_base + v].inv_kg;
+            }
+        }
+        SYNC_GRID;
+
+        if (lane == 0u && sFault == FLOKI_CLOTH_FAULT_NONE) {
+            if (!cloth_vec3_finite(run.wind_x, run.wind_y, run.wind_z) || (curTorn != 0u && run.torn == 0u)) {
+                sFault = FLOKI_CLOTH_FAULT_INVALID_STATE;
+                sFaultTick = curTick + 1u;
+                sFaultVal = 0.0f;
+            }
+            for (uint pi = 0u; pi < run.pin_count; ++pi) {
+                if (sFault == FLOKI_CLOTH_FAULT_NONE) {
+                    ClothXpbdPin p = pins[run.pin_base + pi];
+                    if (p.node >= n || sW[p.node] == 0.0f || !cloth_vec3_finite(p.x, p.y, p.z)) {
+                        sFault = FLOKI_CLOTH_FAULT_INVALID_STATE;
+                        sFaultTick = curTick;
+                        sFaultVal = 0.0f;
+                    } else if (job.has_floor != 0u && p.y < job.floor_y) {
+                        sFault = FLOKI_CLOTH_FAULT_BELOW_FLOOR;
+                        sFaultTick = curTick;
+                        sFaultVal = 0.0f;
+                    } else {
+                        sW[p.node] = 0.0f;
+                    }
+                }
+            }
+        }
+        SYNC_GRID;
+
+        {
+            uint localAct = 0u;
+            if (sFault == FLOKI_CLOTH_FAULT_NONE) {
+                for (uint lBase = 0u; lBase < nl; lBase += FLOKI_CLOTH_GROUP_SIZE) {
+                    uint li = lBase + lane;
+                    if (li < nl) {
+                        ClothXpbdLink lk = links[job.link_base + li];
+                        float wa = sW[lk.a];
+                        float wb = sW[lk.b];
+                        bool skip = (run.torn != 0u && lk.is_stitch != 0u) || (wa == 0.0f && wb == 0.0f);
+                        if (!skip) localAct += 1u;
+                        if (cacheLinks) {
+                            sLkAB[li] = (lk.a & 0xffffu) | (lk.b << 16u);
+                            sLkRest[li] = lk.rest_m;
+                            sLkAlpha[li] = lk.alpha;
+                            sLkDenom[li] = skip ? 0.0f : cloth_div_exact(1.0f, (wa + wb) + lk.alpha);
+                        }
+                    }
+                }
+            }
+            uint ws = simd_sum(localAct);
+            if (simd_lane == 0u) sURed[simd_idx] = ws;
+            SYNC_GRID;
+            uint sumAct = 0u;
+            for (uint wi = 0u; wi < simd_cnt; ++wi) sumAct += sURed[wi];
+            activeLinks = sumAct;
+            SYNC_GRID;
+        }
+
+        bool zeroWind = (run.wind_x == 0.0f && run.wind_y == 0.0f && run.wind_z == 0.0f);
+
+        for (uint rep = 0u; rep < run.repeat_count; ++rep) {
+            uint nextTick = curTick + 1u;
+            bool onStride = ((nextTick - job.first_tick) % job.stride) == 0u;
+            bool isLast = (runIdx + 1u == job.run_count) && (rep + 1u == run.repeat_count);
+            bool emitThis = (onStride || (job.emit_final != 0u && isLast)) && (ckptIdx < job.ckpt_cap);
+
+            if (rep == 0u) {
+${SNAG_ONSET}
+                if (sFault == FLOKI_CLOTH_FAULT_NONE) {
+                    for (uint pBase = 0u; pBase < run.pin_count; pBase += FLOKI_CLOTH_GROUP_SIZE) {
+                        uint pi = pBase + lane;
+                        if (pi < run.pin_count) {
+                            uint node = pins[run.pin_base + pi].node;
+                            sPinSx[pi] = sPx[node];
+                            sPinSy[pi] = sPy[node];
+                            sPinSz[pi] = sPz[node];
+                        }
+                    }
+                }
+                SYNC_GRID;
+            }
+
+            float extM = 0.0f;
+            float resM = 0.0f;
+            uint floorContacts = 0u;
+
+            for (uint step = 1u; step <= 4u; ++step) {
+                bool hasWind = !zeroWind;
+                if (zeroWind) {
+                    bool locMoved = false;
+                    for (uint vBase = 0u; vBase < n; vBase += FLOKI_CLOTH_GROUP_SIZE) {
+                        uint v = vBase + lane;
+                        if (v < n && (sPx[v] != sOx[v] || sPy[v] != sOy[v] || sPz[v] != sOz[v])) locMoved = true;
+                    }
+                    bool wMoved = simd_any(locMoved);
+                    if (simd_lane == 0u) sURed[simd_idx] = wMoved ? 1u : 0u;
+                    SYNC_GRID;
+                    uint anyM = 0u;
+                    for (uint wi = 0u; wi < simd_cnt; ++wi) anyM |= sURed[wi];
+                    hasWind = (anyM != 0u);
+                }
+
+                if (hasWind && sFault == FLOKI_CLOTH_FAULT_NONE) {
+                    for (uint fBase = 0u; fBase < nf; fBase += FLOKI_CLOTH_GROUP_SIZE) {
+                        uint fi = fBase + lane;
+                        if (fi < nf) {
+                            ClothXpbdFace f = faces[job.face_base + fi];
+                            float ffx = 0.0f, ffy = 0.0f, ffz = 0.0f;
+                            if (!(run.torn != 0u && f.stitch != 0u)) {
+                                uint n0 = f.n0, n1 = f.n1, n2 = f.n2;
+                                float ax = sPx[n0], ay = sPy[n0], az = sPz[n0];
+                                float bx = sPx[n1], by = sPy[n1], bz = sPz[n1];
+                                float cx = sPx[n2], cy = sPy[n2], cz = sPz[n2];
+                                float pax = sOx[n0], pay = sOy[n0], paz = sOz[n0];
+                                float pbx = sOx[n1], pby = sOy[n1], pbz = sOz[n1];
+                                float pcx = sOx[n2], pcy = sOy[n2], pcz = sOz[n2];
+                                bool still = zeroWind
+                                    && ax == pax && ay == pay && az == paz
+                                    && bx == pbx && by == pby && bz == pbz
+                                    && cx == pcx && cy == pcy && cz == pcz;
+                                if (!still) {
+                                    float bax = bx - ax, bay = by - ay, baz = bz - az;
+                                    float cax = cx - ax, cay = cy - ay, caz = cz - az;
+                                    float nx = (bay * caz) - (baz * cay);
+                                    float ny = (baz * cax) - (bax * caz);
+                                    float nz = (bax * cay) - (bay * cax);
+                                    float area2 = cloth_sqrt_exact(((nx * nx) + (ny * ny)) + (nz * nz));
+                                    if (area2 > 0.0f) {
+                                        float tx = ((ax - pax) + (bx - pbx)) + (cx - pcx);
+                                        float ty = ((ay - pay) + (by - pby)) + (cy - pcy);
+                                        float tz = ((az - paz) + (bz - pbz)) + (cz - pcz);
+                                        float rvx = run.wind_x - (tx * job.inv_3dt);
+                                        float rvy = run.wind_y - (ty * job.inv_3dt);
+                                        float rvz = run.wind_z - (tz * job.inv_3dt);
+                                        float dotVn = ((rvx * nx) + (rvy * ny)) + (rvz * nz);
+                                        float speed = cloth_div_exact(dotVn, area2);
+                                        float coeff = cloth_div_exact((1.225f * speed) * abs(speed), 12.0f);
+                                        ffx = nx * coeff;
+                                        ffy = ny * coeff;
+                                        ffz = nz * coeff;
+                                    }
+                                }
+                            }
+                            sScratch[fi] = ffx;
+                            sScratch[FLOKI_CLOTH_MAX_FACES + fi] = ffy;
+                            sScratch[2u * FLOKI_CLOTH_MAX_FACES + fi] = ffz;
+                        }
+                    }
+                }
+                if (lane == 0u) sFlag = 0u;
+                SYNC_GRID;
+
+                if (sFault == FLOKI_CLOTH_FAULT_NONE) {
+                    if (hasWind) {
+                        for (uint vBase = 0u; vBase < n; vBase += FLOKI_CLOTH_GROUP_SIZE) {
+                            uint v = vBase + lane;
+                            if (v < n) {
+                                uint fStart = vface_offsets[job.vface_base + v];
+                                uint fEnd = vface_offsets[job.vface_base + v + 1u];
+                                float sumX = 0.0f, sumY = 0.0f, sumZ = 0.0f;
+                                for (uint k = fStart; k < fEnd; ++k) {
+                                    uint fi = vface_indices[job.vface_idx_base + k];
+                                    float fx = sScratch[fi];
+                                    float fy = sScratch[FLOKI_CLOTH_MAX_FACES + fi];
+                                    float fz = sScratch[2u * FLOKI_CLOTH_MAX_FACES + fi];
+                                    if (fx != 0.0f || fy != 0.0f || fz != 0.0f) {
+                                        sumX = sumX + fx;
+                                        sumY = sumY + fy;
+                                        sumZ = sumZ + fz;
+                                    }
+                                }
+                                float px = sPx[v], py = sPy[v], pz = sPz[v];
+                                float tx = (px - sOx[v]) * job.keep;
+                                float ty = (py - sOy[v]) * job.keep;
+                                float tz = (pz - sOz[v]) * job.keep;
+                                sOx[v] = px; sOy[v] = py; sOz[v] = pz;
+                                float w = sW[v];
+                                float accX = job.grav_x + (sumX * w);
+                                float accY = job.grav_y + (sumY * w);
+                                float accZ = job.grav_z + (sumZ * w);
+                                float npy = (py + ty) + (accY * job.dt2);
+                                sPx[v] = (px + tx) + (accX * job.dt2);
+                                sPy[v] = npy;
+                                sPz[v] = (pz + tz) + (accZ * job.dt2);
+                                if (job.has_floor != 0u && npy < job.floor_y) sFlag = 1u;
+                            }
+                        }
+                    } else {
+                        for (uint vBase = 0u; vBase < n; vBase += FLOKI_CLOTH_GROUP_SIZE) {
+                            uint v = vBase + lane;
+                            if (v < n) {
+                                float px = sPx[v], py = sPy[v], pz = sPz[v];
+                                float tx = (px - sOx[v]) * job.keep;
+                                float ty = (py - sOy[v]) * job.keep;
+                                float tz = (pz - sOz[v]) * job.keep;
+                                sOx[v] = px; sOy[v] = py; sOz[v] = pz;
+                                float npy = (py + ty) + gravStepY;
+                                sPx[v] = (px + tx) + gravStepX;
+                                sPy[v] = npy;
+                                sPz[v] = (pz + tz) + gravStepZ;
+                                if (job.has_floor != 0u && npy < job.floor_y) sFlag = 1u;
+                            }
+                        }
+                    }
+                }
+                SYNC_GRID;
+
+                if (sFault == FLOKI_CLOTH_FAULT_NONE) {
+                    float frac = float(step) * 0.25f;
+                    bool directPin = (rep > 0u) || (step == 4u);
+                    for (uint pBase = 0u; pBase < run.pin_count; pBase += FLOKI_CLOTH_GROUP_SIZE) {
+                        uint pi = pBase + lane;
+                        if (pi < run.pin_count) {
+                            ClothXpbdPin p = pins[run.pin_base + pi];
+                            if (directPin) {
+                                sPx[p.node] = p.x;
+                                sPy[p.node] = p.y;
+                                sPz[p.node] = p.z;
+                            } else {
+                                float sx = sPinSx[pi], sy = sPinSy[pi], sz = sPinSz[pi];
+                                sPx[p.node] = sx + ((p.x - sx) * frac);
+                                sPy[p.node] = sy + ((p.y - sy) * frac);
+                                sPz[p.node] = sz + ((p.z - sz) * frac);
+                            }
+                        }
+                    }
+                }
+                SYNC_GRID;
+
+                bool iterBad = false;
+                for (uint iter = 0u; iter < job.iterations; ++iter) {
+                    for (uint c = 0u; c < nc; ++c) {
+                        if (sFault == FLOKI_CLOTH_FAULT_NONE) {
+                            uint cStart = sColorOff[c];
+                            uint cEnd = sColorOff[c + 1u];
+                            for (uint lBase = cStart; lBase < cEnd; lBase += FLOKI_CLOTH_GROUP_SIZE) {
+                                uint li = lBase + lane;
+                                if (li < cEnd) {
+                                    uint ia, ib;
+                                    float restM, alpha, invDenom;
+                                    if (cacheLinks) {
+                                        invDenom = sLkDenom[li];
+                                        uint ab = sLkAB[li];
+                                        ia = ab & 0xffffu;
+                                        ib = ab >> 16u;
+                                        restM = sLkRest[li];
+                                        alpha = sLkAlpha[li];
+                                    } else {
+                                        ClothXpbdLink lk = links[job.link_base + li];
+                                        ia = lk.a;
+                                        ib = lk.b;
+                                        restM = lk.rest_m;
+                                        alpha = lk.alpha;
+                                        float wa0 = sW[ia];
+                                        float wb0 = sW[ib];
+                                        bool skip = (run.torn != 0u && lk.is_stitch != 0u) || (wa0 == 0.0f && wb0 == 0.0f);
+                                        invDenom = skip ? 0.0f : cloth_div_exact(1.0f, (wa0 + wb0) + alpha);
+                                    }
+                                    if (invDenom > 0.0f) {
+                                        float pax = sPx[ia], pay = sPy[ia], paz = sPz[ia];
+                                        float pbx = sPx[ib], pby = sPy[ib], pbz = sPz[ib];
+                                        float dx = pbx - pax;
+                                        float dy = pby - pay;
+                                        float dz = pbz - paz;
+                                        float len = cloth_sqrt_exact(((dx * dx) + (dy * dy)) + (dz * dz));
+                                        if (!(len > 0.0f) || !cloth_is_finite(len)) {
+                                            iterBad = true;
+                                        } else {
+                                            float lam = (iter == 0u) ? 0.0f : sScratch[li];
+                                            float imp = ((restM - len) - (alpha * lam)) * invDenom;
+                                            sScratch[li] = lam + imp;
+                                            float sc = cloth_div_exact(imp, len);
+                                            float cx = dx * sc;
+                                            float cy = dy * sc;
+                                            float cz = dz * sc;
+                                            float wa = sW[ia];
+                                            float wb = sW[ib];
+                                            if (wa > 0.0f) {
+                                                float nay = pay - (cy * wa);
+                                                sPx[ia] = pax - (cx * wa);
+                                                sPy[ia] = nay;
+                                                sPz[ia] = paz - (cz * wa);
+                                                if (job.has_floor != 0u && nay < job.floor_y) sFlag = 1u;
+                                            }
+                                            if (wb > 0.0f) {
+                                                float nby = pby + (cy * wb);
+                                                sPx[ib] = pbx + (cx * wb);
+                                                sPy[ib] = nby;
+                                                sPz[ib] = pbz + (cz * wb);
+                                                if (job.has_floor != 0u && nby < job.floor_y) sFlag = 1u;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        SYNC_GRID;
+                    }
+                    if (job.has_floor != 0u) {
+                        if (sFlag != 0u && sFault == FLOKI_CLOTH_FAULT_NONE) {
+                            for (uint vBase = 0u; vBase < n; vBase += FLOKI_CLOTH_GROUP_SIZE) {
+                                uint v = vBase + lane;
+                                if (v < n && sPy[v] < job.floor_y) sPy[v] = job.floor_y;
+                            }
+                            SYNC_GRID;
+                            if (lane == 0u) sFlag = 0u;
+                            SYNC_GRID;
+                        }
+                    }
+                }
+
+                {
+                    float locExt = 0.0f;
+                    float locRes = 0.0f;
+                    uint locFault = iterBad ? FLOKI_CLOTH_FAULT_INVALID_STATE : FLOKI_CLOTH_FAULT_NONE;
+                    bool needExactMetrics = emitThis && (step == 4u);
+                    if (sFault == FLOKI_CLOTH_FAULT_NONE) {
+                        for (uint lBase = 0u; lBase < nl; lBase += FLOKI_CLOTH_GROUP_SIZE) {
+                            uint li = lBase + lane;
+                            if (li < nl) {
+                                uint ia, ib;
+                                float restM, alpha;
+                                bool active;
+                                if (cacheLinks) {
+                                    active = (sLkDenom[li] > 0.0f);
+                                    uint ab = sLkAB[li];
+                                    ia = ab & 0xffffu;
+                                    ib = ab >> 16u;
+                                    restM = sLkRest[li];
+                                    alpha = sLkAlpha[li];
+                                } else {
+                                    ClothXpbdLink lk = links[job.link_base + li];
+                                    ia = lk.a;
+                                    ib = lk.b;
+                                    restM = lk.rest_m;
+                                    alpha = lk.alpha;
+                                    active = !(run.torn != 0u && lk.is_stitch != 0u)
+                                        && !(sW[ia] == 0.0f && sW[ib] == 0.0f);
+                                }
+                                if (active) {
+                                    float dx = sPx[ia] - sPx[ib];
+                                    float dy = sPy[ia] - sPy[ib];
+                                    float dz = sPz[ia] - sPz[ib];
+                                    float lenSq = ((dx * dx) + (dy * dy)) + (dz * dz);
+                                    float len = needExactMetrics ? cloth_sqrt_exact(lenSq) : sqrt(lenSq);
+                                    float err = len - restM;
+                                    float res = abs(err + (alpha * sScratch[li]));
+                                    if (!needExactMetrics && res > (job.tolerance_m * 0.95f)) {
+                                        len = cloth_sqrt_exact(lenSq);
+                                        err = len - restM;
+                                        res = abs(err + (alpha * sScratch[li]));
+                                    }
+                                    if (!(len > 0.0f) || !cloth_is_finite(res)) {
+                                        locFault = FLOKI_CLOTH_FAULT_INVALID_STATE;
+                                    } else {
+                                        locExt = max(locExt, abs(err));
+                                        locRes = max(locRes, res);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    float wExt = simd_max(locExt);
+                    float wRes = simd_max(locRes);
+                    uint wFault = simd_max(locFault);
+                    if (simd_lane == 0u) {
+                        sRed0[simd_idx] = wExt;
+                        sRed1[simd_idx] = wRes;
+                        sURed[simd_idx] = wFault;
+                    }
+                    SYNC_GRID;
+                    float gExt = 0.0f, gRes = 0.0f;
+                    uint gFault = FLOKI_CLOTH_FAULT_NONE;
+                    for (uint wi = 0u; wi < simd_cnt; ++wi) {
+                        gExt = max(gExt, sRed0[wi]);
+                        gRes = max(gRes, sRed1[wi]);
+                        gFault = max(gFault, sURed[wi]);
+                    }
+                    extM = gExt;
+                    resM = gRes;
+                    if (lane == 0u && sFault == FLOKI_CLOTH_FAULT_NONE) {
+                        if (gFault != FLOKI_CLOTH_FAULT_NONE) {
+                            sFault = FLOKI_CLOTH_FAULT_INVALID_STATE;
+                            sFaultTick = nextTick;
+                            sFaultVal = 0.0f;
+                        } else if (resM > job.tolerance_m) {
+                            sFault = FLOKI_CLOTH_FAULT_UNCONVERGED;
+                            sFaultTick = nextTick;
+                            sFaultVal = resM;
+                        }
+                    }
+                    SYNC_GRID;
+                }
+
+                {
+                    uint locContacts = 0u;
+                    bool locBad = false;
+                    if (sFault == FLOKI_CLOTH_FAULT_NONE) {
+                        for (uint vBase = 0u; vBase < n; vBase += FLOKI_CLOTH_GROUP_SIZE) {
+                            uint v = vBase + lane;
+                            if (v < n) {
+                                float px = sPx[v], py = sPy[v], pz = sPz[v];
+                                if (!cloth_vec3_finite(px, py, pz)) {
+                                    locBad = true;
+                                } else if (job.has_floor != 0u && py <= job.floor_y) {
+                                    locContacts += 1u;
+                                    float sx = px - sOx[v];
+                                    float sz = pz - sOz[v];
+                                    sOx[v] = px - (sx * 0.94f);
+                                    sOy[v] = py;
+                                    sOz[v] = pz - (sz * 0.94f);
+                                }
+                            }
+                        }
+                    }
+                    bool wBad = simd_any(locBad);
+                    uint wContacts = simd_sum(locContacts);
+                    if (simd_lane == 0u) {
+                        sURed[simd_idx] = wContacts;
+                        sRed0[simd_idx] = wBad ? 1.0f : 0.0f;
+                    }
+                    SYNC_GRID;
+                    uint sumC = 0u;
+                    bool anyBad = false;
+                    for (uint wi = 0u; wi < simd_cnt; ++wi) {
+                        sumC += sURed[wi];
+                        if (sRed0[wi] != 0.0f) anyBad = true;
+                    }
+                    if (emitThis && step == 4u) floorContacts = sumC;
+                    if (lane == 0u && sFault == FLOKI_CLOTH_FAULT_NONE && anyBad) {
+                        sFault = FLOKI_CLOTH_FAULT_INVALID_STATE;
+                        sFaultTick = nextTick;
+                        sFaultVal = 0.0f;
+                    }
+                    SYNC_GRID;
+                }
+            }
+
+            if (rep == 0u) {
+                uint locOver = 0u;
+                float locSpan = 0.0f;
+                if (sFault == FLOKI_CLOTH_FAULT_NONE) {
+                    for (uint lBase = 0u; lBase < nl; lBase += FLOKI_CLOTH_GROUP_SIZE) {
+                        uint li = lBase + lane;
+                        if (li < nl) {
+                            ClothXpbdLink lk = links[job.link_base + li];
+                            bool pinnedPair = !(run.torn != 0u && lk.is_stitch != 0u)
+                                && sW[lk.a] == 0.0f && sW[lk.b] == 0.0f;
+                            if (pinnedPair) {
+                                float dx = sPx[lk.a] - sPx[lk.b];
+                                float dy = sPy[lk.a] - sPy[lk.b];
+                                float dz = sPz[lk.a] - sPz[lk.b];
+                                float spanM = cloth_sqrt_exact(((dx * dx) + (dy * dy)) + (dz * dz));
+                                if (!(abs(spanM - lk.rest_m) <= job.tolerance_m)) {
+                                    if (locOver == 0u) {
+                                        locOver = 1u;
+                                        locSpan = spanM;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                uint wOver = simd_max(locOver);
+                float wSpan = simd_max(locSpan);
+                if (simd_lane == 0u) {
+                    sURed[simd_idx] = wOver;
+                    sRed0[simd_idx] = wSpan;
+                }
+                SYNC_GRID;
+                if (lane == 0u && sFault == FLOKI_CLOTH_FAULT_NONE) {
+                    for (uint k = 0u; k < simd_cnt; ++k) {
+                        if (sFault == FLOKI_CLOTH_FAULT_NONE && sURed[k] != 0u) {
+                            sFault = FLOKI_CLOTH_FAULT_OVEREXTENDED;
+                            sFaultTick = nextTick;
+                            sFaultVal = sRed0[k];
+                        }
+                    }
+                }
+                SYNC_GRID;
+            }
+
+            curTick = nextTick;
+            curTorn = run.torn;
+
+            if (emitThis) {
+                if (sFault == FLOKI_CLOTH_FAULT_NONE) {
+                    uint vOff = job.ckpt_base + ckptIdx * n;
+                    for (uint vBase = 0u; vBase < n; vBase += FLOKI_CLOTH_GROUP_SIZE) {
+                        uint v = vBase + lane;
+                        if (v < n) {
+                            ClothXpbdVert ov = { sPx[v], sPy[v], sPz[v], 0.0f, sOx[v], sOy[v], sOz[v], 0.0f };
+#if defined(FLOKI_CLOTH_SPHERE)
+                            ov.inv_kg = in_verts[job.vert_base + v].inv_kg;
+                            ClothContact contact = cloth_contact(ov, spheres[job.ckpt_meta_base], sW[v] == 0.0f);
+                            ov = contact.state;
+                            out_contacts[vOff + v] = contact.hit;
+                            sScratch[v] = contact.hit > 1u ? 1.0f : 0.0f;
+#endif
+                            out_verts[vOff + v] = ov;
+                        }
+                    }
+#if defined(FLOKI_CLOTH_SPHERE)
+                    // The solver has finished using the lambda array.
+                    SYNC_GRID;
+                    if (lane == 0u) {
+                        for (uint v = 0u; v < n; ++v) {
+                            if (sScratch[v] != 0.0f) {
+                                sFault = FLOKI_CLOTH_FAULT_INVALID_STATE;
+                                sFaultTick = curTick;
+                            }
+                        }
+                    }
+                    SYNC_GRID;
+#endif
+                    if (lane == 0u) {
+                        ClothXpbdMeta om = { curTick, curTorn, floorContacts, activeLinks, extM, resM, FLOKI_CLOTH_FAULT_NONE, 0u };
+                        out_meta[job.ckpt_meta_base + ckptIdx] = om;
+                    }
+                }
+                ckptIdx += 1u;
+            }
+        }
+    }
+
+    if (sFault != FLOKI_CLOTH_FAULT_NONE && lane == 0u && job.ckpt_cap != 0u) {
+        ClothXpbdMeta fm = { curTick, curTorn, faultNode, activeLinks, sFaultVal, sFaultVal, sFault, sFaultTick };
+        out_meta[job.ckpt_meta_base] = fm;
+    }
+}
+"""

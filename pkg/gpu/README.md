@@ -403,6 +403,8 @@ The [typed executor](../metal/README.md) owns compilation, reflection, command s
 
 ## Plan resident cloth contact
 
+- Keep the [source pins](solver/cloth.blood) paired with the [sphere builders](../cloth_xpbd/sphere.blood). The shared kernel now resolves a snag by node. The fixed C01 template continues to require the no-snag sentinel.
+
 Pass one packed `SolverCloth` template and a [sphere shader](../cloth_xpbd/sphere.blood) to [`solver_cloth`](solver/cloth.blood). The 15 by 20 sheet accepts 1 to 1,200 consecutive sphere records, starting one tick after the template's start tick. Record one group of 128 threads per tick. Rebind `t0` to its 128-byte job row, keep `t1` through `t9` and `u0` through `u2` resident and order storage writes after every dispatch. Metal uses indices 0 through 12 in the same order.
 
 Copy all three histories after the final barrier. For zero-based tick row `i`, the vertex, metadata and contact byte offsets within their respective ranges are `9600 * i`, `32 * i` and `1200 * i`. Validate completion and compare every row with the independent CPU reference. The [planning tests](solver/cloth_tests.blood) check bindings, admission and record integrity without using a device.
