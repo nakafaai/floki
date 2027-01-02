@@ -76,6 +76,7 @@ priv layer RecoveryProbe(file: str): PictureSource
                 if epoch == 3 {
                     assert hub.motion_grant() == .Some(grant.clone())
                     assert (try hub.begin_motion(grant, old, 65536)).err() == .Some(.Identity)
+                    assert (try hub.reset_motion_timeline()).is_ok()
                 }
                 assert (try hub.begin_motion(grant, first, 65536)).is_ok()
                 if epoch == 3 {
@@ -152,14 +153,15 @@ test "a swept motion grant cannot strand a pair when the operator stops" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let hub = test_hub(4781, false)?
-        hub.review.operator_file = dir.join("absent")?
-        let expiry = provide { LeaseTestClock(100) } {
+        let absent = dir.join("absent")?
+        let (hub, expiry) = provide { LeaseTestClock(100) } {
+            let hub = test_hub(4781, false)?
+            hub.review.operator_file = absent
             let grant = hub.issue("player", .Playtester, .Hs256, 1)?
             hub.motion_recipient = .Some(grant.grant_id.clone())
             let pair = motion_pair(hub.scope(), 0)?
             hub.begin_motion(grant.grant_id, pair, 65536)?
-            grant.expires_ns
+            (move hub, grant.expires_ns)
         }
         provide { LeaseTestClock(expiry) } {
             hub.ledger.prune()?
@@ -167,5 +169,233 @@ test "a swept motion grant cannot strand a pair when the operator stops" {
             assert operator_stopped(mut hub, 0)
             assert hub.motion.queue.is_empty() && hub.motion.last.is_none()
         }
+    }
+}
+
+priv fn restarted_pair(scope: CompanionScope, base_frame: u64, slot: u32, epoch: u64, idr: bool)
+    -> MotionSample fails { MotionError } {
+    let absolute = base_frame + slot.to_u64()
+    let r = media_test_receipt(scope)
+    r.key.epoch.value = epoch
+    r.key.sequence.value = absolute + 8
+    r.receipt_id = "restarted-$epoch-$absolute"
+    r.layer = "hud"
+    r.absolute_frame.value = absolute
+    r.source = .{ width: 32, height: 32 }
+    let unit = motion_unit(idr)
+    let slot_index = slot.to_u64()
+    let packet = floki_gpu.DxEncodedPacket {
+        frame: slot, pts: slot_index, dts: slot_index, duration: 1, idr,
+        offset: 0, length: unit.len(), fence_value: slot_index + 1,
+    }
+    let span = floki_core.IndexRange { start: absolute * 1600, end: (absolute + 1) * 1600 }
+    let pcm = Vec.filled<i16>(3200, 0)
+    pcm[0] = (256 + absolute).to_i16()
+    pcm[3199] = -(512 + absolute).to_i16()
+    MotionSample.stage(r, packet, unit.view_of(), span, pcm.view_of(), MotionOrigin { base_frame })?
+}
+
+test "restarted encoder slots map to continuous absolute picture and audio time without forged fences" {
+    let scope = control_test_scope()
+    let first = restarted_pair(scope, 4, 0, 3, true)?
+    let second = restarted_pair(scope, 4, 1, 3, false)?
+    assert first.origin() == MotionOrigin { base_frame: 4 } && first.slot_frame() == 0
+    assert second.origin() == MotionOrigin { base_frame: 4 } && second.slot_frame() == 1
+
+    // Forged fence or absolute packet PTS on a zero-based restarted slot must fail.
+    let (r, _, _) = motion_fixture(scope, 4, 3)
+    let idr_bytes = motion_unit(true)
+    let delta_bytes = motion_unit(false)
+    let span = floki_core.IndexRange { start: 6400, end: 8000 }
+    let forged_fence = floki_gpu.DxEncodedPacket {
+        frame: 0, pts: 0, dts: 0, duration: 1, idr: true, offset: 0, length: idr_bytes.len(), fence_value: 5,
+    }
+    assert (try MotionSample.stage(r, forged_fence, idr_bytes.view_of(), span, [],
+        MotionOrigin { base_frame: 4 })).err() == .Some(.Packet)
+    let forged_pts = floki_gpu.DxEncodedPacket {
+        frame: 0, pts: 4, dts: 4, duration: 1, idr: true, offset: 0, length: idr_bytes.len(), fence_value: 1,
+    }
+    assert (try MotionSample.stage(r, forged_pts, idr_bytes.view_of(), span, [],
+        MotionOrigin { base_frame: 4 })).err() == .Some(.Clock)
+    let non_idr_zero = floki_gpu.DxEncodedPacket {
+        frame: 0, pts: 0, dts: 0, duration: 1, idr: false, offset: 0, length: delta_bytes.len(), fence_value: 1,
+    }
+    assert (try MotionSample.stage(r, non_idr_zero, delta_bytes.view_of(), span, [],
+        MotionOrigin { base_frame: 4 })).err() == .Some(.Packet)
+    let valid_zero = floki_gpu.DxEncodedPacket {
+        frame: 0, pts: 0, dts: 0, duration: 1, idr: true, offset: 0, length: idr_bytes.len(), fence_value: 1,
+    }
+    assert (try MotionSample.stage(r, valid_zero, idr_bytes.view_of(), span, [],
+        MotionOrigin { base_frame: std.u64.MAX })).err() == .Some(.Clock)
+    assert (try MotionSample.stage(r, valid_zero, idr_bytes.view_of(), .{ start: 0, end: 1600 }, [],
+        MotionOrigin { base_frame: 4 })).err() == .Some(.Audio)
+}
+
+test "a restarted encoder cannot splice into an active epoch but streams continuously on a fresh IDR epoch" {
+    provide { std.sys.Host, CompanionClock.Live } {
+        let hub = test_hub(4781, false)?
+        let scope = hub.scope()
+        let grant = hub.issue("player", .Playtester, .Hs256, 60)?.grant_id
+        hub.begin_motion(grant, motion_pair(scope, 0, 2)?, 65536)?
+        // Slot 0 of a restarted encoder at base_frame 1 matches absolute frame 1,
+        // but changing encoder origin mid-epoch must be rejected.
+        let spliced = restarted_pair(scope, 1, 0, 2, true)?
+        assert (try hub.publish_motion(spliced)).err() == .Some(.Identity)
+        assert hub.release_motion(2)
+
+        let conn = http.ConnId { slot: 2, gen: 1 }
+        let first = restarted_pair(scope, 4, 0, 3, true)?
+        let second = restarted_pair(scope, 4, 1, 3, false)?
+        let skipped_slot = restarted_pair(scope, 3, 2, 3, false)?
+        hub.begin_motion(grant, first, 65536)?
+        assert (try hub.publish_motion(skipped_slot)).err() == .Some(.Identity)
+        hub.publish_motion(second)?
+        hub.drain_motion(3)?
+        let _ = open_motion(mut hub, conn, grant)?
+        let wire = std.bytes.Bytes.new()
+        assert pull_frame(mut hub, conn.raw(), mut wire) == .More
+        assert pull_frame(mut hub, conn.raw(), mut wire) == .More
+        assert pull_frame(mut hub, conn.raw(), mut wire) == .Done
+
+        let decoder = floki_interop.ViewportDecoder.new()
+        let pos: u64 = 0
+        let .Some(config) = decoder.read(wire.view_of(), mut pos)? else { fail AccessError.Scope }
+        assert config.header.kind == .Config && config.metadata.pts.value == 4
+        for offset in 0u64..2 {
+            let expected = 4 + offset
+            let .Some(video) = decoder.read(wire.view_of(), mut pos)? else { fail AccessError.Scope }
+            let .Some(audio) = decoder.read(wire.view_of(), mut pos)? else { fail AccessError.Scope }
+            assert video.header.kind == .Frame && video.metadata.pts.value == expected
+            assert video.header.flags == (if offset == 0 { 1 } else { 0 })
+            assert audio.header.kind == .Audio && audio.metadata.pts.value == expected * 1600
+            assert audio.metadata.duration.value == 1600 && audio.payload.len() == 6400
+            assert std.bytes.load_u16_le(audio.payload.view_of(), 0) == (256 + expected).to_u16()
+            assert std.bytes.load_u16_le(audio.payload.view_of(), 6398) == (65536 - 512 - expected).to_u16()
+        }
+        let .Some(end) = decoder.read(wire.view_of(), mut pos)? else { fail AccessError.Scope }
+        assert end.header.kind == .End && end.metadata.pts.value == 6 && pos == wire.len()
+        decoder.finish()?
+    }
+}
+
+test "source invalidation immediately discards an active motion epoch and queued pairs" {
+    provide { std.sys.Host, CompanionClock.Live } {
+        let hub = test_hub(4781, false)?
+        let scope = hub.scope()
+        let grant = hub.issue("player", .Playtester, .Hs256, 60)?.grant_id
+        hub.begin_motion(grant, motion_pair(scope, 0, 2)?, 65536)?
+        assert hub.motion_active(2) && hub.motion.queue.len() == 1
+        invalidate_input(mut hub)
+        assert hub.invalidated && !hub.motion_active(2) && hub.motion.queue.is_empty()
+        assert hub.motion.reader.is_none()
+        assert hub.motion_watermark().is_some()
+    }
+}
+
+priv fn restarted_pair_fps(scope: CompanionScope, base_frame: u64, slot: u32, epoch: u64, fps_num: u32,
+    idr: bool) -> MotionSample fails { MotionError } {
+    let absolute = base_frame + slot.to_u64()
+    let samples_per_frame = (48000 / fps_num).to_u64()
+    let r = media_test_receipt(scope)
+    r.key.epoch.value = epoch
+    r.key.sequence.value = absolute + 8
+    r.receipt_id = "restarted-$epoch-$fps_num-$absolute"
+    r.layer = "hud"
+    r.fps_num = fps_num
+    r.absolute_frame.value = absolute
+    r.source = .{ width: 32, height: 32 }
+    let unit = motion_unit(idr)
+    let slot_index = slot.to_u64()
+    let packet = floki_gpu.DxEncodedPacket {
+        frame: slot, pts: slot_index, dts: slot_index, duration: 1, idr,
+        offset: 0, length: unit.len(), fence_value: slot_index + 1,
+    }
+    let span = floki_core.IndexRange { start: absolute * samples_per_frame, end: (absolute + 1) * samples_per_frame }
+    MotionSample.stage(r, packet, unit.view_of(), span, [], MotionOrigin { base_frame })?
+}
+
+test "motion watermark and resume_motion enforce forward physical continuity with exact gap accounting" {
+    provide { std.sys.Host, CompanionClock.Live } {
+        let hub = test_hub(4781, false)?
+        let scope = hub.scope()
+        let grant = hub.issue("player", .Playtester, .Hs256, 60)?.grant_id
+        assert hub.motion_watermark().is_none()
+        assert (try hub.resume_motion(grant, restarted_pair(scope, 1, 0, 2, true)?, 65536)).err() == .Some(.Closed)
+        assert (try hub.resume_motion("unknown-grant", restarted_pair(scope, 1, 0, 2, true)?, 65536)).err() == .Some(.Denied)
+
+        hub.begin_motion(grant, motion_pair(scope, 0, 2)?, 65536)?
+        assert hub.motion_watermark() == .Some(MotionWatermark {
+            epoch: 2, sequence: 8, absolute_frame: 0, fps_num: 30, samples_end: 1600, receipt_id: "hud-0",
+        })
+        assert (try hub.resume_motion(grant, restarted_pair(scope, 1, 0, 3, true)?, 65536)).err() == .Some(.Busy)
+        assert hub.release_motion(2)
+
+        // Reject rewound/duplicate frames, non-increasing epoch/sequence, changed fps and non-IDR packets.
+        let rewound = restarted_pair(scope, 0, 0, 3, true)?
+        rewound.receipt.key.sequence.value = 9
+        assert (try hub.resume_motion(grant, rewound, 65536)).err() == .Some(.Clock)
+        assert (try hub.resume_motion(grant, restarted_pair(scope, 1, 0, 2, true)?, 65536)).err() == .Some(.Identity)
+        let bad_seq = restarted_pair(scope, 1, 0, 3, true)?
+        bad_seq.receipt.key.sequence.value = 8
+        assert (try hub.resume_motion(grant, bad_seq, 65536)).err() == .Some(.Identity)
+        assert (try hub.resume_motion(grant, restarted_pair_fps(scope, 2, 0, 3, 60, true)?, 65536)).err() == .Some(.Clock)
+        assert (try hub.resume_motion(grant, restarted_pair(scope, 0, 1, 3, false)?, 65536)).err() == .Some(.Packet)
+
+        // Zero-gap continuous resume from frame 0 to frame 1 on epoch 3.
+        let zero_gap = hub.resume_motion(grant, restarted_pair(scope, 1, 0, 3, true)?, 65536)?
+        assert zero_gap == MotionResumeReceipt {
+            previous_epoch: 2, resumed_epoch: 3, previous_frame: 0, resumed_frame: 1,
+            skipped_frames: 0, skipped_ticks: 0, skipped_samples: 0, origin: MotionOrigin { base_frame: 1 },
+        }
+        assert hub.motion_watermark() == .Some(MotionWatermark {
+            epoch: 3, sequence: 9, absolute_frame: 1, fps_num: 30, samples_end: 3200, receipt_id: "restarted-3-1",
+        })
+        assert hub.release_motion(3)
+
+        // Accounted-gap resume from frame 1 to frame 4 reports exact skipped frames, 240 Hz ticks and 48 kHz samples.
+        let gapped = hub.resume_motion(grant, restarted_pair(scope, 4, 0, 4, true)?, 65536)?
+        assert gapped == MotionResumeReceipt {
+            previous_epoch: 3, resumed_epoch: 4, previous_frame: 1, resumed_frame: 4,
+            skipped_frames: 2, skipped_ticks: 16, skipped_samples: 3200, origin: MotionOrigin { base_frame: 4 },
+        }
+        assert hub.motion_active(4)
+        hub.publish_motion(restarted_pair(scope, 4, 1, 4, false)?)?
+        assert hub.motion_watermark() == .Some(MotionWatermark {
+            epoch: 4, sequence: 13, absolute_frame: 5, fps_num: 30, samples_end: 9600, receipt_id: "restarted-4-5",
+        })
+    }
+}
+
+test "begin_motion rejects rewound frame 0 after prior frames unless timeline reset is explicit" {
+    provide { std.sys.Host, CompanionClock.Live } {
+        let hub = test_hub(4781, false)?
+        let scope = hub.scope()
+        let grant = hub.issue("player", .Playtester, .Hs256, 60)?.grant_id
+        let conn = http.ConnId { slot: 4, gen: 1 }
+        let wire = std.bytes.Bytes.new()
+        hub.begin_motion(grant, motion_pair(scope, 0, 2)?, 65536)?
+        let _ = open_motion(mut hub, conn, grant)?
+        for frame in 1u32..6 {
+            assert pull_frame(mut hub, conn.raw(), mut wire) == .More
+            hub.publish_motion(motion_pair(scope, frame, 2)?)?
+        }
+        assert (try hub.reset_motion_timeline()).err() == .Some(.Busy)
+        assert hub.release_motion(2)
+        // Calling begin_motion with frame 0 on a higher epoch must not bypass continuity or overwrite watermark.
+        assert (try hub.begin_motion(grant, motion_pair(scope, 0, 3)?, 65536)).err() == .Some(.Identity)
+        let rewound = restarted_pair(scope, 0, 0, 3, true)?
+        rewound.receipt.key.sequence.value = 14
+        assert (try hub.begin_motion(grant, rewound, 65536)).err() == .Some(.Clock)
+        assert hub.motion_watermark() == .Some(MotionWatermark {
+            epoch: 2, sequence: 13, absolute_frame: 5, fps_num: 30, samples_end: 9600, receipt_id: "hud-5",
+        })
+        // Explicit timeline reset clears watermark while preserving monotonic epoch rejection.
+        hub.reset_motion_timeline()?
+        assert hub.motion_watermark().is_none()
+        assert (try hub.begin_motion(grant, motion_pair(scope, 0, 2)?, 65536)).err() == .Some(.Identity)
+        hub.begin_motion(grant, motion_pair(scope, 0, 3)?, 65536)?
+        assert hub.motion_active(3) && hub.motion_watermark() == .Some(MotionWatermark {
+            epoch: 3, sequence: 8, absolute_frame: 0, fps_num: 30, samples_end: 1600, receipt_id: "hud-0",
+        })
     }
 }

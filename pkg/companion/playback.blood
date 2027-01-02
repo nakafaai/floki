@@ -1,7 +1,8 @@
 namespace floki_companion
 
 priv fn motion_access(mut hub: Hub, grant: str) -> bool needs { CompanionClock } {
-    if hub.invalidated || hub.review.active || hub.review.stopping || !hub_live(mut hub, grant, .Pixels) { return false }
+    if hub.invalidated || hub.review.active || hub.review.stopping || !device_admits_work(hub) ||
+        !hub_live(mut hub, grant, .Pixels) { return false }
     if hub.motion_recipient is .Some(owner) && owner != grant { return false }
     let .Some(token) = hub.ledger.tokens.get_view(grant) else { return false }
     token.claims.role == .Playtester
@@ -10,6 +11,7 @@ priv fn motion_access(mut hub: Hub, grant: str) -> bool needs { CompanionClock }
 /// Local producer only. Stop submitting when the listener is retiring,
 /// the original grant expired or the source was invalidated.
 pub fn Hub.motion_grant(mut hub: Hub) -> Option<str> needs { CompanionClock } {
+    poll_device(mut hub)
     let .Some(grant) = hub.motion_recipient.clone() else { return .None }
     if motion_access(mut hub, grant) { .Some(move grant) } else { .None }
 }
@@ -23,6 +25,7 @@ priv fn discard_motion(mut hub: Hub, reason: ControlStop) {
 }
 
 priv fn refresh_motion(mut hub: Hub) needs { CompanionClock } {
+    poll_device(mut hub)
     if hub.motion.last.is_none() { return }
     let grant = hub.motion.grant.clone()
     if !motion_access(mut hub, grant) { discard_motion(mut hub, .Revoked) }
@@ -42,13 +45,58 @@ pub fn Hub.motion_credit(mut hub: Hub, epoch: u64) -> u64 needs { CompanionClock
     motion_capacity(hub.motion)
 }
 
-/// Trusted local host only. The first pair must contain an actual IDR.
-/// Supplying a grant ID selects the recipient, never authenticates a reader.
-pub fn Hub.begin_motion(mut hub: Hub, grant: str, first: MotionSample, byte_limit: u64)
-    needs { CompanionClock } fails { MotionError } {
+priv fn record_motion_watermark(mut hub: Hub, sample: MotionSample) {
+    hub.motion_watermark = .Some(MotionWatermark {
+        epoch: sample.receipt.key.epoch.value,
+        sequence: sample.receipt.key.sequence.value,
+        absolute_frame: sample.receipt.absolute_frame.value,
+        fps_num: sample.receipt.fps_num,
+        samples_end: sample.samples.end,
+        receipt_id: sample.receipt.receipt_id.clone(),
+    })
+}
+
+/// Last committed physical motion watermark preserved across epoch aborts,
+/// disconnects and exclusive 4K device preemption.
+pub fn Hub.motion_watermark(hub: Hub) -> Option<MotionWatermark> {
+    hub.motion_watermark.clone()
+}
+
+/// Explicitly clear the recorded physical motion watermark before starting an
+/// unrelated timeline from frame 0. Monotonic motion epochs remain enforced.
+pub fn Hub.reset_motion_timeline(mut hub: Hub) needs { CompanionClock } fails { MotionError } {
     refresh_motion(mut hub)
     if hub.motion.last.is_some() { fail .Busy }
-    if !motion_access(mut hub, grant) { fail .Denied }
+    hub.motion_watermark = .None
+}
+
+priv fn check_motion_continuity(previous: MotionWatermark, first: MotionSample)
+    -> MotionResumeReceipt fails { MotionError } {
+    let r = first.receipt
+    if r.key.epoch.value <= previous.epoch || r.key.sequence.value <= previous.sequence ||
+        r.receipt_id == previous.receipt_id { fail .Identity }
+    if r.fps_num != previous.fps_num || r.absolute_frame.value <= previous.absolute_frame { fail .Clock }
+    if first.samples.start < previous.samples_end { fail .Audio }
+    let skipped_frames = r.absolute_frame.value - previous.absolute_frame - 1
+    let ticks_per_frame = (240 / r.fps_num).to_u64()
+    let skipped_ticks = skipped_frames.checked_mul(ticks_per_frame) catch { _ => fail .Clock }
+    let skipped_samples = first.samples.start - previous.samples_end
+    let expected_samples = skipped_ticks.checked_mul(200) catch { _ => fail .Audio }
+    if skipped_samples != expected_samples { fail .Audio }
+    MotionResumeReceipt {
+        previous_epoch: previous.epoch,
+        resumed_epoch: r.key.epoch.value,
+        previous_frame: previous.absolute_frame,
+        resumed_frame: r.absolute_frame.value,
+        skipped_frames,
+        skipped_ticks,
+        skipped_samples,
+        origin: first.origin,
+    }
+}
+
+priv fn start_motion_channel(mut hub: Hub, grant: str, first: MotionSample, byte_limit: u64)
+    fails { MotionError } {
     if byte_limit == 0 || byte_limit > MOTION_LIMIT { fail .Budget }
     let .Some(code) = first.profile else { fail .Packet }
     let key = first.receipt.key
@@ -61,6 +109,38 @@ pub fn Hub.begin_motion(mut hub: Hub, grant: str, first: MotionSample, byte_limi
     hub.lease.stop(.Reload)
     hub.actions.clear()
     hub.motion = move next
+    record_motion_watermark(mut hub, first)
+}
+
+/// Trusted local host only. The first pair must contain an actual IDR.
+/// Supplying a grant ID selects the recipient, never authenticates a reader.
+/// Once a physical motion watermark exists, enforces forward timeline
+/// continuity unless reset_motion_timeline was explicitly called.
+pub fn Hub.begin_motion(mut hub: Hub, grant: str, first: MotionSample, byte_limit: u64)
+    needs { CompanionClock } fails { MotionError } {
+    refresh_motion(mut hub)
+    if hub.motion.last.is_some() { fail .Busy }
+    if !motion_access(mut hub, grant) { fail .Denied }
+    if byte_limit == 0 || byte_limit > MOTION_LIMIT { fail .Budget }
+    if first.profile.is_none() { fail .Packet }
+    if hub.motion_watermark is .Some(previous) {
+        let _ = check_motion_continuity(previous, first)?
+    }
+    start_motion_channel(mut hub, grant, first, byte_limit)?
+}
+
+/// Resume continuous physical playback on a strictly higher epoch and IDR
+/// without rewinding or duplicating frames or 48 kHz stereo PCM samples.
+/// Reports exact skipped frames, ticks and samples across the interruption.
+pub fn Hub.resume_motion(mut hub: Hub, grant: str, first: MotionSample, byte_limit: u64)
+    -> MotionResumeReceipt needs { CompanionClock } fails { MotionError } {
+    refresh_motion(mut hub)
+    if hub.motion.last.is_some() { fail .Busy }
+    if !motion_access(mut hub, grant) { fail .Denied }
+    let .Some(previous) = hub.motion_watermark.clone() else { fail .Closed }
+    let receipt = check_motion_continuity(previous, first)?
+    start_motion_channel(mut hub, grant, first, byte_limit)?
+    receipt
 }
 
 /// Retry the same pair on pressure. If it is lost, release this stream
@@ -69,6 +149,7 @@ pub fn Hub.publish_motion(mut hub: Hub, sample: MotionSample) needs { CompanionC
     refresh_motion(mut hub)
     if hub.motion.last.is_none() { fail .Closed }
     queue_motion(mut hub.motion, sample)?
+    record_motion_watermark(mut hub, sample)
 }
 
 /// Stop admission and append End after all accepted pairs. The last pull
@@ -78,6 +159,7 @@ pub fn Hub.drain_motion(mut hub: Hub, epoch: u64) needs { CompanionClock } fails
     let .Some(last) = hub.motion.last else { fail .Closed }
     if epoch != hub.motion.epoch || hub.motion.draining { fail .Closed }
     let meta = motion_metadata(last, hub.motion.profile)
+    if meta.pts.value == std.u64.MAX { fail .Clock }
     meta.pts.value += 1
     meta.dts = meta.pts
     let end = std.bytes.Bytes.with_capacity(MOTION_HEADER)
@@ -100,6 +182,7 @@ priv fn open_motion(mut hub: Hub, conn: http.ConnId, grant: str) -> http.Outcome
     // refresh_motion just checked this token on the ledger's monotonic clock.
     // A complete response can reach the client well before playback finishes.
     let .Some(token) = hub.ledger.tokens.get_view(grant) else { fail .Forbidden }
+    if token.claims.expires_ns <= hub.ledger.last_ns { fail .Expired }
     let remaining = (token.claims.expires_ns - hub.ledger.last_ns) / 1_000_000
     if remaining == 0 { fail .Expired }
     let .Ok(head) = try http.ResponseHead.ok().with_content_type("application/vnd.floki.viewport.v1") else { return .Abort }

@@ -1,0 +1,600 @@
+namespace floki_companion
+
+priv fn device_test_resource(limit: u64, measured: u64) -> ResourceCheck {
+    ResourceCheck { limit, measured, reserved: 1, incremental_peak: 1, safety_margin: 1 }
+}
+
+priv fn device_test_capacity(adapter: str, now_ns: u64) -> CapacitySnapshot {
+    CapacitySnapshot {
+        adapter_id: adapter.clone(),
+        measured_at_ns: now_ns,
+        max_age_ns: 5_000_000_000,
+        estimated: false,
+        measurement_ok: true,
+        vram_bytes: device_test_resource(12_000_000_000, 4_000_000_000),
+        cpu_staging_bytes: device_test_resource(512_000_000, 64_000_000),
+        encoded_buffer_bytes: device_test_resource(64_000_000, 8_000_000),
+        network_egress_bps: device_test_resource(100_000_000, 20_000_000),
+        encoder_slots: device_test_resource(8, 1),
+        decode_backlog: device_test_resource(16, 1),
+    }
+}
+
+priv fn device_test_permit(adapter: str, priority: DevicePriority, generation: u64, now_ns: u64) -> DevicePermit {
+    DevicePermit {
+        adapter_id: adapter.clone(),
+        process_incarnation: "proc-$generation",
+        owner: if priority == .ExclusiveProduction { "render-4k" } else { "companion" },
+        job_id: "job-$generation",
+        priority,
+        generation,
+        expires_ns: now_ns + 60_000_000_000,
+        heartbeat_interval_ns: 5_000_000_000,
+    }
+}
+
+priv fn device_test_proof(adapter: str, generation: u64, fence: u64) -> QuiescenceProof {
+    QuiescenceProof {
+        adapter_id: adapter.clone(),
+        job_id: "job-$generation",
+        generation,
+        submitted_fence: fence,
+        completed_fence: fence,
+        encoder_slots_retired: true,
+        staging_retired: true,
+        surfaces_retired: true,
+        browser_gpu_suspended: true,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_resource_bounds(check: ResourceCheck) -> bool {
+    check.fits()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn poll_device_bounds(mut lease: DeviceLease, now_ns: u64) -> bool fails { DeviceLeaseError } {
+    lease.poll(now_ns)?
+}
+
+test "hot-path DeviceLease.poll executes with zero heap allocations" {
+    let lease = DeviceLease.new("dxgi-0")?
+    assert !poll_device_bounds(mut lease, 1_000_000_000)?
+    lease.admit_preview(device_test_permit("dxgi-0", .Playtest, 1, 1_000_000_000),
+        device_test_capacity("dxgi-0", 1_000_000_000), 1_000_000_000)?
+    assert !poll_device_bounds(mut lease, 2_000_000_000)?
+    assert lease.allows_preview()
+    lease.request_exclusive(device_test_permit("dxgi-0", .ExclusiveProduction, 2, 3_000_000_000), 3_000_000_000)?
+    let _ = lease.acknowledge_quiescence(device_test_proof("dxgi-0", 2, 1), 3_000_000_000)?
+    assert !poll_device_bounds(mut lease, 4_000_000_000)?
+    assert lease.is_exclusive()
+}
+
+test "checked multi-resource capacity rejects estimated, stale, overflowing and over-budget snapshots" {
+    let ok_term = ResourceCheck { limit: 100, measured: 40, reserved: 20, incremental_peak: 25, safety_margin: 15 }
+    assert check_resource_bounds(ok_term)
+    assert !check_resource_bounds(ResourceCheck { limit: 0, measured: 0, reserved: 0, incremental_peak: 0, safety_margin: 0 })
+    assert !check_resource_bounds(ResourceCheck { limit: 99, measured: 40, reserved: 20, incremental_peak: 25, safety_margin: 15 })
+    assert !check_resource_bounds(ResourceCheck {
+        limit: std.u64.MAX, measured: std.u64.MAX, reserved: 1, incremental_peak: 0, safety_margin: 0,
+    })
+    assert !check_resource_bounds(ResourceCheck {
+        limit: std.u64.MAX, measured: std.u64.MAX - 1, reserved: 1, incremental_peak: 1, safety_margin: 0,
+    })
+    assert !check_resource_bounds(ResourceCheck {
+        limit: std.u64.MAX, measured: std.u64.MAX - 2, reserved: 1, incremental_peak: 1, safety_margin: 1,
+    })
+
+    let now: u64 = 10_000_000_000
+    let base = device_test_capacity("dxgi-0", now)
+    base.verify("dxgi-0", now)?
+    assert (try base.verify("dxgi-1", now)).err() == .Some(.AdapterMismatch)
+
+    let est = base.clone()
+    est.estimated = true
+    assert (try est.verify("dxgi-0", now)).err() == .Some(.StaleTelemetry)
+
+    let failed = base.clone()
+    failed.measurement_ok = false
+    assert (try failed.verify("dxgi-0", now)).err() == .Some(.StaleTelemetry)
+
+    let stale = base.clone()
+    stale.measured_at_ns = now - stale.max_age_ns - 1
+    assert (try stale.verify("dxgi-0", now)).err() == .Some(.StaleTelemetry)
+
+    let future = base.clone()
+    future.measured_at_ns = now + 1
+    assert (try future.verify("dxgi-0", now)).err() == .Some(.StaleTelemetry)
+
+    for channel in 0u64..6 {
+        let over = base.clone()
+        let bad = ResourceCheck { limit: 10, measured: 8, reserved: 2, incremental_peak: 1, safety_margin: 0 }
+        match channel {
+            0 => over.vram_bytes = bad,
+            1 => over.cpu_staging_bytes = bad,
+            2 => over.encoded_buffer_bytes = bad,
+            3 => over.network_egress_bps = bad,
+            4 => over.encoder_slots = bad,
+            _ => over.decode_backlog = bad,
+        }
+        assert (try over.verify("dxgi-0", now)).err() == .Some(.OverBudget)
+    }
+}
+
+test "a bound hub conveys no GPU permission until admitted and keeps retained evidence readable" {
+    provide { std.sys.Host } {
+        let (hub, scope, key, grant) = provide { LeaseTestClock(1_000_000_000) } {
+            let hub = test_hub(4781, true)?
+            let scope = hub.scope()
+            let key = media_test_receipt(scope).key
+            let grant = hub.issue("player", .Playtester, .Hs256, 120)?
+            (move hub, move scope, move key, move grant)
+        }
+        let proof = grant_proof(hub, grant)
+        hub.bind_device("dxgi-0")?
+
+        provide { LeaseTestClock(1_250_000_000) } {
+            let .Some(status) = hub.device_status() else { fail DeviceLeaseError.NotActive }
+            assert status.phase == .Idle && !status.exclusive_4k && status.retained_evidence_age_ms == .Some(250)
+            assert (try hub.begin_motion(grant.grant_id, motion_pair(scope, 0, 2)?, 65536)).err() == .Some(.Denied)
+            let next_still = media_test_receipt(scope)
+            next_still.receipt_id = "blocked"
+            next_still.key.epoch.value = 2
+            assert (try hub.publish(MediaFrame.from_rgba(next_still, [7; 8])?)).err() == .Some(.Scope)
+            let lease_cmd = "{\"op\":\"lease\",\"observed\":${std.json.encode(key)},\"duration_ms\":5000}"
+            assert (try hub.control(grant.token, proof, lease_cmd)).err() == .Some(.Lease)
+            assert (try hub.control(grant.token, proof, r#"{"op":"ticket"}"#)).err() == .Some(.Lease)
+
+            // Authorized retained evidence and CPU status remain readable while Idle.
+            assert open_media(hub, grant.grant_id, true)?.is_some()
+            let directory = directory_snapshot(hub)
+            assert directory.sessions.len() == 1 && !directory.sessions[0].exclusive_4k
+        }
+    }
+}
+
+test "exclusive 4K request stops motion and control, requires verified quiescence and fresh re-admission" {
+    provide { std.sys.Host } {
+        let conn = http.ConnId { slot: 3, gen: 1 }
+        let wire = std.bytes.Bytes.new()
+
+        let (hub, scope, still_key, grant) = provide { LeaseTestClock(1_000_000_000) } {
+            let hub = test_hub(4781, true)?
+            let scope = hub.scope()
+            let still_key = media_test_receipt(scope).key
+            hub.bind_device("dxgi-0")?
+            let preview = device_test_permit("dxgi-0", .Playtest, 1, 1_000_000_000)
+            hub.admit_preview(preview, device_test_capacity("dxgi-0", 1_000_000_000))?
+            let grant = hub.issue("player", .Playtester, .Hs256, 300)?
+            (move hub, move scope, move still_key, move grant)
+        }
+        let proof = grant_proof(hub, grant)
+
+        provide { LeaseTestClock(2_000_000_000) } {
+            // Acquire a playtest control lease with held input on the still frame.
+            let lease_cmd = "{\"op\":\"lease\",\"observed\":${std.json.encode(still_key)},\"duration_ms\":30000}"
+            assert hub.control(grant.token, proof, lease_cmd)?.contains("\"epoch\":\"1\"")
+            let press = "{\"op\":\"input\",\"epoch\":\"1\",\"sequence\":\"1\",\"observed\":${std.json.encode(still_key)},\"input\":{\"action\":\"button\",\"button\":\"forward\",\"down\":true}}"
+            assert hub.control(grant.token, proof, press)?.contains("accepted")
+            assert hub.lease.held().len() == 1
+
+            // Unrelated adapter request must fail without disrupting dxgi-0.
+            let wrong_adapter = device_test_permit("dxgi-1", .ExclusiveProduction, 2, 2_000_000_000)
+            assert (try hub.request_exclusive(wrong_adapter)).err() == .Some(.AdapterMismatch)
+            assert hub.lease.held().len() == 1
+
+            // Preempting dxgi-0 neutralizes held input immediately and halts new work.
+            let exclusive = device_test_permit("dxgi-0", .ExclusiveProduction, 2, 2_000_000_000)
+            hub.request_exclusive(exclusive)?
+            // Quiescence cannot complete before the simulation drains pending input neutralization.
+            assert (try hub.acknowledge_quiescence(device_test_proof("dxgi-0", 2, 7))).err() == .Some(.IncompleteDrain)
+            let .Some(reset) = hub.take_reset() else { fail AccessError.Lease }
+            assert reset.reason == .Takeover && reset.release == [.Forward]
+            assert hub.take_input().is_empty()
+            let .Some(suspending) = hub.device_status() else { fail DeviceLeaseError.NotActive }
+            assert suspending.phase == .Suspending && suspending.exclusive_4k
+            assert directory_snapshot(hub).sessions[0].exclusive_4k
+
+            // Incomplete GPU drain proofs cannot claim quiescence.
+            let bad_fence = device_test_proof("dxgi-0", 2, 7)
+            bad_fence.completed_fence = 6
+            assert (try hub.acknowledge_quiescence(bad_fence)).err() == .Some(.IncompleteDrain)
+            let bad_slots = device_test_proof("dxgi-0", 2, 7)
+            bad_slots.encoder_slots_retired = false
+            assert (try hub.acknowledge_quiescence(bad_slots)).err() == .Some(.IncompleteDrain)
+            let bad_browser = device_test_proof("dxgi-0", 2, 7)
+            bad_browser.browser_gpu_suspended = false
+            assert (try hub.acknowledge_quiescence(bad_browser)).err() == .Some(.IncompleteDrain)
+
+            // Complete drain proof certifies ExclusiveActive.
+            let receipt = hub.acknowledge_quiescence(device_test_proof("dxgi-0", 2, 7))?
+            assert receipt.adapter_id == "dxgi-0" && receipt.generation == 2 && receipt.completed_fence == 7
+            let .Some(active) = hub.device_status() else { fail DeviceLeaseError.NotActive }
+            assert active.phase == .ExclusiveActive && active.exclusive_4k
+
+            // Preview re-entry is denied while exclusive holds the adapter.
+            let premature = device_test_permit("dxgi-0", .Playtest, 3, 2_000_000_000)
+            assert (try hub.admit_preview(premature, device_test_capacity("dxgi-0", 2_000_000_000))).err() == .Some(.AlreadyExclusive)
+            assert (try hub.begin_motion(grant.grant_id, motion_pair(scope, 0, 2)?, 65536)).err() == .Some(.Denied)
+            // Retained still evidence stays readable during exclusive 4K work.
+            assert open_media(hub, grant.grant_id, true)?.is_some()
+        }
+
+        provide { LeaseTestClock(3_000_000_000) } {
+            // Releasing exclusive returns to Idle; re-entry still requires fresh permit and capacity.
+            assert (try hub.release_exclusive("dxgi-0", "wrong-job", 2)).err() == .Some(.StaleGeneration)
+            hub.release_exclusive("dxgi-0", "job-2", 2)?
+            let .Some(idle) = hub.device_status() else { fail DeviceLeaseError.NotActive }
+            assert idle.phase == .Idle && !idle.exclusive_4k
+            assert (try hub.begin_motion(grant.grant_id, motion_pair(scope, 0, 2)?, 65536)).err() == .Some(.Denied)
+
+            // Re-admitting with a stale generation fails; higher generation + measured capacity admits.
+            let stale_gen = device_test_permit("dxgi-0", .Playtest, 2, 3_000_000_000)
+            assert (try hub.admit_preview(stale_gen, device_test_capacity("dxgi-0", 3_000_000_000))).err() == .Some(.StaleGeneration)
+            let resumed = device_test_permit("dxgi-0", .Playtest, 3, 3_000_000_000)
+            hub.admit_preview(resumed, device_test_capacity("dxgi-0", 3_000_000_000))?
+
+            // Active motion stream starts cleanly, then gets preempted mid-stream by a second exclusive job.
+            hub.begin_motion(grant.grant_id, motion_pair(scope, 0, 2)?, 65536)?
+            let _ = open_motion(mut hub, conn, grant.grant_id)?
+            assert pull_motion(mut hub, mut wire, 17) == .More
+            hub.request_exclusive(device_test_permit("dxgi-0", .ExclusiveProduction, 4, 3_000_000_000))?
+            assert !hub.motion_active(2) && hub.motion.queue.is_empty() && hub.motion.reader.is_none()
+            assert pull_frame(mut hub, conn.raw(), mut wire) == .Abort && wire.len() == 17
+            let _ = hub.acknowledge_quiescence(device_test_proof("dxgi-0", 4, 9))?
+            hub.release_exclusive("dxgi-0", "job-4", 4)?
+            hub.admit_preview(device_test_permit("dxgi-0", .Playtest, 5, 3_000_000_000),
+                device_test_capacity("dxgi-0", 3_000_000_000))?
+
+            // Resuming on old epoch 2 fails; higher epoch 3 with a restarted encoder (slot 0 -> absolute 4)
+            // succeeds via resume_motion and reports exact skipped frames, ticks and samples.
+            assert (try hub.resume_motion(grant.grant_id, motion_pair(scope, 0, 2)?, 65536)).err() == .Some(.Identity)
+            let resumed_receipt = hub.resume_motion(grant.grant_id, restarted_pair(scope, 4, 0, 3, true)?, 65536)?
+            assert resumed_receipt == MotionResumeReceipt {
+                previous_epoch: 2, resumed_epoch: 3, previous_frame: 0, resumed_frame: 4,
+                skipped_frames: 3, skipped_ticks: 24, skipped_samples: 4800, origin: MotionOrigin { base_frame: 4 },
+            }
+            assert hub.motion_active(3)
+        }
+    }
+}
+
+test "stale exclusive heartbeat requires liveness and fence verification, never time alone" {
+    provide { std.sys.Host } {
+        let hub = provide { LeaseTestClock(1_000_000_000) } {
+            let hub = test_hub(4781, true)?
+            hub.request_exclusive(device_test_permit("dxgi-0", .ExclusiveProduction, 1, 1_000_000_000))?
+            let _ = hub.acknowledge_quiescence(device_test_proof("dxgi-0", 1, 4))?
+            hub
+        }
+
+        // Advance past the 5s heartbeat interval and 60s expiry. Time alone cannot release it.
+        provide { LeaseTestClock(80_000_000_000) } {
+            let .Some(status) = hub.device_status() else { fail DeviceLeaseError.NotActive }
+            assert status.phase == .ExclusiveActive && status.stale && status.exclusive_4k
+            let preview = device_test_permit("dxgi-0", .Playtest, 2, 80_000_000_000)
+            assert (try hub.admit_preview(preview, device_test_capacity("dxgi-0", 80_000_000_000))).err() == .Some(.AlreadyExclusive)
+
+            // If the owning process is still alive, stale recovery refuses to reclaim.
+            let alive = HeartbeatRecovery { process_alive: true, submitted_fence: 4, completed_fence: 4, resources_retired: true }
+            assert (try hub.recover_stale_device("dxgi-0", "job-1", 1, alive)).err() == .Some(.AlreadyExclusive)
+
+            // If the dead owner left an unverified fence, the adapter transitions to Quarantined.
+            let broken = HeartbeatRecovery { process_alive: false, submitted_fence: 5, completed_fence: 4, resources_retired: true }
+            assert (try hub.recover_stale_device("dxgi-0", "job-1", 1, broken)).err() == .Some(.IncompleteDrain)
+            let .Some(q) = hub.device_status() else { fail DeviceLeaseError.NotActive }
+            assert q.phase == .Quarantined && !q.exclusive_4k && q.quarantine_reason == "stale_unverified_fence"
+            assert (try hub.admit_preview(preview, device_test_capacity("dxgi-0", 80_000_000_000))).err() == .Some(.Quarantined)
+
+            // Clearing quarantine requires a replacement worker incarnation and retired proof.
+            let proof = device_test_proof("dxgi-0", 1, 5)
+            assert (try hub.clear_device_quarantine("proc-1", proof)).err() == .Some(.Invalid)
+            let incomplete = proof.clone()
+            incomplete.surfaces_retired = false
+            assert (try hub.clear_device_quarantine("proc-replacement", incomplete)).err() == .Some(.IncompleteDrain)
+            hub.clear_device_quarantine("proc-replacement", proof)?
+            let .Some(cleared) = hub.device_status() else { fail DeviceLeaseError.NotActive }
+            assert cleared.phase == .Idle && cleared.quarantine_reason.is_empty()
+
+            // Fresh admission succeeds after quarantine clears.
+            hub.admit_preview(preview, device_test_capacity("dxgi-0", 80_000_000_000))?
+            let .Some(admitted) = hub.device_status() else { fail DeviceLeaseError.NotActive }
+            assert admitted.phase == .PreviewAdmitted
+        }
+
+        // Clean stale exclusive recovery when dead owner has completed fences and retired resources.
+        provide { LeaseTestClock(90_000_000_000) } {
+            hub.request_exclusive(device_test_permit("dxgi-0", .ExclusiveProduction, 3, 90_000_000_000))?
+            let _ = hub.acknowledge_quiescence(device_test_proof("dxgi-0", 3, 12))?
+            let early = HeartbeatRecovery { process_alive: false, submitted_fence: 12, completed_fence: 12, resources_retired: true }
+            assert (try hub.recover_stale_device("dxgi-0", "job-3", 3, early)).err() == .Some(.AlreadyExclusive)
+        }
+        provide { LeaseTestClock(100_000_000_000) } {
+            let clean = HeartbeatRecovery { process_alive: false, submitted_fence: 12, completed_fence: 12, resources_retired: true }
+            hub.recover_stale_device("dxgi-0", "job-3", 3, clean)?
+            let .Some(idle) = hub.device_status() else { fail DeviceLeaseError.NotActive }
+            assert idle.phase == .Idle && !idle.stale
+        }
+    }
+}
+
+test "direct quarantine and in-flight still preemption both fail closed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let review_hub = archive_test_hub(dir.join("journal")?)?
+        provide { LeaseTestClock(1_000_000_000) } {
+            review_hub.bind_device("dxgi-0")?
+            review_hub.admit_preview(device_test_permit("dxgi-0", .Preview, 1, 1_000_000_000),
+                device_test_capacity("dxgi-0", 1_000_000_000))?
+            let .Some(demand) = review_hub.next_picture(false) else { fail AccessError.Scope }
+            let _ = review_hub.apply_picture(archive_fixture(demand)?)?
+            let _ = request_frame(mut review_hub, 1)?
+            let .Some(seek_demand) = review_hub.next_picture(false) else { fail AccessError.Scope }
+            assert seek_demand.frame == 1
+            let staged = archive_fixture(seek_demand)?
+            review_hub.request_exclusive(device_test_permit("dxgi-0", .ExclusiveProduction, 2, 1_000_000_000))?
+            assert (try review_hub.apply_picture(move staged)).err() == .Some(.Scope)
+
+            // Re-admitting preview after mid-draw preemption resumes the exact wanted frame on a higher epoch.
+            let _ = review_hub.acknowledge_quiescence(device_test_proof("dxgi-0", 2, 3))?
+            review_hub.release_exclusive("dxgi-0", "job-2", 2)?
+            review_hub.admit_preview(device_test_permit("dxgi-0", .Preview, 3, 1_000_000_000),
+                device_test_capacity("dxgi-0", 1_000_000_000))?
+            let .Some(retry_demand) = review_hub.next_picture(false) else { fail AccessError.Scope }
+            assert retry_demand.epoch > seek_demand.epoch && retry_demand.frame == 1
+            let _ = review_hub.apply_picture(archive_fixture(retry_demand)?)?
+            assert review_hub.review.phase == "ready"
+
+            // Preemption while ready returns cleanly to ready without re-drawing.
+            review_hub.request_exclusive(device_test_permit("dxgi-0", .ExclusiveProduction, 4, 1_000_000_000))?
+            assert review_hub.review.phase == "held" && review_hub.review.fault == "exclusive_4k"
+            let _ = review_hub.acknowledge_quiescence(device_test_proof("dxgi-0", 4, 4))?
+            review_hub.release_exclusive("dxgi-0", "job-4", 4)?
+            review_hub.admit_preview(device_test_permit("dxgi-0", .Preview, 5, 1_000_000_000),
+                device_test_capacity("dxgi-0", 1_000_000_000))?
+            assert review_hub.review.phase == "ready" && review_hub.review.fault.is_empty()
+            assert review_hub.next_picture(false).is_none()
+
+            // A non-device fault hold must not be cleared by preview re-admission.
+            review_hub.hold_picture(review_hub.review.epoch, "journal")
+            review_hub.request_exclusive(device_test_permit("dxgi-0", .ExclusiveProduction, 6, 1_000_000_000))?
+            let _ = review_hub.acknowledge_quiescence(device_test_proof("dxgi-0", 6, 5))?
+            review_hub.release_exclusive("dxgi-0", "job-6", 6)?
+            review_hub.admit_preview(device_test_permit("dxgi-0", .Preview, 7, 1_000_000_000),
+                device_test_capacity("dxgi-0", 1_000_000_000))?
+            assert review_hub.review.phase == "held" && review_hub.review.fault == "journal"
+        }
+
+        let (hub, key, grant) = provide { LeaseTestClock(1_000_000_000) } {
+            let hub = test_hub(4781, true)?
+            let key = media_test_receipt(hub.scope()).key
+            hub.bind_device("dxgi-0")?
+            hub.admit_preview(device_test_permit("dxgi-0", .Playtest, 1, 1_000_000_000),
+                device_test_capacity("dxgi-0", 1_000_000_000))?
+            let grant = hub.issue("player", .Playtester, .Hs256, 300)?
+            (move hub, move key, move grant)
+        }
+        let proof = grant_proof(hub, grant)
+        provide { LeaseTestClock(2_000_000_000) } {
+            let lease_cmd = "{\"op\":\"lease\",\"observed\":${std.json.encode(key)},\"duration_ms\":30000}"
+            let _ = hub.control(grant.token, proof, lease_cmd)?
+            let press = "{\"op\":\"input\",\"epoch\":\"1\",\"sequence\":\"1\",\"observed\":${std.json.encode(key)},\"input\":{\"action\":\"button\",\"button\":\"left\",\"down\":true}}"
+            let _ = hub.control(grant.token, proof, press)?
+            hub.quarantine_device("unknown_owner")?
+            let .Some(reset) = hub.take_reset() else { fail AccessError.Lease }
+            assert reset.reason == .Revoked && reset.release == [.Left]
+            assert (try hub.request_exclusive(device_test_permit("dxgi-0", .ExclusiveProduction, 2, 2_000_000_000))).err() == .Some(.Quarantined)
+        }
+    }
+}
+
+priv fn preempted_motion_reader(port: u16, token: str, expected: floki_interop.FrameKey,
+    received: std.sync.Shared<std.sync.Mutex<bool>>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { std.sys.IoError, tls.Error, AccessError, floki_interop.ViewportWireError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let socket = http.Socket.from_fd(move fd)?
+    let deadline = http.read_deadline(std.sys.Clock.now(), 4000)
+    defer socket.close_before(deadline)
+    let auth = "Sec-Fetch-Site: same-origin\r\nAuthorization: Bearer $token\r\n"
+    socket.write_all("GET /v1/s/lab/motion HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n$auth\r\n", deadline)?
+    let response = std.bytes.Bytes.new()
+    let chunks = http.ChunkedDecoder.new()
+    let wire = std.bytes.Bytes.new()
+    let decoder = floki_interop.ViewportDecoder.new()
+    let kinds = [floki_interop.ViewportKind.Config, .Frame, .Audio]
+    let next: u64 = 0
+    let offset: u64 = 0
+    let body: u64 = 0
+    while response.len() < 65536 && socket.read(mut response, 4096, deadline)? != 0 {
+        if body == 0 {
+            let .Some(end) = find_header_end_from(response.view_of(), 0) else { continue }
+            let head = std.text.from_utf8_slice(response.view_range(0, end)) ?? ""
+            if !head.starts_with("HTTP/1.1 200") { fail .Forbidden }
+            body = end + 4
+        }
+        let part = response.view_range(body, response.len())
+        if (chunks.feed(part, mut wire) ?? 0) != part.len() { fail .Partial }
+        body = response.len()
+        while offset < wire.len() {
+            let .Some(record) = decoder.read(wire.view_of(), mut offset)? else { break }
+            if next >= 3 || record.header.kind != kinds[next] || record.metadata.key != expected { fail .Scope }
+            next += 1
+        }
+        if next == 3 && std.bytes.eq(response.view_range(body - 2, body), b"\r\n") {
+            std.sync.Shared.with_mutex(received, { mut flag => flag = true })
+            return socket.read(mut response, 4096, deadline)? == 0
+        }
+    }
+    false
+}
+
+priv layer ExclusiveLoopbackProbe(file: str): PictureSource
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls, CompanionClock } {
+    fn run(shared: std.sync.Shared<std.sync.Mutex<Hub>>) {
+        let (port, identity, grant) = std.sync.Shared.with_mutex(shared, { mut hub =>
+            let now = CompanionClock.now_ns()
+            assert (try hub.bind_device("dxgi-0")).is_ok()
+            assert (try hub.admit_preview(device_test_permit("dxgi-0", .Playtest, 1, now),
+                device_test_capacity("dxgi-0", now))).is_ok()
+            (hub.config.port, hub.scope(), hub.motion_grant() ?? "")
+        })
+        let raw = std.sys.Fs.read_text(file) ?? ""
+        let token = match try std.json.Cursor.new(raw).field("bearer") {
+            .Ok(field) => field.as_str() ?? "",
+            .Err(_) => "",
+        }
+        let .Ok(first_epoch) = try motion_pair(identity, 0, 2) else { assert false
+            return }
+        assert std.sync.Shared.with_mutex(shared, { mut hub =>
+            (try hub.begin_motion(grant, first_epoch, 65536)).is_ok()
+        })
+        let received = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move received)
+        let aborted = scope {
+            let client = fork { preempted_motion_reader(port, token, first_epoch.receipt.key, received) ?? false }
+            let seen = false
+            for _ in 0..400 {
+                if std.sync.Shared.with_mutex(received, { mut flag => flag }) {
+                    seen = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            assert seen
+            assert std.sync.Shared.with_mutex(shared, { mut hub =>
+                let now = CompanionClock.now_ns()
+                (try hub.request_exclusive(device_test_permit("dxgi-0", .ExclusiveProduction, 2, now))).is_ok()
+            })
+            std.tasks.Task.join_ok(move client)
+        }
+        assert aborted
+
+        let auth = "Sec-Fetch-Site: same-origin\r\nAuthorization: Bearer $token\r\n"
+        let sessions = hub_client_get(port, "/v1/sessions", auth) ?? std.bytes.Bytes.new()
+        let sessions_text = sessions.to_str() ?? ""
+        assert sessions_text.starts_with("HTTP/1.1 200") && sessions_text.contains("\"exclusive4k\":true")
+        let denied = hub_client_get(port, "/v1/s/lab/motion", auth) ?? std.bytes.Bytes.new()
+        assert (denied.to_str() ?? "").starts_with("HTTP/1.1 403")
+
+        let .Ok(resumed_idr) = try restarted_pair(identity, 4, 0, 3, true) else { assert false
+            return }
+        let .Ok(resumed_delta) = try restarted_pair(identity, 4, 1, 3, false) else { assert false
+            return }
+        assert std.sync.Shared.with_mutex(shared, { mut hub =>
+            let now = CompanionClock.now_ns()
+            let expected = MotionResumeReceipt {
+                previous_epoch: 2, resumed_epoch: 3, previous_frame: 0, resumed_frame: 4,
+                skipped_frames: 3, skipped_ticks: 24, skipped_samples: 4800, origin: MotionOrigin { base_frame: 4 },
+            }
+            let ready = (try hub.acknowledge_quiescence(device_test_proof("dxgi-0", 2, 1))).is_ok() &&
+                (try hub.release_exclusive("dxgi-0", "job-2", 2)).is_ok() &&
+                (try hub.admit_preview(device_test_permit("dxgi-0", .Playtest, 3, now),
+                    device_test_capacity("dxgi-0", now))).is_ok()
+            let resumed_ok = ready && match try hub.resume_motion(grant, resumed_idr, 65536) {
+                .Ok(receipt) => receipt == expected,
+                .Err(_) => false,
+            }
+            resumed_ok && (try hub.publish_motion(resumed_delta)).is_ok() &&
+                (try hub.drain_motion(3)).is_ok()
+        })
+
+        let resumed = hub_client_get(port, "/v1/s/lab/motion", auth) ?? std.bytes.Bytes.new()
+        let .Some(end) = find_header_end_from(resumed.view_of(), 0) else { assert false
+            return }
+        assert (resumed.to_str_range(0, end) ?? "").starts_with("HTTP/1.1 200")
+        let chunks = http.ChunkedDecoder.new()
+        let wire = std.bytes.Bytes.new()
+        let body = resumed.view_range(end + 4, resumed.len())
+        assert (chunks.feed(body, mut wire) ?? 0) == body.len() && (try chunks.finish()).is_ok()
+        let decoder = floki_interop.ViewportDecoder.new()
+        let pos: u64 = 0
+        let .Ok(.Some(cfg)) = try decoder.read(wire.view_of(), mut pos) else { assert false
+            return }
+        assert cfg.header.kind == .Config && cfg.metadata.pts.value == 4
+        for offset in 0u64..2 {
+            let expected = 4 + offset
+            let .Ok(.Some(video)) = try decoder.read(wire.view_of(), mut pos) else { assert false
+                return }
+            let .Ok(.Some(audio)) = try decoder.read(wire.view_of(), mut pos) else { assert false
+                return }
+            assert video.header.kind == .Frame && video.metadata.pts.value == expected
+            assert video.header.flags == (if offset == 0 { 1 } else { 0 })
+            assert audio.header.kind == .Audio && audio.metadata.pts.value == expected * 1600
+            assert std.bytes.load_u16_le(audio.payload.view_of(), 0) == (256 + expected).to_u16()
+            assert std.bytes.load_u16_le(audio.payload.view_of(), 6398) == (65536 - 512 - expected).to_u16()
+        }
+        let .Ok(.Some(tail)) = try decoder.read(wire.view_of(), mut pos) else { assert false
+            return }
+        assert tail.header.kind == .End && tail.metadata.pts.value == 6 && pos == wire.len()
+        assert (try decoder.finish()).is_ok()
+        assert (try std.sys.Fs.remove(file)).is_ok()
+    }
+}
+
+test "loopback motion stream aborts on exclusive 4K preemption and resumes from a restarted zero-based encoder" {
+    provide { std.sys.Host, std.os.Libc, CompanionClock.Live, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("grant")?
+        let options = ListenerOptions { motion: true, until_grant_removed: true, credential_file: file.clone(), role: .Playtester }
+        let (state, host) = test_companion_pair()?
+        let config = CompanionServerConfig { port: 0, mode: .HeadlessTest }
+        let result = provide { ExclusiveLoopbackProbe(file), std.sys.Stdio.Capture } {
+            serve_hub(config, move state, move host, options)?
+        }
+        assert result.ok && result.handled_requests == 4 && !std.sys.Fs.exists(file)?
+    }
+}
+
+test "authority unavailability and preview heartbeat expiry halt submissions while keeping retained evidence" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hub = archive_test_hub(dir.join("journal")?)?
+        let grant = provide { LeaseTestClock(1_000_000_000) } {
+            let .Some(demand) = hub.next_picture(false) else { fail AccessError.Scope }
+            let _ = hub.apply_picture(archive_fixture(demand)?)?
+            hub.bind_device("dxgi-0")?
+            hub.admit_preview(device_test_permit("dxgi-0", .Preview, 1, 1_000_000_000),
+                device_test_capacity("dxgi-0", 1_000_000_000))?
+            hub.issue("reviewer", .Reviewer, .Hs256, 300)?
+        }
+
+        // Authority loss blocks new draws and seeks while serving retained stills and status.
+        provide { LeaseTestClock(2_000_000_000) } {
+            hub.set_device_authority(false)?
+            assert hub.next_picture(true).is_none()
+            let snap = review_snapshot(mut hub, grant.grant_id)?
+            assert !snap.can_seek && !snap.exclusive_4k && snap.retained_age_ms == .Some(.{ value: 1000 })
+            assert (try hub.admit_preview(device_test_permit("dxgi-0", .Preview, 2, 2_000_000_000),
+                device_test_capacity("dxgi-0", 2_000_000_000))).err() == .Some(.AuthorityUnavailable)
+
+            // Restore authority, re-admit preview, then let preview heartbeat go stale.
+            hub.set_device_authority(true)?
+            hub.admit_preview(device_test_permit("dxgi-0", .Preview, 2, 2_000_000_000),
+                device_test_capacity("dxgi-0", 2_000_000_000))?
+            hub.device_heartbeat("dxgi-0", "job-2", 2)?
+            assert review_snapshot(mut hub, grant.grant_id)?.can_seek
+        }
+
+        // 6 seconds later (> 5s heartbeat interval), preview automatically returns to Idle.
+        provide { LeaseTestClock(8_000_000_000) } {
+            assert !review_snapshot(mut hub, grant.grant_id)?.can_seek
+            assert hub.next_picture(true).is_none()
+            let .Some(status) = hub.device_status() else { fail DeviceLeaseError.NotActive }
+            assert status.phase == .Idle
+        }
+
+        // Clock regression fails closed and stops preview.
+        provide { LeaseTestClock(10_000_000_000) } {
+            hub.admit_preview(device_test_permit("dxgi-0", .Preview, 3, 10_000_000_000),
+                device_test_capacity("dxgi-0", 10_000_000_000))?
+        }
+        provide { LeaseTestClock(9_000_000_000) } {
+            let .Some(status) = hub.device_status() else { fail DeviceLeaseError.NotActive }
+            assert status.phase == .Idle
+        }
+    }
+}
