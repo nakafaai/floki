@@ -1,0 +1,319 @@
+/// Per-tick rigid stepping orchestration: joint break evaluation, bonded
+/// stress-tensor fracture and debris spawning, island sleep hysteresis, and
+/// `RigidWorld.step_tick` / `step_ticks`.
+namespace floki_rigid
+
+priv fn evaluate_joint_breaks(
+    mut world: RigidWorld,
+    tick: u64,
+    substep: u32,
+    frac: f32,
+    dt: f64,
+) -> u64 fails { Error } {
+    let broken_count: u64 = 0
+    for ji in 0..world.joints.len() {
+        if world.joints[ji].broken { continue }
+        let force_n = world.joints[ji].acc_lin.length() / dt
+        let torque_nm = world.joints[ji].acc_ang.length() / dt
+        world.joints[ji].last_force_n = force_n
+        world.joints[ji].last_torque_nm = torque_nm
+
+        let ex_f = world.joints[ji].break_force_n > 0.0 && force_n > world.joints[ji].break_force_n
+        let ex_t = world.joints[ji].break_torque_nm > 0.0 && torque_nm > world.joints[ji].break_torque_nm
+        if ex_f || ex_t {
+            world.joints[ji].broken = true
+            world.joints[ji].broken_tick = .Some(tick)
+            let ia = world.body_index(world.joints[ji].body_a)?
+            let ib = world.body_index(world.joints[ji].body_b)?
+            world.bodies[ia].sleeping = false
+            world.bodies[ia].sleep_timer = 0.0
+            world.bodies[ib].sleeping = false
+            world.bodies[ib].sleep_timer = 0.0
+            let sample_idx = sample_idx_48khz(tick, frac)?
+            world.joint_break_events.push(JointBreakEvent {
+                tick,
+                substep,
+                frac,
+                sample_idx,
+                joint_id: world.joints[ji].id,
+                body_a: world.joints[ji].body_a,
+                body_b: world.joints[ji].body_b,
+                force_n,
+                torque_nm,
+                exceeded_force: ex_f,
+                exceeded_torque: ex_t,
+            })
+            broken_count += 1
+        }
+    }
+    broken_count
+}
+
+priv fn evaluate_bond_fractures(
+    mut world: RigidWorld,
+    tick: u64,
+    substep: u32,
+    frac: f32,
+    dt: f64,
+) -> (u64, u64) fails { Error } {
+    let broken_bonds: u64 = 0
+    let spawned_chips: u64 = 0
+    for bi in 0..world.bonds.len() {
+        if world.bonds[bi].broken { continue }
+        let ia = world.body_index(world.bonds[bi].body_a)?
+        let ib = world.body_index(world.bonds[bi].body_b)?
+        let ba_pos = world.bodies[ia].position
+        let ba_orient = world.bodies[ia].orientation
+        let world_n = ba_orient.rotate(world.bonds[bi].local_normal_a)
+        let force_b = world.bonds[bi].acc_lin.scale(1.0 / dt)
+        let torque_b = world.bonds[bi].acc_ang.scale(1.0 / dt)
+
+        let ev = eval_bond_stress(world.bonds[bi], world_n, force_b, torque_b)
+        world.bonds[bi].last_tensile_n = ev.tensile_n
+        world.bonds[bi].last_shear_n = ev.shear_n
+        world.bonds[bi].last_comp_n = ev.compressive_n
+        world.bonds[bi].last_torque_nm = ev.torque_nm
+        world.bonds[bi].last_stress_ratio = ev.stress_ratio
+
+        if ev.exceeded {
+            world.bonds[bi].broken = true
+            world.bonds[bi].broken_tick = .Some(tick)
+            world.bodies[ia].sleeping = false
+            world.bodies[ia].sleep_timer = 0.0
+            world.bodies[ib].sleeping = false
+            world.bodies[ib].sleep_timer = 0.0
+            world.bodies[ia].is_shard = true
+            world.bodies[ib].is_shard = true
+
+            let world_pt = ba_pos.add(ba_orient.rotate(world.bonds[bi].local_anchor_a))
+            let ord = world.next_fracture_ordinal
+            world.next_fracture_ordinal += 1
+
+            // Select a dynamic parent shard to donate chip mass with exact linear momentum conservation.
+            let donor_idx = if world.bodies[ib].is_dynamic() { ib } else { ia }
+            let max_eject_m = if world.bodies[donor_idx].is_dynamic() {
+                world.bodies[donor_idx].mass * 0.015
+            } else {
+                0.0
+            }
+            let base_vel = world.bodies[donor_idx].linear_vel
+            let spawn = world.debris.spawn_for_fracture(FractureDebrisRequest {
+                world_seed: world.seed, tick, bond_id: world.bonds[bi].id, fracture_event_ordinal: ord,
+                body_a: world.bonds[bi].body_a, body_b: world.bonds[bi].body_b, material: world.bonds[bi].material,
+                origin: world_pt, normal: world_n, base_velocity: base_vel, max_ejected_mass: max_eject_m,
+            })
+            if spawn.spawned_count > 0 && world.bodies[donor_idx].is_dynamic() &&
+                spawn.total_chip_mass > 0.0 && spawn.total_chip_mass < world.bodies[donor_idx].mass * 0.5 {
+                let old_m = world.bodies[donor_idx].mass
+                let new_m = old_m - spawn.total_chip_mass
+                let ratio = old_m / new_m
+                world.bodies[donor_idx].mass = new_m
+                world.bodies[donor_idx].inv_mass = 1.0 / new_m
+                world.bodies[donor_idx].inv_inertia_local = world.bodies[donor_idx].inv_inertia_local.scale(ratio)
+                // Exact recoil: m_new * (v - p_rel / m_new) + m_c * v + p_rel == m_old * v.
+                world.bodies[donor_idx].linear_vel = world.bodies[donor_idx].linear_vel
+                    .sub(spawn.total_rel_momentum.scale(1.0 / new_m))
+            }
+
+            let sample_idx = sample_idx_48khz(tick, frac)?
+            world.fracture_events.push(FractureEvent {
+                event_ordinal: ord,
+                tick,
+                substep,
+                frac,
+                sample_idx,
+                bond_id: world.bonds[bi].id,
+                body_a: world.bonds[bi].body_a,
+                body_b: world.bonds[bi].body_b,
+                material: world.bonds[bi].material,
+                world_point: world_pt,
+                normal: world_n,
+                stress_ratio: ev.stress_ratio,
+                force_n: force_b.length(),
+                torque_nm: ev.torque_nm,
+                spawned_chip_count: spawn.spawned_count,
+                lineage_span_start: spawn.lineage_span_start,
+                lineage_span_count: spawn.lineage_span_count,
+            })
+            broken_bonds += 1
+            spawned_chips += spawn.spawned_count
+        }
+    }
+    (broken_bonds, spawned_chips)
+}
+
+priv fn update_island_sleep(mut world: RigidWorld, dt_tick: f64) -> (u64, u64) fails { Error } {
+    let n = world.bodies.len()
+    let island_nodes = Vec.with_capacity<IslandNode>(n)
+    for b in world.bodies {
+        island_nodes.push(IslandNode {
+            body_id: b.id,
+            dynamic: b.is_dynamic(),
+            sleeping: b.sleeping,
+        })
+    }
+    let island_edges = Vec.new<IslandEdge>()
+    for key in world.manifolds.keys_view() {
+        let ia = world.body_index(key.body_a)?
+        let ib = world.body_index(key.body_b)?
+        if world.bodies[ia].is_dynamic() && world.bodies[ib].is_dynamic() {
+            island_edges.push(IslandEdge { idx_a: ia, idx_b: ib })
+        }
+    }
+    for joint in world.joints {
+        if joint.broken { continue }
+        let ia = world.body_index(joint.body_a)?
+        let ib = world.body_index(joint.body_b)?
+        if world.bodies[ia].is_dynamic() && world.bodies[ib].is_dynamic() {
+            island_edges.push(IslandEdge { idx_a: ia, idx_b: ib })
+        }
+    }
+    for bond in world.bonds {
+        if bond.broken { continue }
+        let ia = world.body_index(bond.body_a)?
+        let ib = world.body_index(bond.body_b)?
+        if world.bodies[ia].is_dynamic() && world.bodies[ib].is_dynamic() {
+            island_edges.push(IslandEdge { idx_a: ia, idx_b: ib })
+        }
+    }
+    let post_isl = build_constraint_islands(island_nodes.view_of(), island_edges.view_of())
+    let active_after: u64 = 0
+    let sleeping_after: u64 = 0
+
+    for isl in post_isl.islands {
+        if isl.sleeping {
+            sleeping_after += 1
+            continue
+        }
+        let min_timer = 1.0e30
+        for bi in isl.body_indices {
+            let spd = world.bodies[bi].linear_vel.length()
+            let wspd = world.bodies[bi].angular_vel.length()
+            if spd <= world.config.sleep.linear_vel_threshold &&
+                wspd <= world.config.sleep.angular_vel_threshold {
+                world.bodies[bi].sleep_timer += dt_tick
+            } else {
+                world.bodies[bi].sleep_timer = 0.0
+            }
+            if world.bodies[bi].sleep_timer < min_timer {
+                min_timer = world.bodies[bi].sleep_timer
+            }
+        }
+        if min_timer >= world.config.sleep.time_to_sleep_s {
+            for bi in isl.body_indices {
+                world.bodies[bi].sleeping = true
+                world.bodies[bi].linear_vel = floki_math.vec3(0.0, 0.0, 0.0)
+                world.bodies[bi].angular_vel = floki_math.vec3(0.0, 0.0, 0.0)
+            }
+            sleeping_after += 1
+        } else {
+            active_after += 1
+        }
+    }
+    (active_after, sleeping_after)
+}
+
+priv fn step_world_debris(mut world: RigidWorld, dt_tick: f64) {
+    if world.debris.chips.is_empty() { return }
+    let planes = Vec.new<DebrisPlane>()
+    for b in world.bodies {
+        match b.shape {
+            .StaticPlane { normal, offset } => planes.push(DebrisPlane {
+                normal,
+                offset,
+                restitution: b.material.restitution,
+                friction: b.material.friction,
+            }),
+            _ => {},
+        }
+    }
+    world.debris.step(
+        dt_tick, world.gravity, planes.view_of(),
+        world.config.debris_linear_damping,
+        world.config.debris_settle_speed_m_s, world.config.debris_settle_ticks,
+    )
+}
+
+/// Advance the entire rigid-body simulation by one exact 240 Hz tick (`1/240 s`).
+pub fn RigidWorld.step_tick(mut world: RigidWorld) -> RigidStepReport fails { Error } {
+    let tick = world.tick
+    let substeps = world.config.substeps
+    let dt_tick = 1.0 / floki_sim_core.SIM_CLOCK_HZ.to_f64()
+    let dt = dt_tick / substeps.to_f64()
+
+    let broken_joints_tick: u64 = 0
+    let broken_bonds_tick: u64 = 0
+    let new_impacts_tick: u64 = 0
+    let spawned_chips_tick: u64 = 0
+    let last_bp_pairs: u64 = 0
+    let last_active_islands: u64 = 0
+    let last_sleeping_islands: u64 = 0
+
+    let this_tick_pairs = Set.new<ContactPairKey>()
+    let emitted_onset_this_tick = Set.new<ContactPairKey>()
+
+    for s in 0..substeps {
+        let frac = (s.to_f64() / substeps.to_f64()).to_f32()
+        let batch = refresh_substep_manifolds(mut world, dt, mut this_tick_pairs)?
+        last_bp_pairs = batch.broadphase_pairs
+        last_active_islands = batch.active_islands
+        last_sleeping_islands = batch.sleeping_islands
+
+        new_impacts_tick += solve_substep_constraints(
+            mut world, tick, s, frac, dt, batch.active_keys.view_of(), mut emitted_onset_this_tick,
+        )?
+        broken_joints_tick += evaluate_joint_breaks(mut world, tick, s, frac, dt)?
+        let (bb, sc) = evaluate_bond_fractures(mut world, tick, s, frac, dt)?
+        broken_bonds_tick += bb
+        spawned_chips_tick += sc
+    }
+
+    if world.config.sleep.enabled {
+        let (active_after, sleeping_after) = update_island_sleep(mut world, dt_tick)?
+        last_active_islands = active_after
+        last_sleeping_islands = sleeping_after
+    }
+
+    step_world_debris(mut world, dt_tick)
+
+    world.prev_tick_contact_pairs = move this_tick_pairs
+    world.tick += 1
+
+    let dyn_count: u64 = 0
+    for b in world.bodies {
+        if b.is_dynamic() { dyn_count += 1 }
+    }
+    let active_contact_pts: u64 = 0
+    for k in world.manifolds.keys_view() {
+        if world.manifolds.get_view(k) is .Some(m) {
+            active_contact_pts += m.points.len()
+        }
+    }
+
+    RigidStepReport {
+        tick: world.tick,
+        total_bodies: world.bodies.len(),
+        dynamic_bodies: dyn_count,
+        active_islands: last_active_islands,
+        sleeping_islands: last_sleeping_islands,
+        broadphase_pairs: last_bp_pairs,
+        active_manifolds: world.manifolds.len(),
+        active_contacts: active_contact_pts,
+        broken_joints_this_tick: broken_joints_tick,
+        broken_bonds_this_tick: broken_bonds_tick,
+        new_impacts_this_tick: new_impacts_tick,
+        spawned_chips_this_tick: spawned_chips_tick,
+        total_chips: world.debris.len(),
+        settled_chips: world.debris.settled_count(),
+    }
+}
+
+/// Advance the world by `ticks` consecutive 240 Hz ticks, returning the final report.
+pub fn RigidWorld.step_ticks(mut world: RigidWorld, ticks: u64) -> RigidStepReport fails { Error } {
+    if ticks == 0 { fail .InvalidParam { field: "ticks" } }
+    let report = world.step_tick()?
+    for _ in 1..ticks {
+        report = world.step_tick()?
+    }
+    report
+}

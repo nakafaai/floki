@@ -1,0 +1,436 @@
+/// Metal 3 compute translation unit for `floki_rigid`.
+namespace floki_rigid
+
+/// Standalone Metal 3 compute translation unit containing
+/// `floki_rigid_integrate_aabb`, `floki_rigid_contact_solve`, and
+/// `floki_rigid_jacobi_contact`.
+pub const MSL_RIGID_SRC: str = """
+// Canonical Floki rigid body Metal 3 compute kernels.
+#include <metal_stdlib>
+using namespace metal;
+
+struct RigidBodyState {
+    float px;
+    float py;
+    float pz;
+    float inv_mass;
+    float qx;
+    float qy;
+    float qz;
+    float qw;
+    float vx;
+    float vy;
+    float vz;
+    float linear_damping;
+    float wx;
+    float wy;
+    float wz;
+    uint flags;
+};
+
+struct RigidShape {
+    uint shape_kind;
+    uint material_id;
+    uint hull_vertex_offset;
+    uint hull_vertex_count;
+    float hx;
+    float hy;
+    float hz;
+    float radius;
+    float inv_ix;
+    float inv_iy;
+    float inv_iz;
+    float angular_damping;
+    float restitution;
+    float friction;
+    float density;
+    uint combine_rule;
+};
+
+struct Aabb3 {
+    float min_x;
+    float min_y;
+    float min_z;
+    uint body_id;
+    float max_x;
+    float max_y;
+    float max_z;
+    uint channel_mask;
+};
+
+struct ContactConstraint {
+    uint body_a;
+    uint body_b;
+    uint island_id;
+    uint color_id;
+    float px;
+    float py;
+    float pz;
+    float depth;
+    float nx;
+    float ny;
+    float nz;
+    float restitution;
+    float jn_accum;
+    float jt1_accum;
+    float jt2_accum;
+    float friction;
+};
+
+struct JacobiImpulseOut {
+    float lin_b_x;
+    float lin_b_y;
+    float lin_b_z;
+    float jn_delta;
+    float ang_b_x;
+    float ang_b_y;
+    float ang_b_z;
+    float ang_a_x;
+    float ang_a_y;
+    float ang_a_z;
+    uint body_a;
+    uint body_b;
+};
+
+struct RigidDispatchParams {
+    uint body_count;
+    uint contact_count;
+    uint active_color;
+    uint substeps;
+    float dt;
+    float baumgarte;
+    float slop;
+    float sleep_lin_thresh;
+    float grav_x;
+    float grav_y;
+    float grav_z;
+    uint flags;
+};
+
+static inline float3x3 msl_quat_to_mat3(float4 q) {
+    float xx = q.x * q.x;
+    float yy = q.y * q.y;
+    float zz = q.z * q.z;
+    float xy = q.x * q.y;
+    float xz = q.x * q.z;
+    float yz = q.y * q.z;
+    float wx = q.w * q.x;
+    float wy = q.w * q.y;
+    float wz = q.w * q.z;
+    return float3x3(
+        float3(1.0f - 2.0f * (yy + zz), 2.0f * (xy + wz),        2.0f * (xz - wy)),
+        float3(2.0f * (xy - wz),        1.0f - 2.0f * (xx + zz), 2.0f * (yz + wx)),
+        float3(2.0f * (xz + wy),        2.0f * (yz - wx),        1.0f - 2.0f * (xx + yy))
+    );
+}
+
+static inline float3 msl_world_inv_inertia_mul(float4 q, float3 inv_diag, float3 v) {
+    float3x3 rot = msl_quat_to_mat3(q);
+    float3 local_v = transpose(rot) * v;
+    return rot * (local_v * inv_diag);
+}
+
+static inline float4 msl_quat_integrate(float4 q, float3 w, float h) {
+    float half_h = 0.5f * h;
+    float4 dq = float4(
+        w.x * q.w + w.y * q.z - w.z * q.y,
+        w.y * q.w + w.z * q.x - w.x * q.z,
+        w.z * q.w + w.x * q.y - w.y * q.x,
+        -(w.x * q.x + w.y * q.y + w.z * q.z)
+    );
+    float4 next_q = q + half_h * dq;
+    float len = max(length(next_q), 1.0e-8f);
+    return next_q / len;
+}
+
+kernel void floki_rigid_integrate_aabb(
+    device const RigidShape *in_shapes [[buffer(0)]],
+    device RigidBodyState *rw_bodies [[buffer(1)]],
+    device Aabb3 *out_aabbs [[buffer(2)]],
+    constant RigidDispatchParams &params [[buffer(3)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= params.body_count) return;
+    RigidBodyState b = rw_bodies[idx];
+    RigidShape sh = in_shapes[idx];
+
+    float3 p0 = float3(b.px, b.py, b.pz);
+    float3 v = float3(b.vx, b.vy, b.vz);
+    float3 w = float3(b.wx, b.wy, b.wz);
+    float4 q = float4(b.qx, b.qy, b.qz, b.qw);
+
+    bool is_static = ((b.flags & 1u) != 0u) || (b.inv_mass <= 0.0f);
+    bool is_sleeping = (b.flags & 4u) != 0u;
+    bool is_kinematic = (b.flags & 2u) != 0u;
+
+    float3 p1 = p0;
+    if (!is_static && !is_sleeping) {
+        if (!is_kinematic) {
+            float3 g = float3(params.grav_x, params.grav_y, params.grav_z);
+            float lin_damp = 1.0f / (1.0f + b.linear_damping * params.dt);
+            float ang_damp = 1.0f / (1.0f + sh.angular_damping * params.dt);
+            v = (v + g * params.dt) * lin_damp;
+            w = w * ang_damp;
+        }
+        p1 = p0 + v * params.dt;
+        q = msl_quat_integrate(q, w, params.dt);
+        b.px = p1.x;
+        b.py = p1.y;
+        b.pz = p1.z;
+        b.qx = q.x;
+        b.qy = q.y;
+        b.qz = q.z;
+        b.qw = q.w;
+        b.vx = v.x;
+        b.vy = v.y;
+        b.vz = v.z;
+        b.wx = w.x;
+        b.wy = w.y;
+        b.wz = w.z;
+        rw_bodies[idx] = b;
+    }
+
+    float3 ext = float3(sh.radius, sh.radius, sh.radius);
+    if (sh.shape_kind == 1u) {
+        float3x3 rot = msl_quat_to_mat3(q);
+        float3 he = float3(sh.hx, sh.hy, sh.hz);
+        ext = float3(
+            fabs(rot[0][0]) * he.x + fabs(rot[1][0]) * he.y + fabs(rot[2][0]) * he.z,
+            fabs(rot[0][1]) * he.x + fabs(rot[1][1]) * he.y + fabs(rot[2][1]) * he.z,
+            fabs(rot[0][2]) * he.x + fabs(rot[1][2]) * he.y + fabs(rot[2][2]) * he.z
+        );
+    } else if (sh.shape_kind == 3u) {
+        ext = float3(1.0e5f, 1.0e5f, 1.0e5f);
+    }
+
+    float margin = max(params.slop, 0.002f);
+    float3 lo = min(p0, p1) - ext - float3(margin, margin, margin);
+    float3 hi = max(p0, p1) + ext + float3(margin, margin, margin);
+
+    Aabb3 box3;
+    box3.min_x = lo.x;
+    box3.min_y = lo.y;
+    box3.min_z = lo.z;
+    box3.body_id = idx;
+    box3.max_x = hi.x;
+    box3.max_y = hi.y;
+    box3.max_z = hi.z;
+    box3.channel_mask = (sh.shape_kind == 3u) ? 64u : 1u;
+    out_aabbs[idx] = box3;
+}
+
+kernel void floki_rigid_contact_solve(
+    device const RigidShape *in_shapes [[buffer(0)]],
+    device RigidBodyState *rw_bodies [[buffer(1)]],
+    device ContactConstraint *rw_contacts [[buffer(2)]],
+    constant RigidDispatchParams &params [[buffer(3)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= params.contact_count) return;
+    ContactConstraint c = rw_contacts[idx];
+    if (c.color_id != params.active_color) return;
+    if (c.body_a >= params.body_count || c.body_b >= params.body_count) return;
+
+    RigidBodyState ba = rw_bodies[c.body_a];
+    RigidBodyState bb = rw_bodies[c.body_b];
+    RigidShape sha = in_shapes[c.body_a];
+    RigidShape shb = in_shapes[c.body_b];
+    float ima = ((ba.flags & 5u) != 0u) ? 0.0f : ba.inv_mass;
+    float imb = ((bb.flags & 5u) != 0u) ? 0.0f : bb.inv_mass;
+    if (ima + imb <= 0.0f) return;
+
+    float4 qa = float4(ba.qx, ba.qy, ba.qz, ba.qw);
+    float4 qb = float4(bb.qx, bb.qy, bb.qz, bb.qw);
+    float3 inv_ia = (ima > 0.0f) ? float3(sha.inv_ix, sha.inv_iy, sha.inv_iz) : float3(0.0f);
+    float3 inv_ib = (imb > 0.0f) ? float3(shb.inv_ix, shb.inv_iy, shb.inv_iz) : float3(0.0f);
+
+    float3 va = float3(ba.vx, ba.vy, ba.vz);
+    float3 wa = float3(ba.wx, ba.wy, ba.wz);
+    float3 vb = float3(bb.vx, bb.vy, bb.vz);
+    float3 wb = float3(bb.wx, bb.wy, bb.wz);
+
+    float3 cp = float3(c.px, c.py, c.pz);
+    float3 ra = cp - float3(ba.px, ba.py, ba.pz);
+    float3 rb = cp - float3(bb.px, bb.py, bb.pz);
+    float3 n = float3(c.nx, c.ny, c.nz);
+
+    float3 v_rel = (vb + cross(wb, rb)) - (va + cross(wa, ra));
+    float vn = dot(v_rel, n);
+    float3 ra_x_n = cross(ra, n);
+    float3 rb_x_n = cross(rb, n);
+    float k_n = ima + imb
+        + dot(ra_x_n, msl_world_inv_inertia_mul(qa, inv_ia, ra_x_n))
+        + dot(rb_x_n, msl_world_inv_inertia_mul(qb, inv_ib, rb_x_n));
+    if (k_n <= 1.0e-12f) return;
+
+    float pen_err = max(c.depth - params.slop, 0.0f);
+    float bias = (params.baumgarte / max(params.dt, 1.0e-6f)) * pen_err;
+    float rest_bias = (vn < -0.5f) ? (-c.restitution * vn) : 0.0f;
+    float djn = ((-vn) + max(bias, rest_bias)) / k_n;
+    float new_jn = max(c.jn_accum + djn, 0.0f);
+    float apply_jn = new_jn - c.jn_accum;
+    c.jn_accum = new_jn;
+
+    float3 jn_vec = n * apply_jn;
+    va -= jn_vec * ima;
+    wa -= msl_world_inv_inertia_mul(qa, inv_ia, cross(ra, jn_vec));
+    vb += jn_vec * imb;
+    wb += msl_world_inv_inertia_mul(qb, inv_ib, cross(rb, jn_vec));
+
+    float3 ref_axis = (fabs(n.x) < 0.57735f) ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 1.0f, 0.0f);
+    float3 t1 = normalize(cross(n, ref_axis));
+    float3 t2 = cross(n, t1);
+
+    float3 v_rel_t = (vb + cross(wb, rb)) - (va + cross(wa, ra));
+    float vt1 = dot(v_rel_t, t1);
+    float vt2 = dot(v_rel_t, t2);
+
+    float3 ra_x_t1 = cross(ra, t1);
+    float3 rb_x_t1 = cross(rb, t1);
+    float k_t1 = ima + imb
+        + dot(ra_x_t1, msl_world_inv_inertia_mul(qa, inv_ia, ra_x_t1))
+        + dot(rb_x_t1, msl_world_inv_inertia_mul(qb, inv_ib, rb_x_t1));
+
+    float3 ra_x_t2 = cross(ra, t2);
+    float3 rb_x_t2 = cross(rb, t2);
+    float k_t2 = ima + imb
+        + dot(ra_x_t2, msl_world_inv_inertia_mul(qa, inv_ia, ra_x_t2))
+        + dot(rb_x_t2, msl_world_inv_inertia_mul(qb, inv_ib, rb_x_t2));
+
+    float djt1 = (k_t1 > 1.0e-12f) ? (-vt1 / k_t1) : 0.0f;
+    float djt2 = (k_t2 > 1.0e-12f) ? (-vt2 / k_t2) : 0.0f;
+
+    float cand_t1 = c.jt1_accum + djt1;
+    float cand_t2 = c.jt2_accum + djt2;
+    float max_f = c.friction * c.jn_accum;
+    float mag_t = sqrt(cand_t1 * cand_t1 + cand_t2 * cand_t2);
+    if (mag_t > max_f && mag_t > 1.0e-12f) {
+        float scale = max_f / mag_t;
+        cand_t1 *= scale;
+        cand_t2 *= scale;
+    }
+
+    float apply_t1 = cand_t1 - c.jt1_accum;
+    float apply_t2 = cand_t2 - c.jt2_accum;
+    c.jt1_accum = cand_t1;
+    c.jt2_accum = cand_t2;
+
+    float3 jt_vec = t1 * apply_t1 + t2 * apply_t2;
+    va -= jt_vec * ima;
+    wa -= msl_world_inv_inertia_mul(qa, inv_ia, cross(ra, jt_vec));
+    vb += jt_vec * imb;
+    wb += msl_world_inv_inertia_mul(qb, inv_ib, cross(rb, jt_vec));
+
+    ba.vx = va.x;
+    ba.vy = va.y;
+    ba.vz = va.z;
+    ba.wx = wa.x;
+    ba.wy = wa.y;
+    ba.wz = wa.z;
+
+    bb.vx = vb.x;
+    bb.vy = vb.y;
+    bb.vz = vb.z;
+    bb.wx = wb.x;
+    bb.wy = wb.y;
+    bb.wz = wb.z;
+
+    rw_bodies[c.body_a] = ba;
+    rw_bodies[c.body_b] = bb;
+    rw_contacts[idx] = c;
+}
+
+kernel void floki_rigid_jacobi_contact(
+    device const RigidBodyState *in_bodies [[buffer(0)]],
+    device const RigidShape *in_shapes [[buffer(1)]],
+    device ContactConstraint *rw_contacts [[buffer(2)]],
+    device JacobiImpulseOut *out_impulses [[buffer(3)]],
+    constant RigidDispatchParams &params [[buffer(4)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= params.contact_count) return;
+    ContactConstraint c = rw_contacts[idx];
+    JacobiImpulseOut o;
+    o.lin_b_x = 0.0f;
+    o.lin_b_y = 0.0f;
+    o.lin_b_z = 0.0f;
+    o.jn_delta = 0.0f;
+    o.ang_b_x = 0.0f;
+    o.ang_b_y = 0.0f;
+    o.ang_b_z = 0.0f;
+    o.ang_a_x = 0.0f;
+    o.ang_a_y = 0.0f;
+    o.ang_a_z = 0.0f;
+    o.body_a = c.body_a;
+    o.body_b = c.body_b;
+
+    if (c.body_a >= params.body_count || c.body_b >= params.body_count) {
+        out_impulses[idx] = o;
+        return;
+    }
+
+    RigidBodyState ba = in_bodies[c.body_a];
+    RigidBodyState bb = in_bodies[c.body_b];
+    RigidShape sha = in_shapes[c.body_a];
+    RigidShape shb = in_shapes[c.body_b];
+    float ima = ((ba.flags & 5u) != 0u) ? 0.0f : ba.inv_mass;
+    float imb = ((bb.flags & 5u) != 0u) ? 0.0f : bb.inv_mass;
+    if (ima + imb <= 0.0f) {
+        out_impulses[idx] = o;
+        return;
+    }
+
+    float4 qa = float4(ba.qx, ba.qy, ba.qz, ba.qw);
+    float4 qb = float4(bb.qx, bb.qy, bb.qz, bb.qw);
+    float3 inv_ia = (ima > 0.0f) ? float3(sha.inv_ix, sha.inv_iy, sha.inv_iz) : float3(0.0f);
+    float3 inv_ib = (imb > 0.0f) ? float3(shb.inv_ix, shb.inv_iy, shb.inv_iz) : float3(0.0f);
+
+    float3 cp = float3(c.px, c.py, c.pz);
+    float3 ra = cp - float3(ba.px, ba.py, ba.pz);
+    float3 rb = cp - float3(bb.px, bb.py, bb.pz);
+    float3 n = float3(c.nx, c.ny, c.nz);
+
+    float3 va = float3(ba.vx, ba.vy, ba.vz);
+    float3 wa = float3(ba.wx, ba.wy, ba.wz);
+    float3 vb = float3(bb.vx, bb.vy, bb.vz);
+    float3 wb = float3(bb.wx, bb.wy, bb.wz);
+    float3 v_rel = (vb + cross(wb, rb)) - (va + cross(wa, ra));
+    float vn = dot(v_rel, n);
+
+    float3 ra_x_n = cross(ra, n);
+    float3 rb_x_n = cross(rb, n);
+    float k_n = ima + imb
+        + dot(ra_x_n, msl_world_inv_inertia_mul(qa, inv_ia, ra_x_n))
+        + dot(rb_x_n, msl_world_inv_inertia_mul(qb, inv_ib, rb_x_n));
+    if (k_n <= 1.0e-12f) {
+        out_impulses[idx] = o;
+        return;
+    }
+
+    float pen_err = max(c.depth - params.slop, 0.0f);
+    float bias = (params.baumgarte / max(params.dt, 1.0e-6f)) * pen_err;
+    float rest_bias = (vn < -0.5f) ? (-c.restitution * vn) : 0.0f;
+    float djn = 0.5f * ((-vn + max(bias, rest_bias)) / k_n);
+    float new_jn = max(c.jn_accum + djn, 0.0f);
+    float apply_jn = new_jn - c.jn_accum;
+    c.jn_accum = new_jn;
+
+    float3 j_vec = n * apply_jn;
+    float3 tau_b = cross(rb, j_vec);
+    float3 tau_a = -cross(ra, j_vec);
+
+    o.lin_b_x = j_vec.x;
+    o.lin_b_y = j_vec.y;
+    o.lin_b_z = j_vec.z;
+    o.jn_delta = apply_jn;
+    o.ang_b_x = tau_b.x;
+    o.ang_b_y = tau_b.y;
+    o.ang_b_z = tau_b.z;
+    o.ang_a_x = tau_a.x;
+    o.ang_a_y = tau_a.y;
+    o.ang_a_z = tau_a.z;
+
+    rw_contacts[idx] = c;
+    out_impulses[idx] = o;
+}
+"""

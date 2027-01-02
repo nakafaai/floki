@@ -1,6 +1,6 @@
 # Wheeled vehicles, aircraft flight dynamics, and Archimedes marine vessels
 
-`floki_vehicle` is a [Layer 4](../../docs/adr/0002-unified-game-cinema-companion.md) Pure Blood library with no host capabilities. Its procedural APIs integrate wheeled chassis, aircraft and vessels in double precision. They use `floki_core`, `floki_math`, `floki_rigid` and `floki_graph` for errors, geometry, rigid-body operations and world-partition poses.
+`floki_vehicle` is a [Layer 4](../../docs/adr/0002-unified-game-cinema-companion.md) Pure Blood library with no host capabilities. Its procedural APIs integrate wheeled chassis, aircraft and vessels in double precision. They use `floki_core`, `floki_math`, `floki_rigid` and `floki_graph` for errors, geometry, rigid-body inertia tensors (`floki_math.Mat3.transform` via `floki_rigid.world_inertia` and `floki_rigid.world_inv_inertia`) and world-partition poses.
 
 Callers supply the step duration, controls and environmental samples. The tests exercise 240 Hz stepping and longer flight and marine trajectories at 120 Hz. Tracked vehicles are outside this package’s scope. The [game driving controller](../game/interact.blood) uses its own bicycle model.
 
