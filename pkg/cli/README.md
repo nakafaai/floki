@@ -710,6 +710,8 @@ The [braking camera](showcase_physics_wheel.blood) tracks the contact on a dry t
 
 V01 to V08 put a sport sedan through launch, locked braking, reverse, coast, split friction, combined slip, banking and wheel lift. Each 240 Hz tick records six channels per wheel, horizontal travel and translational kinetic energy. The [four-wheel trials](../vehicle/README.md) describe the controls, event rules and packed feedback. The [recorder](torture_vehicle_record.blood) preserves the observations for replay.
 
+All 13 legacy module ceilings across [`pkg/graph`](../graph/README.md), [`pkg/netcode`](../netcode/README.md), [`pkg/rig`](../rig/README.md), [`pkg/terrain`](../terrain/README.md), [`pkg/vehicle`](../vehicle/README.md), and [`pkg/visibility`](../visibility/README.md) have been retired from [limits.blood](standards/limits.blood) after splitting into acyclic domain subfolders under the 800-line standard limit.
+
 ## Prepare and check a Studio rehearsal
 
 Run `./floki forge example beam` to print the calibration input and `./floki studio discover` to print a proposed discovery request. Follow the [Studio bridge guide](../../docs/roblox-bridge.md) for export, readback, review and rollback. Use `./floki studio verify-copies FIRST.json SECOND.json` to [compare two independently recorded places](../../docs/roblox-bridge.md#compare-two-independent-copies). All commands run offline. The bridge sends no requests and grants no publishing rights.
@@ -867,7 +869,7 @@ The two inputs route to channels 14 and 17 respectively. Each entry retains its 
 
 The current editorial policy has no tension-cue minimum. It checks authored cues, timing, physics inputs, rooms, poses and framing. There is no `--profile` flag; passing one exits 2.
 
-The built-in [calibration studio](../graph/graph.blood) command exits 1 because framing fails. It reports `framing_passed: false` and the timeline check passes with its one authored cue. Look under each shot's `framing` for the cause and failure time.
+The built-in [calibration studio](../graph/manifest.blood) command exits 1 because framing fails. It reports `framing_passed: false` and the timeline check passes with its one authored cue. Look under each shot's `framing` for the cause and failure time.
 
 Without `--expect`, the CLI measures files without checking their production identity. Omitted media gates are null.
 

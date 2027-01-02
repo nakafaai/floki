@@ -42,7 +42,7 @@ For focal length `f` and axial focus distance `s` in the same units, the focused
 
 ## Actors and speakers
 
-Resolve an [`ActorTarget`](speakers.blood) against the actual rig poses. The default joint is the head, index 5. Joint indices are defined by the [rig](../rig/rig.blood). The lookup checks the actor ID, joint index, finite translation and pose tick. A missing or duplicate target is an error.
+Resolve an [`ActorTarget`](speakers.blood) against the actual rig poses. The default joint is the head, index 5. Joint indices are defined by the [rig](../rig/pose.blood). The lookup checks the actor ID, joint index, finite translation and pose tick. A missing or duplicate target is an error.
 
 Pass empty timing only when all poses are current. A pose stores its tick, so the camera needs explicit times to distinguish samples within a tick. For held animation, supply one `PoseTiming` per pose in the order of the pose array, with its absolute sample time. A hold cannot cross a cut or come from the future. Leave the default zero velocity on held poses. The camera rejects nonzero velocity on any pose sampled before the exposure. For continuous motion at the exposure time, supply the selected joint's world velocity in metres per second.
 

@@ -1,0 +1,268 @@
+/// Authoritative server state stepping and client-side prediction/reconciliation.
+namespace floki_netcode
+
+pub const MAX_PENDING_INPUTS: u64 = 256
+
+/// Server-acknowledged authoritative player pose paired with the last input sequence processed.
+@derive(Eq, std.Json)
+pub struct AckedPlayerState {
+    pub server_tick: u64
+    pub last_processed_input_seq: u32
+    pub state: PlayerKinematics
+}
+
+/// Summary of one client reconciliation pass against an authoritative server state.
+@derive(Copy, Eq, std.Json)
+pub struct ReconcileReport {
+    pub corrected: bool
+    pub error_m: f64
+    pub replayed_inputs: u64
+    pub acked_seq: u32
+}
+
+priv struct ServerPlayerSlot {
+    priv player_id: u64
+    priv state: PlayerKinematics
+    priv last_processed_seq: u32 = 0
+    priv pending_inputs: Vec<PlayerMoveInput> = []
+    priv pending_impulse: floki_math.Vec3 = floki_math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv has_impulse: bool = false
+}
+
+/// Authoritative server stepping connected players deterministically, applying
+/// server-only impulses/knockbacks, and emitting acknowledged states.
+pub struct AuthoritativeServer {
+    priv cfg: KinematicsConfig
+    priv obstacles: Vec<floki_math.Aabb>
+    priv tick: u64 = 0
+    priv players: Map<u64, ServerPlayerSlot> = Map.new()
+}
+
+pub fn AuthoritativeServer.new(
+    config: KinematicsConfig, move obstacles: Vec<floki_math.Aabb>,
+) -> AuthoritativeServer fails { floki_core.FlokiError } {
+    config.validate()?
+    AuthoritativeServer { cfg: config.clone(), obstacles: move obstacles }
+}
+
+pub fn AuthoritativeServer.tick(s: AuthoritativeServer) -> u64 { s.tick }
+pub fn AuthoritativeServer.config(s: AuthoritativeServer) -> KinematicsConfig { s.cfg.clone() }
+pub fn AuthoritativeServer.obstacles(s: AuthoritativeServer) -> [floki_math.Aabb] { s.obstacles.view_of() }
+
+pub fn AuthoritativeServer.add_player(
+    mut s: AuthoritativeServer, player_id: u64, initial: PlayerKinematics,
+) -> () fails { floki_core.FlokiError } {
+    validate_kinematics(initial)?
+    if s.players.contains(player_id) {
+        fail .Invalid { field: "server.duplicate_player" }
+    }
+    s.players.insert(player_id, ServerPlayerSlot { player_id, state: initial.clone() })
+}
+
+pub fn AuthoritativeServer.player_state(s: AuthoritativeServer, player_id: u64) -> Option<PlayerKinematics> {
+    match s.players.get_view(player_id) {
+        .Some(slot) => .Some(slot.state.clone()),
+        .None => .None,
+    }
+}
+
+/// Queue an authoritative server-side velocity impulse (e.g., knockback or explosion)
+/// to be applied on the next server tick.
+pub fn AuthoritativeServer.apply_knockback(
+    mut s: AuthoritativeServer, player_id: u64, impulse: floki_math.Vec3,
+) -> () fails { floki_core.FlokiError } {
+    if !impulse.is_finite() { fail .Invalid { field: "server.impulse" } }
+    let .Some(slot) = s.players.remove(player_id) else {
+        fail .Invalid { field: "server.unknown_player" }
+    }
+    slot.pending_impulse = slot.pending_impulse.add(impulse)
+    slot.has_impulse = true
+    s.players.insert(player_id, move slot)
+}
+
+/// Enqueue a client movement command. Stale or duplicate sequence numbers are ignored.
+pub fn AuthoritativeServer.submit_input(
+    mut s: AuthoritativeServer, player_id: u64, input: PlayerMoveInput,
+) -> bool fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(input.move_x) || !std.f64.is_finite(input.move_z) ||
+        !std.f64.is_finite(input.yaw_rad) {
+        fail .Invalid { field: "server.input" }
+    }
+    let .Some(slot) = s.players.remove(player_id) else {
+        fail .Invalid { field: "server.unknown_player" }
+    }
+    if input.seq == 0 || input.seq <= slot.last_processed_seq {
+        s.players.insert(player_id, move slot)
+        return false
+    }
+    for queued in slot.pending_inputs {
+        if queued.seq == input.seq {
+            s.players.insert(player_id, move slot)
+            return false
+        }
+    }
+    if slot.pending_inputs.len() >= MAX_PENDING_INPUTS {
+        s.players.insert(player_id, move slot)
+        fail .OutOfRange
+    }
+    slot.pending_inputs.push(input)
+    slot.pending_inputs.sort_by { a, b => a.seq.cmp(b.seq) }
+    s.players.insert(player_id, move slot)
+    true
+}
+
+/// Advance the authoritative simulation by one fixed tick for all connected players.
+pub fn AuthoritativeServer.step_tick(
+    mut s: AuthoritativeServer,
+) -> Vec<(u64, AckedPlayerState)> fails { floki_core.FlokiError } {
+    let next_tick = s.tick.checked_add(1) catch { _ => fail .OutOfRange }
+    let next_players = Map.new<u64, ServerPlayerSlot>()
+    let ids = Vec.with_capacity<u64>(s.players.len())
+    for id in s.players.keys_view() {
+        ids.push(id)
+    }
+    ids.sort()
+    let acks = Vec.with_capacity<(u64, AckedPlayerState)>(ids.len())
+    for id in ids {
+        let .Some(slot) = s.players.lookup(id) else { fail .OutOfRange }
+        if slot.has_impulse {
+            slot.state.vel = slot.state.vel.add(slot.pending_impulse)
+            if slot.pending_impulse.y > 0.0 {
+                slot.state.grounded = false
+            }
+            slot.pending_impulse = floki_math.vec3(0.0, 0.0, 0.0)
+            slot.has_impulse = false
+        }
+        let cmd = if !slot.pending_inputs.is_empty() {
+            let first = slot.pending_inputs[0]
+            let rest = Vec.with_capacity<PlayerMoveInput>(slot.pending_inputs.len() - 1)
+            for i in 1u64..slot.pending_inputs.len() {
+                rest.push(slot.pending_inputs[i])
+            }
+            slot.pending_inputs = move rest
+            slot.last_processed_seq = first.seq
+            first
+        } else {
+            PlayerMoveInput { seq: slot.last_processed_seq, yaw_rad: slot.state.yaw_rad }
+        }
+        slot.state = step_player_kinematics(slot.state, cmd, s.cfg, s.obstacles.view_of())?
+        let ack = AckedPlayerState {
+            server_tick: next_tick,
+            last_processed_input_seq: slot.last_processed_seq,
+            state: slot.state.clone(),
+        }
+        acks.push((id, ack))
+        next_players.insert(id, move slot)
+    }
+    s.players = move next_players
+    s.tick = next_tick
+    acks
+}
+
+/// Client-side predictor retaining unacknowledged input history and performing
+/// exact deterministic rewind-and-replay reconciliation on server correction.
+pub struct PredictiveClient {
+    priv player_id: u64
+    priv cfg: KinematicsConfig
+    priv state: PlayerKinematics
+    priv next_seq: u32 = 1
+    priv last_acked_seq: u32 = 0
+    priv last_server_tick: Option<u64> = .None
+    priv acknowledged_state: PlayerKinematics
+    priv pending: Vec<(PlayerMoveInput, PlayerKinematics)> = []
+    priv reconcile_count: u64 = 0
+    priv last_prediction_error_m: f64 = 0.0
+}
+
+pub fn PredictiveClient.new(
+    player_id: u64, config: KinematicsConfig, initial: PlayerKinematics,
+) -> PredictiveClient fails { floki_core.FlokiError } {
+    config.validate()?
+    validate_kinematics(initial)?
+    PredictiveClient {
+        player_id, cfg: config.clone(), state: initial.clone(), acknowledged_state: initial.clone(),
+    }
+}
+
+pub fn PredictiveClient.player_id(c: PredictiveClient) -> u64 { c.player_id }
+pub fn PredictiveClient.state(c: PredictiveClient) -> PlayerKinematics { c.state.clone() }
+pub fn PredictiveClient.pending_count(c: PredictiveClient) -> u64 { c.pending.len() }
+pub fn PredictiveClient.reconcile_count(c: PredictiveClient) -> u64 { c.reconcile_count }
+pub fn PredictiveClient.last_prediction_error_m(c: PredictiveClient) -> f64 { c.last_prediction_error_m }
+
+/// Predict one local input tick immediately (stamping the next monotonic sequence
+/// number) and buffer the command for reconciliation.
+pub fn PredictiveClient.predict_input(
+    mut c: PredictiveClient,
+    input: PlayerMoveInput,
+    obstacles: [floki_math.Aabb],
+) -> PlayerMoveInput fails { floki_core.FlokiError } {
+    if c.pending.len() >= MAX_PENDING_INPUTS {
+        fail .OutOfRange
+    }
+    let next_seq = c.next_seq.checked_add(1) catch { _ => fail .OutOfRange }
+    let cmd = PlayerMoveInput {
+        seq: c.next_seq,
+        move_x: input.move_x,
+        move_z: input.move_z,
+        yaw_rad: input.yaw_rad,
+        jump: input.jump,
+        sprint: input.sprint,
+    }
+    c.state = step_player_kinematics(c.state, cmd, c.cfg, obstacles)?
+    c.next_seq = next_seq
+    c.pending.push((cmd, c.state.clone()))
+    cmd
+}
+
+/// Reconcile local prediction against an authoritative `AckedPlayerState`:
+/// drops inputs `<= last_processed_input_seq` and, whenever server state disagrees
+/// with the recorded prediction at that sequence, rewinds to server state and
+/// deterministically replays every remaining unacked command.
+pub fn PredictiveClient.reconcile(
+    mut c: PredictiveClient,
+    ack: AckedPlayerState,
+    obstacles: [floki_math.Aabb],
+) -> ReconcileReport fails { floki_core.FlokiError } {
+    let seq = ack.last_processed_input_seq
+    let stale = match c.last_server_tick {
+        .Some(tick) => ack.server_tick <= tick,
+        .None => false,
+    }
+    if stale || seq < c.last_acked_seq {
+        return ReconcileReport {
+            corrected: false, error_m: 0.0, replayed_inputs: 0, acked_seq: c.last_acked_seq,
+        }
+    }
+    if seq >= c.next_seq { fail .OutOfRange }
+    validate_kinematics(ack.state)?
+
+    // An idle tick can update the same sequence while newer predictions are pending.
+    let predicted = c.acknowledged_state.clone()
+    let remaining: Vec<(PlayerMoveInput, PlayerKinematics)> = []
+    for entry in c.pending {
+        if entry.0.seq == seq {
+            predicted = entry.1.clone()
+        } else if entry.0.seq > seq {
+            remaining.push(entry.clone())
+        }
+    }
+    let error_m = predicted.pos.sub(ack.state.pos).length()
+    let corrected = predicted != ack.state
+    let replayed_inputs = if corrected { remaining.len() } else { 0 }
+    if corrected {
+        let state = ack.state.clone()
+        for entry in mut remaining {
+            state = step_player_kinematics(state, entry.0, c.cfg, obstacles)?
+            entry.1 = state.clone()
+        }
+        c.state = move state
+        c.reconcile_count += 1
+    }
+    c.last_acked_seq = seq
+    c.last_server_tick = .Some(ack.server_tick)
+    c.acknowledged_state = ack.state.clone()
+    c.last_prediction_error_m = error_m
+    c.pending = move remaining
+    ReconcileReport { corrected, error_m, replayed_inputs, acked_seq: seq }
+}

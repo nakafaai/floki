@@ -1,0 +1,458 @@
+/// AAA character locomotion and IK primitives for `floki_rig`:
+/// - Motion Matching with normalized pose/trajectory features, continuation bias,
+///   and two-level AABB accelerated nearest-neighbor search.
+/// - Critically damped spring-damper inertialization with exact C1 continuity at cuts.
+/// - 1D and 2D Delaunay-triangulated barycentric blend spaces (`Quat.slerp` and `DualQuat.blend`).
+/// - FABRIK multi-bone IK with pole-vector / hinge / angular constraints and
+///   hysteresis foot-locking with continuous contact weight blending.
+namespace floki_rig
+
+pub const MOTION_FEATURE_DIM: u64 = 29
+
+priv const SMALL_BOX_STRIDE: u64 = 16
+priv const LARGE_BOX_STRIDE: u64 = 64
+
+priv fn canon_f64_bits(x: f64) -> u64 {
+    let v = if x == 0.0 { 0.0 } else { x }
+    std.f64.to_bits(v)
+}
+
+priv fn canon_quat(q: floki_math.Quat) -> floki_math.Quat fails { floki_core.FlokiError } {
+    let u = q.normalized()?
+    if u.w < 0.0 || (u.w == 0.0 && (u.x < 0.0 || (u.x == 0.0 && (u.y < 0.0 || (u.y == 0.0 && u.z < 0.0))))) {
+        return floki_math.Quat { x: -u.x, y: -u.y, z: -u.z, w: -u.w }
+    }
+    u
+}
+
+/// Canonical bit-exact BLAKE3 digest of a skeletal joint pose array.
+pub fn pose_blake3(joints: [JointPose]) -> [u8; 32] fails { floki_core.FlokiError } {
+    let buf = std.bytes.Bytes.with_capacity(8 + joints.len() * 60)
+    buf.push_u64_le(joints.len())
+    for j in joints {
+        if !j.translation.is_finite() { fail .Invalid { field: "pose.translation" } }
+        let q = canon_quat(j.rotation)?
+        buf.push_u32_le(j.joint)
+        buf.push_u64_le(canon_f64_bits(j.translation.x))
+        buf.push_u64_le(canon_f64_bits(j.translation.y))
+        buf.push_u64_le(canon_f64_bits(j.translation.z))
+        buf.push_u64_le(canon_f64_bits(q.x))
+        buf.push_u64_le(canon_f64_bits(q.y))
+        buf.push_u64_le(canon_f64_bits(q.z))
+        buf.push_u64_le(canon_f64_bits(q.w))
+    }
+    std.hash.blake3(buf.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 1. Motion Matching + AABB Accelerated Nearest-Neighbor Search
+// ---------------------------------------------------------------------------
+
+/// Character-space locomotion and pose feature vector at a single frame.
+@derive(Eq)
+pub struct MotionFeature {
+    pub root_velocity: floki_math.Vec3
+    pub future_pos_02: floki_math.Vec2
+    pub future_pos_04: floki_math.Vec2
+    pub future_pos_06: floki_math.Vec2
+    pub future_dir_02: floki_math.Vec2
+    pub future_dir_04: floki_math.Vec2
+    pub future_dir_06: floki_math.Vec2
+    pub left_foot_pos: floki_math.Vec3
+    pub right_foot_pos: floki_math.Vec3
+    pub left_foot_vel: floki_math.Vec3
+    pub right_foot_vel: floki_math.Vec3
+    pub left_foot_contact: bool
+    pub right_foot_contact: bool
+}
+
+/// Non-negative Euclidean cost weights per feature group.
+@derive(Copy, Eq)
+pub struct MotionFeatureWeights {
+    pub root_velocity: f64 = 1.5
+    pub future_position: f64 = 2.0
+    pub future_direction: f64 = 1.75
+    pub foot_position: f64 = 1.25
+    pub foot_velocity: f64 = 1.0
+    pub foot_contact: f64 = 1.0
+}
+
+pub struct MotionFrame {
+    pub clip_id: u32
+    pub frame_index: u32
+    pub time_s: f64
+    pub joints: Vec<JointPose>
+    pub feature: MotionFeature
+}
+
+pub struct MotionClip {
+    pub clip_id: u32
+    pub name: str
+    pub frames: Vec<MotionFrame>
+}
+
+@derive(Eq)
+pub struct MotionQuery {
+    pub feature: MotionFeature
+    pub current_clip: Option<u32> = .None
+    pub current_frame: Option<u32> = .None
+    pub continuation_bias: f64 = 0.25
+}
+
+@derive(Copy, Eq)
+pub struct MotionMatch {
+    pub database_index: u64
+    pub clip_id: u32
+    pub frame_index: u32
+    pub cost: f64
+    pub continued: bool
+    pub boxes_pruned: u64
+}
+
+priv struct FeatureBox {
+    priv start: u64
+    priv end: u64
+    priv min_bounds: [f64; 29]
+    priv max_bounds: [f64; 29]
+}
+
+/// Normalized motion matching database with two-level AABB search acceleration.
+pub struct MotionDatabase {
+    priv joint_count: u64
+    priv frames: Vec<MotionFrame>
+    priv features: Vec<[f64; 29]>
+    priv means: [f64; 29]
+    priv scales: [f64; 29]
+    priv small_boxes: Vec<FeatureBox>
+    priv large_boxes: Vec<FeatureBox>
+    priv clip_frame_index: Map<u64, u64>
+    priv next_frame_index: Vec<Option<u64>>
+}
+
+priv fn pack_clip_frame(clip_id: u32, frame_index: u32) -> u64 {
+    (clip_id.to_u64() << 32u64) | frame_index.to_u64()
+}
+
+priv fn valid_vec2(v: floki_math.Vec2) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y)
+}
+
+priv fn validate_feature(f: MotionFeature) -> () fails { floki_core.FlokiError } {
+    if !f.root_velocity.is_finite() || !valid_vec2(f.future_pos_02) ||
+        !valid_vec2(f.future_pos_04) || !valid_vec2(f.future_pos_06) ||
+        !valid_vec2(f.future_dir_02) || !valid_vec2(f.future_dir_04) ||
+        !valid_vec2(f.future_dir_06) || !f.left_foot_pos.is_finite() ||
+        !f.right_foot_pos.is_finite() || !f.left_foot_vel.is_finite() ||
+        !f.right_foot_vel.is_finite() {
+        fail .Invalid { field: "motion.feature" }
+    }
+}
+
+priv fn feature_to_raw(f: MotionFeature) -> [f64; 29] {
+    [
+        f.root_velocity.x, f.root_velocity.y, f.root_velocity.z,
+        f.future_pos_02.x, f.future_pos_02.y,
+        f.future_pos_04.x, f.future_pos_04.y,
+        f.future_pos_06.x, f.future_pos_06.y,
+        f.future_dir_02.x, f.future_dir_02.y,
+        f.future_dir_04.x, f.future_dir_04.y,
+        f.future_dir_06.x, f.future_dir_06.y,
+        f.left_foot_pos.x, f.left_foot_pos.y, f.left_foot_pos.z,
+        f.right_foot_pos.x, f.right_foot_pos.y, f.right_foot_pos.z,
+        f.left_foot_vel.x, f.left_foot_vel.y, f.left_foot_vel.z,
+        f.right_foot_vel.x, f.right_foot_vel.y, f.right_foot_vel.z,
+        if f.left_foot_contact { 1.0 } else { 0.0 },
+        if f.right_foot_contact { 1.0 } else { 0.0 },
+    ]
+}
+
+priv fn weight_array(w: MotionFeatureWeights) -> [f64; 29] fails { floki_core.FlokiError } {
+    let vals: [f64; 6] = [
+        w.root_velocity, w.future_position, w.future_direction,
+        w.foot_position, w.foot_velocity, w.foot_contact,
+    ]
+    for v in vals {
+        if !std.f64.is_finite(v) || v < 0.0 {
+            fail .Invalid { field: "motion.weights" }
+        }
+    }
+    [
+        w.root_velocity, w.root_velocity, w.root_velocity,
+        w.future_position, w.future_position,
+        w.future_position, w.future_position,
+        w.future_position, w.future_position,
+        w.future_direction, w.future_direction,
+        w.future_direction, w.future_direction,
+        w.future_direction, w.future_direction,
+        w.foot_position, w.foot_position, w.foot_position,
+        w.foot_position, w.foot_position, w.foot_position,
+        w.foot_velocity, w.foot_velocity, w.foot_velocity,
+        w.foot_velocity, w.foot_velocity, w.foot_velocity,
+        w.foot_contact, w.foot_contact,
+    ]
+}
+
+priv fn build_feature_boxes(features: [[f64; 29]], stride: u64) -> Vec<FeatureBox> {
+    let n = features.len()
+    let count = (n + stride - 1) / stride
+    let boxes = Vec.with_capacity<FeatureBox>(count)
+    let start: u64 = 0
+    while start < n {
+        let end = std.num.min(start + stride, n)
+        let min_b = features[start]
+        let max_b = features[start]
+        for i in (start + 1)..end {
+            let f = features[i]
+            for d in 0u64..MOTION_FEATURE_DIM {
+                min_b[d] = std.f64.min(min_b[d], f[d])
+                max_b[d] = std.f64.max(max_b[d], f[d])
+            }
+        }
+        boxes.push(FeatureBox { start, end, min_bounds: min_b, max_bounds: max_b })
+        start = end
+    }
+    boxes
+}
+
+priv fn feature_dist_sq(a: [f64; 29], b: [f64; 29]) -> f64 {
+    let sum: f64 = 0.0
+    for d in 0u64..MOTION_FEATURE_DIM {
+        let diff = a[d] - b[d]
+        sum += diff * diff
+    }
+    sum
+}
+
+priv fn box_min_dist_sq(q: [f64; 29], box: FeatureBox) -> f64 {
+    let sum: f64 = 0.0
+    for d in 0u64..MOTION_FEATURE_DIM {
+        let c = std.f64.clamp(q[d], box.min_bounds[d], box.max_bounds[d])
+        let diff = q[d] - c
+        sum += diff * diff
+    }
+    sum
+}
+
+priv fn box_contains(box: FeatureBox, target: Option<u64>) -> bool {
+    if target is .Some(idx) {
+        return idx >= box.start && idx < box.end
+    }
+    false
+}
+
+priv fn validate_joint_layout(joints: [JointPose], mut layout: Vec<u32>) -> () fails { floki_core.FlokiError } {
+    if joints.is_empty() {
+        fail .Invalid { field: "motion.joints" }
+    }
+    // Validate uniqueness once. Every subsequent pose must use those same slots.
+    if layout.is_empty() {
+        let seen = Set.new<u32>()
+        for j in joints {
+            if !seen.insert(j.joint) { fail .Invalid { field: "motion.duplicate_joint" } }
+            layout.push(j.joint)
+        }
+    }
+    if joints.len() != layout.len() { fail .Invalid { field: "motion.joints" } }
+    for i in 0u64..joints.len() {
+        let j = joints[i]
+        if j.joint != layout[i] { fail .Invalid { field: "motion.joint_order" } }
+        if !j.translation.is_finite() || !j.rotation.is_finite() {
+            fail .Invalid { field: "motion.joint" }
+        }
+        let _ = j.rotation.normalized()?
+    }
+}
+
+pub fn MotionDatabase.build(clips: [MotionClip], weights: MotionFeatureWeights)
+    -> MotionDatabase fails { floki_core.FlokiError } {
+    let w_arr = weight_array(weights)?
+    if clips.is_empty() { fail .Invalid { field: "motion.empty_database" } }
+    let frames = Vec.new<MotionFrame>()
+    let raw_list = Vec.new<[f64; 29]>()
+    let clip_frame_index = Map.new<u64, u64>()
+    let layout = Vec.new<u32>()
+
+    for clip in clips {
+        for frame in clip.frames {
+            if frame.clip_id != clip.clip_id || !std.f64.is_finite(frame.time_s) || frame.time_s < 0.0 {
+                fail .Invalid { field: "motion.frame" }
+            }
+            validate_joint_layout(frame.joints, mut layout)?
+            validate_feature(frame.feature)?
+            let key = pack_clip_frame(frame.clip_id, frame.frame_index)
+            if clip_frame_index.contains(key) { fail .Invalid { field: "motion.duplicate_frame" } }
+            let idx = frames.len()
+            clip_frame_index.insert(key, idx)
+            raw_list.push(feature_to_raw(frame.feature))
+            frames.push(frame.clone())
+        }
+    }
+    if frames.is_empty() { fail .Invalid { field: "motion.empty_database" } }
+
+    let n = frames.len()
+    let nf = n.to_f64()
+    let means: [f64; 29] = [0.0; 29]
+    for raw in raw_list {
+        for d in 0u64..MOTION_FEATURE_DIM { means[d] += raw[d] }
+    }
+    for d in 0u64..MOTION_FEATURE_DIM { means[d] /= nf }
+
+    let vars: [f64; 29] = [0.0; 29]
+    for raw in raw_list {
+        for d in 0u64..MOTION_FEATURE_DIM {
+            let diff = raw[d] - means[d]
+            vars[d] += diff * diff
+        }
+    }
+
+    let scales: [f64; 29] = [0.0; 29]
+    for d in 0u64..MOTION_FEATURE_DIM {
+        let stddev = std.f64.sqrt(vars[d] / nf)
+        let denom = if stddev < 1e-4 { 1.0 } else { stddev }
+        scales[d] = std.f64.sqrt(w_arr[d]) / denom
+    }
+
+    let features = Vec.with_capacity<[f64; 29]>(n)
+    for raw in raw_list {
+        let norm: [f64; 29] = [0.0; 29]
+        for d in 0u64..MOTION_FEATURE_DIM {
+            norm[d] = (raw[d] - means[d]) * scales[d]
+        }
+        features.push(norm)
+    }
+
+    let next_frame_index = Vec.with_capacity<Option<u64>>(n)
+    for frame in frames {
+        if frame.frame_index < std.u32.MAX {
+            let next_key = pack_clip_frame(frame.clip_id, frame.frame_index + 1)
+            next_frame_index.push(clip_frame_index.get_cloned(next_key))
+        } else {
+            next_frame_index.push(.None)
+        }
+    }
+
+    let small_boxes = build_feature_boxes(features.view_of(), SMALL_BOX_STRIDE)
+    let large_boxes = build_feature_boxes(features.view_of(), LARGE_BOX_STRIDE)
+    MotionDatabase {
+        joint_count: layout.len(), frames, features, means, scales, small_boxes, large_boxes,
+        clip_frame_index, next_frame_index,
+    }
+}
+
+pub fn MotionDatabase.len(db: MotionDatabase) -> u64 { db.frames.len() }
+
+pub fn MotionDatabase.frame_view(db: MotionDatabase, index: u64) -> Option<view MotionFrame> {
+    db.frames.get_view(index)
+}
+
+priv fn normalize_query(db: MotionDatabase, feature: MotionFeature) -> [f64; 29] fails { floki_core.FlokiError } {
+    validate_feature(feature)?
+    let raw = feature_to_raw(feature)
+    let out: [f64; 29] = [0.0; 29]
+    for d in 0u64..MOTION_FEATURE_DIM {
+        out[d] = (raw[d] - db.means[d]) * db.scales[d]
+    }
+    out
+}
+
+priv fn resolve_continuation(db: MotionDatabase, query: MotionQuery) -> Option<u64> {
+    let .Some(clip_id) = query.current_clip else { return .None }
+    let .Some(frame_index) = query.current_frame else { return .None }
+    let .Some(cur_idx) = db.clip_frame_index.get_cloned(pack_clip_frame(clip_id, frame_index)) else {
+        return .None
+    }
+    if db.next_frame_index[cur_idx] is .Some(next_idx) {
+        return .Some(next_idx)
+    }
+    .Some(cur_idx)
+}
+
+/// Exact accelerated nearest-neighbor query with two-level AABB pruning and
+/// continuation bias to avoid unnecessary frame cuts.
+pub fn MotionDatabase.search_best_frame(db: MotionDatabase, query: MotionQuery)
+    -> MotionMatch fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(query.continuation_bias) || query.continuation_bias < 0.0 {
+        fail .Invalid { field: "motion.continuation_bias" }
+    }
+    let q = normalize_query(db, query.feature)?
+    let cont = resolve_continuation(db, query)
+    let penalty = if cont.is_some() { query.continuation_bias } else { 0.0 }
+
+    let best_idx: u64 = 0
+    let best_cost = std.f64.INFINITY
+    if cont is .Some(c_idx) {
+        best_idx = c_idx
+        best_cost = feature_dist_sq(q, db.features[c_idx])
+    }
+
+    let pruned: u64 = 0
+    let small_per_large = LARGE_BOX_STRIDE / SMALL_BOX_STRIDE
+    for li in 0u64..db.large_boxes.len() {
+        let lbox = db.large_boxes[li]
+        let l_has_cont = box_contains(lbox, cont)
+        let l_lower = box_min_dist_sq(q, lbox) + (if l_has_cont { 0.0 } else { penalty })
+        if l_lower > best_cost {
+            pruned += 1
+            continue
+        }
+        let s_start = li * small_per_large
+        let s_end = std.num.min(s_start + small_per_large, db.small_boxes.len())
+        for si in s_start..s_end {
+            let sbox = db.small_boxes[si]
+            let s_has_cont = box_contains(sbox, cont)
+            let s_lower = box_min_dist_sq(q, sbox) + (if s_has_cont { 0.0 } else { penalty })
+            if s_lower > best_cost {
+                pruned += 1
+                continue
+            }
+            for i in sbox.start..sbox.end {
+                let is_cont = cont == .Some(i)
+                let c = feature_dist_sq(q, db.features[i]) + (if is_cont { 0.0 } else { penalty })
+                if c < best_cost || (c == best_cost && i < best_idx) {
+                    best_cost = c
+                    best_idx = i
+                }
+            }
+        }
+    }
+
+    let chosen = db.frames[best_idx]
+    MotionMatch {
+        database_index: best_idx,
+        clip_id: chosen.clip_id,
+        frame_index: chosen.frame_index,
+        cost: best_cost,
+        continued: cont == .Some(best_idx),
+        boxes_pruned: pruned,
+    }
+}
+
+/// Brute-force linear reference scan used to verify AABB search exactness.
+pub fn MotionDatabase.search_linear(db: MotionDatabase, query: MotionQuery)
+    -> MotionMatch fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(query.continuation_bias) || query.continuation_bias < 0.0 {
+        fail .Invalid { field: "motion.continuation_bias" }
+    }
+    let q = normalize_query(db, query.feature)?
+    let cont = resolve_continuation(db, query)
+    let penalty = if cont.is_some() { query.continuation_bias } else { 0.0 }
+    let best_idx: u64 = 0
+    let best_cost = std.f64.INFINITY
+    for i in 0u64..db.features.len() {
+        let is_cont = cont == .Some(i)
+        let c = feature_dist_sq(q, db.features[i]) + (if is_cont { 0.0 } else { penalty })
+        if c < best_cost || (c == best_cost && i < best_idx) {
+            best_cost = c
+            best_idx = i
+        }
+    }
+    let chosen = db.frames[best_idx]
+    MotionMatch {
+        database_index: best_idx,
+        clip_id: chosen.clip_id,
+        frame_index: chosen.frame_index,
+        cost: best_cost,
+        continued: cont == .Some(best_idx),
+        boxes_pruned: 0,
+    }
+}

@@ -1,0 +1,295 @@
+/// Atomic deferred world command staging, hierarchy validation, and deterministic flush.
+namespace floki_graph
+
+/// Deferred deterministic structural and transform commands applied sorted by `StableId`.
+@derive(Eq)
+pub enum WorldCommand {
+    Spawn { spec: EntitySpec },
+    Despawn { stable_id: floki_core.StableId },
+    Reparent { child_id: floki_core.StableId, parent_id: Option<floki_core.StableId> },
+    UpdateTransform { stable_id: floki_core.StableId, local: TransformMm },
+}
+
+/// Reusable deferred command queue flushed deterministically in `StableId` order.
+pub struct WorldCommandBuffer {
+    priv commands: Vec<WorldCommand> = []
+}
+
+pub fn WorldCommandBuffer.new() -> WorldCommandBuffer { WorldCommandBuffer {} }
+pub fn WorldCommandBuffer.len(buf: WorldCommandBuffer) -> u64 { buf.commands.len() }
+pub fn WorldCommandBuffer.is_empty(buf: WorldCommandBuffer) -> bool { buf.commands.is_empty() }
+pub fn WorldCommandBuffer.clear(mut buf: WorldCommandBuffer) -> () { buf.commands.clear() }
+
+pub fn WorldCommandBuffer.push(mut buf: WorldCommandBuffer, move cmd: WorldCommand) -> () {
+    buf.commands.push(move cmd)
+}
+
+pub fn WorldCommandBuffer.spawn(mut buf: WorldCommandBuffer, spec: EntitySpec) -> () {
+    buf.commands.push(.Spawn { spec: spec.clone() })
+}
+
+pub fn WorldCommandBuffer.despawn(mut buf: WorldCommandBuffer, stable_id: floki_core.StableId) -> () {
+    buf.commands.push(.Despawn { stable_id })
+}
+
+pub fn WorldCommandBuffer.reparent(
+    mut buf: WorldCommandBuffer, child_id: floki_core.StableId, parent_id: Option<floki_core.StableId>,
+) -> () {
+    buf.commands.push(.Reparent { child_id, parent_id })
+}
+
+pub fn WorldCommandBuffer.update_transform(
+    mut buf: WorldCommandBuffer, stable_id: floki_core.StableId, local: TransformMm,
+) -> () {
+    buf.commands.push(.UpdateTransform { stable_id, local: local.clone() })
+}
+
+@derive(Copy, Eq)
+priv struct IndexedCommand {
+    priv phase: u8
+    priv primary: floki_core.StableId
+    priv secondary: floki_core.StableId
+    priv index: u64
+}
+
+priv fn command_key(cmd: WorldCommand, index: u64) -> IndexedCommand {
+    let zero = floki_core.StableId { hi: 0, lo: 0 }
+    match cmd {
+        .Despawn { stable_id } => IndexedCommand { phase: 0, primary: stable_id, secondary: zero, index },
+        .Spawn { spec } => IndexedCommand { phase: 1, primary: spec.stable_id, secondary: zero, index },
+        .Reparent { child_id, parent_id } => {
+            IndexedCommand { phase: 2, primary: child_id, secondary: parent_id ?? zero, index }
+        },
+        .UpdateTransform { stable_id, .. } => IndexedCommand { phase: 3, primary: stable_id, secondary: zero, index },
+    }
+}
+
+priv fn cmp_indexed_command(a: IndexedCommand, b: IndexedCommand) -> Ordering {
+    if a.phase != b.phase { return a.phase.cmp(b.phase) }
+    let c1 = a.primary.cmp(b.primary)
+    if c1 != .Equal { return c1 }
+    let c2 = a.secondary.cmp(b.secondary)
+    if c2 != .Equal { return c2 }
+    a.index.cmp(b.index)
+}
+
+// Overlay only the changed bindings. A removed stable ID has no old links or
+// components, even if a replacement with that ID is spawned in this batch.
+priv struct CommandHierarchy {
+    priv removed: Set<floki_core.StableId> = Set.new()
+    priv parents: Map<floki_core.StableId, Option<floki_core.StableId>> = Map.new()
+    priv locals: Map<floki_core.StableId, TransformMm> = Map.new()
+}
+
+priv fn command_parent(w: WorldEcs, plan: CommandHierarchy, id: floki_core.StableId)
+    -> Option<floki_core.StableId> {
+    if plan.parents.lookup(id) is .Some(parent) { return parent }
+    if plan.removed.contains(id) { return .None }
+    let entity = w.entity_by_stable(id)?
+    let parent = w.rel.parent_of(entity)?
+    let stable = w.stable_id_of(parent)?
+    if plan.removed.contains(stable) { return .None }
+    .Some(stable)
+}
+
+priv fn command_local(w: WorldEcs, plan: CommandHierarchy, id: floki_core.StableId) -> Option<TransformMm> {
+    if plan.locals.get_view(id) is .Some(local) { return .Some(local.to_owned()) }
+    if plan.removed.contains(id) { return .None }
+    w.local_transform(w.entity_by_stable(id)?)
+}
+
+// A pending entry is on the current ancestry path. A completed entry carries
+// the same exact affine map used by propagation, including through groups.
+priv struct CommandWalk {
+    priv path: Vec<floki_core.StableId> = []
+    priv seen: Map<floki_core.StableId, Option<WorldAffineMm>> = Map.new()
+}
+
+priv fn check_command_path(
+    w: WorldEcs, plan: CommandHierarchy, mut walk: CommandWalk, start: floki_core.StableId,
+) fails { floki_core.FlokiError } {
+    let current: Option<floki_core.StableId> = .Some(start)
+    let affine = WorldAffineMm.identity()
+    while current is .Some(id) {
+        if walk.seen.get_view(id) is .Some(entry) {
+            let .Some(done) = entry else { fail .Invalid { field: "ecs.cmd.reparent_cycle" } }
+            affine = done.clone()
+            break
+        }
+        walk.seen.insert(id, .None)
+        walk.path.push(id)
+        current = command_parent(w, plan, id)
+    }
+    while (try walk.path.pop()) is .Ok(id) {
+        if command_local(w, plan, id) is .Some(local) {
+            affine = affine.compose(local)?
+            let _ = world_affine_to_trs_approx(affine)?
+        }
+        walk.seen.insert(id, .Some(affine.clone()))
+    }
+}
+
+priv fn check_command_hierarchy(w: WorldEcs, plan: CommandHierarchy) fails { floki_core.FlokiError } {
+    let walk = CommandWalk {}
+    // Pure group cycles must fail even when there is no spatial descendant.
+    for id in plan.parents.keys_view() { check_command_path(w, plan, mut walk, id)? }
+    for id in plan.locals.keys_view() { check_command_path(w, plan, mut walk, id)? }
+    // A changed ancestor can invalidate a descendant with no command of its own.
+    for table in w.tables {
+        if !table.key.has(.TransformMm) { continue }
+        for row in 0..table.entities.len() {
+            let id = table.stable_ids[row]
+            if plan.removed.contains(id) || walk.seen.contains(id) { continue }
+            if w.rel.parent_of(table.entities[row]).is_none() {
+                let affine = WorldAffineMm.from_transform(table.local_transforms[row])?
+                let _ = world_affine_to_trs_approx(affine)?
+            } else {
+                check_command_path(w, plan, mut walk, id)?
+            }
+        }
+    }
+}
+
+priv fn prepare_commands(w: WorldEcs, commands: [WorldCommand])
+    -> Vec<IndexedCommand> fails { floki_core.FlokiError } {
+    if commands.is_empty() {
+        // A host may publish only story changes and still propagate on flush.
+        check_command_hierarchy(w, CommandHierarchy {})?
+        return []
+    }
+    let ordered = Vec.with_capacity<IndexedCommand>(commands.len())
+    for i in 0..commands.len() {
+        ordered.push(command_key(commands[i], i))
+    }
+    ordered.sort_by { a, b => cmp_indexed_command(a, b) }
+
+    // Reject duplicate commands targeting the same StableId in the same phase.
+    for i in 1..ordered.len() {
+        if ordered[i - 1].phase == ordered[i].phase && ordered[i - 1].primary == ordered[i].primary {
+            fail .Invalid { field: "ecs.cmd.duplicate_target" }
+        }
+    }
+
+    // Build post-despawn / post-spawn virtual existence & transform-capability sets
+    // so every error is caught before mutating `WorldEcs`.
+    let plan = CommandHierarchy {}
+    let spawned = Set.new<floki_core.StableId>()
+
+    for item in ordered {
+        match commands[item.index] {
+            .Despawn { stable_id } => {
+                if !w.stable_to_entity.contains(stable_id) {
+                    fail .Invalid { field: "ecs.cmd.despawn_missing" }
+                }
+                let _ = plan.removed.insert(stable_id)
+            },
+            .Spawn { spec } => {
+                spec.validate()?
+                if spec.transform is .Some(t) {
+                    let _ = WorldAffineMm.from_transform(t)?
+                    plan.locals.insert(spec.stable_id, t.clone())
+                }
+                if w.stable_to_entity.contains(spec.stable_id) && !plan.removed.contains(spec.stable_id) {
+                    fail .Invalid { field: "ecs.cmd.spawn_duplicate" }
+                }
+                let _ = spawned.insert(spec.stable_id)
+            },
+            .Reparent { child_id, parent_id } => {
+                let child_live = spawned.contains(child_id) ||
+                    (w.stable_to_entity.contains(child_id) && !plan.removed.contains(child_id))
+                if !child_live { fail .Invalid { field: "ecs.cmd.reparent_missing_child" } }
+                if parent_id is .Some(pid) {
+                    if pid == child_id { fail .Invalid { field: "ecs.cmd.reparent_self" } }
+                    let parent_live = spawned.contains(pid) ||
+                        (w.stable_to_entity.contains(pid) && !plan.removed.contains(pid))
+                    if !parent_live { fail .Invalid { field: "ecs.cmd.reparent_missing_parent" } }
+                }
+                plan.parents.insert(child_id, parent_id)
+            },
+            .UpdateTransform { stable_id, local } => {
+                let _ = WorldAffineMm.from_transform(local)?
+                if command_local(w, plan, stable_id).is_none() { fail .Invalid { field: "ecs.cmd.transform_missing" } }
+                plan.locals.insert(stable_id, local.clone())
+            },
+        }
+    }
+
+    check_command_hierarchy(w, plan)?
+    ordered
+}
+
+/// Queue a batch only if the combined queue can be applied to this world.
+/// A failed check preserves every earlier command and leaves the world alone.
+pub fn WorldCommandBuffer.extend_checked(
+    mut buf: WorldCommandBuffer, world: WorldEcs, additions: [WorldCommand],
+) -> () fails { floki_core.FlokiError } {
+    let prior = buf.commands.len()
+    errdefer buf.commands.truncate(prior)
+    for cmd in additions { buf.commands.push(cmd.clone()) }
+    let _ = prepare_commands(world, buf.commands.view_of())?
+}
+
+/// Validate and apply a batch of deferred commands atomically in deterministic
+/// `StableId` order (`Despawn`, `Spawn`, `Reparent`, `UpdateTransform`).
+/// A validation failure leaves `WorldEcs` completely unchanged.
+pub fn WorldEcs.apply_commands(mut w: WorldEcs, commands: [WorldCommand]) -> u64 fails { floki_core.FlokiError } {
+    let ordered = prepare_commands(w, commands)?
+
+    // Commit phase (every fallible validation above has already succeeded):
+    // 1. Despawns and Spawns in deterministic StableId order.
+    // 2. Two-phase Reparent batch (detach all affected children first, then
+    //    attach validated final edges in deterministic StableId order).
+    // 3. Local transform updates in deterministic StableId order.
+    let applied: u64 = 0
+    let reparent_ops = Vec.new<RelReparentOp>()
+    for item in ordered {
+        match commands[item.index] {
+            .Despawn { stable_id } => {
+                w.despawn_by_stable(stable_id)?
+                applied += 1
+            },
+            .Spawn { spec } => {
+                let _ = w.spawn(spec)?
+                applied += 1
+            },
+            .Reparent { child_id, parent_id } => {
+                let .Some(child_ent) = w.entity_by_stable(child_id) else {
+                    fail .Invalid { field: "ecs.cmd.reparent_missing_child" }
+                }
+                let parent_ent: Option<EntityId> = match parent_id {
+                    .Some(pid) => {
+                        let .Some(pe) = w.entity_by_stable(pid) else {
+                            fail .Invalid { field: "ecs.cmd.reparent_missing_parent" }
+                        }
+                        .Some(pe)
+                    },
+                    .None => .None,
+                }
+                reparent_ops.push(RelReparentOp { child: child_ent, parent: parent_ent })
+            },
+            .UpdateTransform => {},
+        }
+    }
+
+    if !reparent_ops.is_empty() {
+        w.rel.apply_reparent_batch(reparent_ops.view_of())?
+        applied += reparent_ops.len()
+    }
+
+    for item in ordered {
+        if commands[item.index] is .UpdateTransform { stable_id, local } {
+            let .Some(ent) = w.entity_by_stable(stable_id) else {
+                fail .Invalid { field: "ecs.cmd.transform_missing" }
+            }
+            w.set_local_transform(ent, local)?
+            applied += 1
+        }
+    }
+    applied
+}
+
+pub fn WorldCommandBuffer.flush(mut buf: WorldCommandBuffer, mut world: WorldEcs) -> u64 fails { floki_core.FlokiError } {
+    let count = world.apply_commands(buf.commands.view_of())?
+    buf.commands.clear()
+    count
+}

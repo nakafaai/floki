@@ -1,0 +1,384 @@
+/// BLAKE3-authenticated packet envelopes and bounded MTU fragment reassembly.
+namespace floki_netcode
+
+priv const DEFAULT_MTU_BYTES: u64 = 1200
+priv const ENVELOPE_HEADER_BYTES: u64 = 28
+priv const FRAGMENT_MAGIC: u32 = 0x464C4B46
+priv const FRAGMENT_HEADER_BYTES: u64 = 26
+priv const ENVELOPE_FLAG_KEYED: u8 = 0x01
+priv const ENVELOPE_FLAG_HAS_ACK: u8 = 0x02
+
+priv fn compute_blake3_mac64(domain: str, data: [u8], key: Option<[u8; 32]>) -> u64 {
+    let digest = match key {
+        .Some(k) => {
+            let h = std.hash.Blake3.keyed(k)
+            h.update(std.bytes.of_str(domain))
+            h.update(data)
+            h.finish()
+        },
+        .None => {
+            let h = std.hash.Blake3.new()
+            h.update(std.bytes.of_str(domain))
+            h.update(data)
+            h.finish()
+        },
+    }
+    std.bytes.load_u64_le(digest, 0)
+}
+
+/// Authenticated wire packet envelope carrying protocol ID, wraparound sequence,
+/// 64-bit ACK bitfield, channel, payload, and a 64-bit BLAKE3 integrity MAC.
+@derive(Eq)
+pub struct NetPacketEnvelope {
+    pub protocol_id: u32
+    pub seq: u16
+    pub has_ack: bool = true
+    pub ack: u16
+    pub ack_bits: u64
+    pub channel: u8
+    pub payload: Vec<u8>
+}
+
+pub fn NetPacketEnvelope.encode(
+    env: NetPacketEnvelope, key: Option<[u8; 32]>,
+) -> Vec<u8> fails { floki_core.FlokiError } {
+    if env.payload.len() > 65_535 {
+        fail .OutOfRange
+    }
+    let flags: u8 = (if key.is_some() { ENVELOPE_FLAG_KEYED } else { 0u8 }) |
+        (if env.has_ack { ENVELOPE_FLAG_HAS_ACK } else { 0u8 })
+    let body = std.bytes.Bytes.with_capacity(ENVELOPE_HEADER_BYTES + env.payload.len())
+    body.push_u32_le(env.protocol_id)
+    body.push_u16_le(env.seq)
+    body.push_u16_le(env.ack)
+    body.push_u64_le(env.ack_bits)
+    body.push_byte(env.channel)
+    body.push_byte(flags)
+    body.push_u16_le(env.payload.len().to_u16())
+    body.push_bytes(env.payload.view_of())
+    let mac = compute_blake3_mac64("FLKNET01\0", body.view_of(), key)
+
+    let out = std.bytes.Bytes.with_capacity(ENVELOPE_HEADER_BYTES + env.payload.len())
+    out.push_u32_le(env.protocol_id)
+    out.push_u16_le(env.seq)
+    out.push_u16_le(env.ack)
+    out.push_u64_le(env.ack_bits)
+    out.push_byte(env.channel)
+    out.push_byte(flags)
+    out.push_u16_le(env.payload.len().to_u16())
+    out.push_u64_le(mac)
+    out.push_bytes(env.payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn NetPacketEnvelope.decode(
+    wire: [u8], expected_protocol_id: u32, key: Option<[u8; 32]>,
+) -> NetPacketEnvelope fails { floki_core.FlokiError } {
+    if wire.len < ENVELOPE_HEADER_BYTES {
+        fail .Invalid { field: "netcode.envelope_short" }
+    }
+    let protocol_id = std.bytes.load_u32_le(wire, 0)
+    if protocol_id != expected_protocol_id {
+        fail .Invalid { field: "netcode.protocol_id" }
+    }
+    let seq = std.bytes.load_u16_le(wire, 4)
+    let ack = std.bytes.load_u16_le(wire, 6)
+    let ack_bits = std.bytes.load_u64_le(wire, 8)
+    let channel = wire[16]
+    let flags = wire[17]
+    if (flags & (~(ENVELOPE_FLAG_KEYED | ENVELOPE_FLAG_HAS_ACK))) != 0 {
+        fail .Invalid { field: "netcode.flags" }
+    }
+    let wire_keyed = (flags & ENVELOPE_FLAG_KEYED) != 0
+    if wire_keyed != key.is_some() {
+        fail .Invalid { field: "netcode.flags" }
+    }
+    let has_ack = (flags & ENVELOPE_FLAG_HAS_ACK) != 0
+    let payload_len = std.bytes.load_u16_le(wire, 18).to_u64()
+    if wire.len != ENVELOPE_HEADER_BYTES + payload_len {
+        fail .Invalid { field: "netcode.payload_len" }
+    }
+    let wire_mac = std.bytes.load_u64_le(wire, 20)
+    let payload_slice = wire[ENVELOPE_HEADER_BYTES..]
+
+    let body = std.bytes.Bytes.with_capacity(20 + payload_len)
+    body.push_bytes(wire[0..20])
+    body.push_bytes(payload_slice)
+    let computed_mac = compute_blake3_mac64("FLKNET01\0", body.view_of(), key)
+    if computed_mac != wire_mac {
+        fail .Invalid { field: "netcode.mac" }
+    }
+    NetPacketEnvelope {
+        protocol_id,
+        seq,
+        has_ack,
+        ack,
+        ack_bits,
+        channel,
+        payload: payload_slice.to_vec(),
+    }
+}
+
+/// Split an arbitrary payload into BLAKE3-authenticated wire fragments, each strictly `<= max_mtu` bytes.
+pub fn fragment_payload(
+    message_id: u32, payload: [u8], max_mtu: u64, key: Option<[u8; 32]>,
+) -> Vec<Vec<u8>> fails { floki_core.FlokiError } {
+    // Preserve the standalone wire format's magic and 32-bit message ID.
+    let identity = FRAGMENT_MAGIC.to_u64() | (message_id.to_u64() << 32)
+    encode_fragments(identity, payload, max_mtu, key, "FLKFRAG1\0")?
+}
+
+priv fn encode_fragments(
+    identity: u64, payload: [u8], max_mtu: u64, key: Option<[u8; 32]>, domain: str,
+) -> Vec<Vec<u8>> fails { floki_core.FlokiError } {
+    if max_mtu <= FRAGMENT_HEADER_BYTES || max_mtu > 65_535 {
+        fail .Invalid { field: "fragment.mtu" }
+    }
+    let max_chunk = max_mtu - FRAGMENT_HEADER_BYTES
+    if payload.len > 65_535 * max_chunk {
+        fail .OutOfRange
+    }
+    let frag_count_u64: u64 = if payload.len == 0 {
+        1
+    } else {
+        (payload.len + max_chunk - 1) / max_chunk
+    }
+    if frag_count_u64 == 0 || frag_count_u64 > 65_535 {
+        fail .OutOfRange
+    }
+    let frag_count = frag_count_u64.to_u16()
+    let chunk_stride: u16 = if payload.len == 0 { 0 } else { max_chunk.to_u16() }
+    let total_len = payload.len.to_u32()
+
+    let out = Vec.with_capacity<Vec<u8>>(frag_count_u64)
+    for idx in 0u64..frag_count_u64 {
+        let start = idx * max_chunk
+        let end = std.num.min(start + max_chunk, payload.len)
+        let chunk = payload[start..end]
+
+        let body = std.bytes.Bytes.with_capacity(18 + chunk.len)
+        body.push_u64_le(identity)
+        body.push_u16_le(idx.to_u16())
+        body.push_u16_le(frag_count)
+        body.push_u32_le(total_len)
+        body.push_u16_le(chunk_stride)
+        body.push_bytes(chunk)
+        let mac = compute_blake3_mac64(domain, body.view_of(), key)
+
+        let packet = std.bytes.Bytes.with_capacity(FRAGMENT_HEADER_BYTES + chunk.len)
+        packet.push_u64_le(identity)
+        packet.push_u16_le(idx.to_u16())
+        packet.push_u16_le(frag_count)
+        packet.push_u32_le(total_len)
+        packet.push_u16_le(chunk_stride)
+        packet.push_u64_le(mac)
+        packet.push_bytes(chunk)
+        out.push(std.bytes.Bytes.into_vec(move packet))
+    }
+    out
+}
+
+priv struct InflightAssembly {
+    priv message_id: u64
+    priv frag_count: u16
+    priv total_len: u32
+    priv chunk_stride: u16
+    priv received_count: u16
+    priv last_touch_ms: f64
+    priv received_flags: Vec<bool>
+    priv buffer: Vec<u8>
+}
+
+/// Bounded out-of-order MTU fragment reassembler with BLAKE3 MAC validation,
+/// consistency checks, and stale incomplete message eviction.
+pub struct FragmentAssembler {
+    priv max_inflight: u64
+    priv max_message_bytes: u64
+    priv max_mtu: u64
+    priv stale_timeout_ms: f64
+    priv inflight: Vec<InflightAssembly> = []
+    priv evicted_count: u64 = 0
+}
+
+pub fn FragmentAssembler.new(
+    max_inflight: u64,
+    max_message_bytes: u64,
+    max_mtu: u64,
+    stale_timeout_ms: f64,
+) -> FragmentAssembler fails { floki_core.FlokiError } {
+    if max_inflight == 0 || max_message_bytes == 0 ||
+        max_mtu <= FRAGMENT_HEADER_BYTES ||
+        !std.f64.is_finite(stale_timeout_ms) || stale_timeout_ms <= 0.0 {
+        fail .Invalid { field: "fragment.assembler_config" }
+    }
+    FragmentAssembler {
+        max_inflight,
+        max_message_bytes,
+        max_mtu,
+        stale_timeout_ms,
+    }
+}
+
+pub fn FragmentAssembler.inflight_count(a: FragmentAssembler) -> u64 { a.inflight.len() }
+pub fn FragmentAssembler.evicted_count(a: FragmentAssembler) -> u64 { a.evicted_count }
+
+/// Evict incomplete assemblies whose last activity is older than `stale_timeout_ms`.
+pub fn FragmentAssembler.evict_stale(mut a: FragmentAssembler, now_ms: f64) -> u64 fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(now_ms) { fail .Invalid { field: "fragment.now_ms" } }
+    let kept: Vec<InflightAssembly> = []
+    let evicted: u64 = 0
+    for item in a.inflight {
+        if now_ms - item.last_touch_ms > a.stale_timeout_ms {
+            evicted += 1
+        } else {
+            kept.push(item.clone())
+        }
+    }
+    a.inflight = move kept
+    a.evicted_count += evicted
+    evicted
+}
+
+/// Submit one wire fragment. Returns `.Some(reassembled_payload)` when all fragments arrive.
+pub fn FragmentAssembler.push_fragment(
+    mut a: FragmentAssembler,
+    wire: [u8],
+    now_ms: f64,
+    key: Option<[u8; 32]>,
+) -> Option<Vec<u8>> fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(now_ms) { fail .Invalid { field: "fragment.now_ms" } }
+    if wire.len < FRAGMENT_HEADER_BYTES || wire.len > a.max_mtu {
+        fail .Invalid { field: "fragment.size" }
+    }
+    if std.bytes.load_u32_le(wire, 0) != FRAGMENT_MAGIC {
+        fail .Invalid { field: "fragment.magic" }
+    }
+    receive_fragment(mut a, wire, now_ms, key, "FLKFRAG1\0")?
+}
+
+priv fn receive_fragment(
+    mut a: FragmentAssembler, wire: [u8], now_ms: f64, key: Option<[u8; 32]>, domain: str,
+) -> Option<Vec<u8>> fails { floki_core.FlokiError } {
+    let _ = a.evict_stale(now_ms)?
+    let message_id = std.bytes.load_u64_le(wire, 0)
+    let frag_idx = std.bytes.load_u16_le(wire, 8)
+    let frag_count = std.bytes.load_u16_le(wire, 10)
+    let total_len = std.bytes.load_u32_le(wire, 12)
+    let chunk_stride = std.bytes.load_u16_le(wire, 16)
+    let wire_mac = std.bytes.load_u64_le(wire, 18)
+    let chunk = wire[FRAGMENT_HEADER_BYTES..]
+
+    let body = std.bytes.Bytes.with_capacity(18 + chunk.len)
+    body.push_bytes(wire[0..18])
+    body.push_bytes(chunk)
+    let computed_mac = compute_blake3_mac64(domain, body.view_of(), key)
+    if computed_mac != wire_mac {
+        fail .Invalid { field: "fragment.mac" }
+    }
+
+    if frag_count == 0 || frag_idx >= frag_count || total_len.to_u64() > a.max_message_bytes {
+        fail .Invalid { field: "fragment.bounds" }
+    }
+    if total_len == 0 {
+        if frag_count != 1 || frag_idx != 0 || chunk_stride != 0 || chunk.len != 0 {
+            fail .Invalid { field: "fragment.empty_bounds" }
+        }
+        return .Some([])
+    }
+    if chunk_stride == 0 || chunk_stride.to_u64() > a.max_mtu - FRAGMENT_HEADER_BYTES {
+        fail .Invalid { field: "fragment.stride" }
+    }
+    let expected_count = (total_len.to_u64() + chunk_stride.to_u64() - 1) / chunk_stride.to_u64()
+    if expected_count != frag_count.to_u64() {
+        fail .Invalid { field: "fragment.count_mismatch" }
+    }
+    let offset = frag_idx.to_u64() * chunk_stride.to_u64()
+    let expected_chunk_len = if frag_idx + 1 < frag_count {
+        chunk_stride.to_u64()
+    } else {
+        total_len.to_u64() - offset
+    }
+    if chunk.len != expected_chunk_len {
+        fail .Invalid { field: "fragment.chunk_len" }
+    }
+
+    if frag_count == 1 {
+        return .Some(chunk.to_vec())
+    }
+
+    // Find existing inflight assembly or allocate a new slot.
+    let found_idx: Option<u64> = .None
+    for i in 0u64..a.inflight.len() {
+        if a.inflight[i].message_id == message_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+
+    let slot_idx: u64 = match found_idx {
+        .Some(idx) => idx,
+        .None => {
+            if a.inflight.len() >= a.max_inflight {
+                // Evict oldest incomplete assembly to bound memory.
+                let oldest_idx: u64 = 0
+                for i in 1u64..a.inflight.len() {
+                    if a.inflight[i].last_touch_ms < a.inflight[oldest_idx].last_touch_ms {
+                        oldest_idx = i
+                    }
+                }
+                let last = a.inflight.len() - 1
+                for i in oldest_idx..last {
+                    a.inflight[i] = a.inflight[i + 1].clone()
+                }
+                a.inflight.truncate(last)
+                a.evicted_count += 1
+            }
+            let fresh = InflightAssembly {
+                message_id,
+                frag_count,
+                total_len,
+                chunk_stride,
+                received_count: 0,
+                last_touch_ms: now_ms,
+                received_flags: Vec.filled<bool>(frag_count.to_u64(), false),
+                buffer: Vec.filled<u8>(total_len.to_u64(), 0),
+            }
+            a.inflight.push(move fresh)
+            a.inflight.len() - 1
+        },
+    }
+
+    let asm = a.inflight[slot_idx].clone()
+    if asm.frag_count != frag_count || asm.total_len != total_len || asm.chunk_stride != chunk_stride {
+        fail .Invalid { field: "fragment.header_mismatch" }
+    }
+    asm.last_touch_ms = now_ms
+    if asm.received_flags[frag_idx.to_u64()] {
+        // Verify duplicate fragment matches already stored bytes; reject conflicting duplicates.
+        for j in 0u64..chunk.len {
+            if asm.buffer[offset + j] != chunk[j] {
+                fail .Invalid { field: "fragment.conflicting_duplicate" }
+            }
+        }
+        a.inflight[slot_idx] = move asm
+        return .None
+    }
+    for j in 0u64..chunk.len {
+        asm.buffer[offset + j] = chunk[j]
+    }
+    asm.received_flags[frag_idx.to_u64()] = true
+    asm.received_count += 1
+
+    if asm.received_count == asm.frag_count {
+        let completed = move asm.buffer
+        let last = a.inflight.len() - 1
+        for i in slot_idx..last {
+            a.inflight[i] = a.inflight[i + 1].clone()
+        }
+        a.inflight.truncate(last)
+        return .Some(completed)
+    }
+
+    a.inflight[slot_idx] = move asm
+    .None
+}

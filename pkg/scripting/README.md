@@ -26,7 +26,7 @@ Expression trees are limited to 64 levels, including left-associated arithmetic.
 
 ## Capability-gated host sandbox and atomic hot-reload
 
-Both `ModSlot.load` and `call_export_transactional` check declared host signatures. Before publishing events or story changes, a transaction checks its commands together with those already queued in [the world](../graph/world_ecs.blood). It composes proposed transforms through the final hierarchy, including descendants whose local coordinates did not change. A conflicting target or an out-of-range world position rejects the transaction and preserves the earlier queue, VM state and story. The audit log retains the attempted calls. Flush the queue against the same world before applying unrelated changes.
+Both `ModSlot.load` and `call_export_transactional` check declared host signatures. Before publishing events or story changes, a transaction checks its commands together with those already queued in [the world](../graph/world_ecs/world.blood). It composes proposed transforms through the final hierarchy, including descendants whose local coordinates did not change. A conflicting target or an out-of-range world position rejects the transaction and preserves the earlier queue, VM state and story. The audit log retains the attempted calls. Flush the queue against the same world before applying unrelated changes.
 
 [host_abi.blood](host_abi.blood) bridges sandboxed scripts to engine world state with zero ambient authority:
 

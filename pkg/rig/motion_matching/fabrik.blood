@@ -1,0 +1,433 @@
+/// FABRIK multi-bone IK with hinge/pole/cone constraints and hysteresis foot locking.
+namespace floki_rig
+
+// ---------------------------------------------------------------------------
+// 4. FABRIK Multi-Bone IK + Foot-Locking & Contact Blending
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct FabrikConstraint {
+    pub pole_direction: Option<floki_math.Vec3> = .None
+    pub hinge_axis: Option<floki_math.Vec3> = .None
+    pub max_bend_radians: f64 = std.f64.PI
+}
+
+@derive(Copy, Eq)
+pub struct FabrikOptions {
+    pub max_iterations: u32 = 32
+    pub tolerance: f64 = 1e-6
+    pub pole_weight: f64 = 0.5
+}
+
+pub struct FabrikResult {
+    pub positions: Vec<floki_math.Vec3>
+    pub rotations: Vec<floki_math.Quat>
+    pub iterations: u32
+    pub residual_error: f64
+    pub reached: bool
+}
+
+priv fn clamp_cone_dir(parent_dir: floki_math.Vec3, child_dir: floki_math.Vec3, max_angle: f64)
+    -> floki_math.Vec3 {
+    let cos_max = std.f64.cos(max_angle)
+    let d = std.f64.clamp(parent_dir.dot(child_dir), -1.0, 1.0)
+    if d >= cos_max { return child_dir }
+    let perp = child_dir.sub(parent_dir.scale(d))
+    let perp_u = unit(perp, orthogonal(parent_dir))
+    let (s, c) = std.f64.sin_cos(max_angle)
+    unit(parent_dir.scale(c).add(perp_u.scale(s)), parent_dir)
+}
+
+// Intersect a bend cone with the optional hinge plane. In that plane the dot
+// product with the cone axis is scaled by the length of its planar projection.
+priv fn limit_direction(
+    direction: floki_math.Vec3,
+    axis: floki_math.Vec3,
+    max_angle: f64,
+    hinge: Option<floki_math.Vec3>,
+) -> floki_math.Vec3 {
+    let .Some(h) = hinge else { return clamp_cone_dir(axis, direction, max_angle) }
+    let minimum = std.f64.cos(max_angle)
+    if direction.dot(axis) >= minimum { return direction }
+    let projection = radial(axis, h)
+    let length = projection.length()
+    if length < 1e-12 { return direction }
+    let center = projection.scale(1.0 / length)
+    let tangent = h.cross(center)
+    let cosine = std.f64.clamp(minimum / length, -1.0, 1.0)
+    let sine = std.f64.sqrt(std.f64.max(0.0, 1.0 - cosine * cosine))
+    center.scale(cosine).add(tangent.scale(if tangent.dot(direction) < 0.0 { -sine } else { sine }))
+}
+
+priv fn constrain_link(
+    pos: [floki_math.Vec3],
+    constraints: [FabrikConstraint],
+    i: u64,
+    desired: floki_math.Vec3,
+    fallback: floki_math.Vec3,
+) -> floki_math.Vec3 {
+    if constraints.is_empty() { return desired }
+    let c = constraints[i]
+    let direction = desired
+    let hinge: Option<floki_math.Vec3> = .None
+    if c.hinge_axis is .Some(axis) {
+        let h = axis.scale(1.0 / axis.length())
+        hinge = .Some(h)
+        direction = unit(radial(desired, h), unit(radial(fallback, h), orthogonal(h)))
+    }
+    if i > 0 && c.max_bend_radians < std.f64.PI {
+        let parent = unit(pos[i].sub(pos[i - 1]), fallback)
+        direction = limit_direction(direction, parent, c.max_bend_radians, hinge)
+    }
+    // A downstream hinge can turn toward its plane only by the sum of
+    // intervening bends. Beyond a quarter turn every direction qualifies.
+    let remaining_bend: f64 = 0.0
+    for j in (i + 1)..(pos.len() - 1) {
+        remaining_bend += constraints[j].max_bend_radians
+        if remaining_bend >= std.f64.PI * 0.5 { break }
+        if constraints[j].hinge_axis is .Some(next) {
+            let away = next.scale((if direction.dot(next) > 0.0 { -1.0 } else { 1.0 }) / next.length())
+            direction = limit_direction(direction, away, std.f64.PI * 0.5 + remaining_bend, hinge)
+        }
+    }
+    direction
+}
+
+priv fn links_feasible(
+    pos: [floki_math.Vec3],
+    lengths: [f64],
+    constraints: [FabrikConstraint],
+    begin: u64,
+    end: u64,
+) -> bool {
+    for i in begin..end {
+        let link = pos[i + 1].sub(pos[i])
+        let len = link.length()
+        if !std.f64.is_finite(len) || std.f64.abs(len - lengths[i]) > 1e-9 * lengths[i] { return false }
+        if constraints.is_empty() { continue }
+        let dir = link.scale(1.0 / len)
+        if constraints[i].hinge_axis is .Some(h) && std.f64.abs(dir.dot(h)) > 1e-9 * h.length() {
+            return false
+        }
+        if i > 0 && constraints[i].max_bend_radians < std.f64.PI {
+            let parent = pos[i].sub(pos[i - 1])
+            let bend = std.f64.atan2(parent.cross(dir).length(), parent.dot(dir))
+            if bend > constraints[i].max_bend_radians + 1e-9 { return false }
+        }
+    }
+    true
+}
+
+priv fn apply_pole_swivel(
+    a: floki_math.Vec3,
+    b: floki_math.Vec3,
+    c: floki_math.Vec3,
+    pole: floki_math.Vec3,
+    weight: f64,
+) -> floki_math.Vec3 {
+    let chord = c.sub(a)
+    let chord_len = chord.length()
+    if chord_len < 1e-9 { return b }
+    let axis = chord.scale(1.0 / chord_len)
+    let ab = b.sub(a)
+    let proj = ab.dot(axis)
+    let center = a.add(axis.scale(proj))
+    let radial_vec = b.sub(center)
+    let radius = radial_vec.length()
+    if radius < 1e-9 { return b }
+    let cur_dir = radial_vec.scale(1.0 / radius)
+    let desired = radial(pole, axis)
+    if desired.length() < 1e-9 { return b }
+    let target_dir = desired.scale(1.0 / desired.length())
+    let swiveled = swivel(cur_dir, target_dir, axis, std.f64.clamp(weight, 0.0, 1.0))
+    center.add(swiveled.scale(radius))
+}
+
+/// Forward And Backward Reaching Inverse Kinematics (FABRIK) solver supporting
+/// multi-bone chains, pole-vector swivel guidance, hinge planes, and cone bend
+/// angular constraints.
+pub fn solve_fabrik(
+    joints: [floki_math.Vec3],
+    target: floki_math.Vec3,
+    constraints: [FabrikConstraint],
+    options: FabrikOptions,
+) -> FabrikResult fails { floki_core.FlokiError } {
+    let n = joints.len()
+    if n < 2 || !target.is_finite() || options.max_iterations == 0 ||
+        !std.f64.is_finite(options.tolerance) || options.tolerance <= 0.0 ||
+        !std.f64.is_finite(options.pole_weight) || options.pole_weight < 0.0 || options.pole_weight > 1.0 {
+        fail .Invalid { field: "fabrik.input" }
+    }
+    if !constraints.is_empty() && constraints.len() != n {
+        fail .Invalid { field: "fabrik.constraints" }
+    }
+    for j in joints {
+        if !j.is_finite() { fail .Invalid { field: "fabrik.joint" } }
+    }
+    for c in constraints {
+        if !std.f64.is_finite(c.max_bend_radians) || c.max_bend_radians <= 1e-6 ||
+            c.max_bend_radians > std.f64.PI + 1e-9 {
+            fail .Invalid { field: "fabrik.max_bend" }
+        }
+        if c.pole_direction is .Some(p) && (!p.is_finite() || p.length() < 1e-9) {
+            fail .Invalid { field: "fabrik.pole" }
+        }
+        if c.hinge_axis is .Some(h) && (!h.is_finite() || !std.f64.is_finite(h.length()) || h.length() < 1e-9) {
+            fail .Invalid { field: "fabrik.hinge" }
+        }
+    }
+
+    let lengths = Vec.with_capacity<f64>(n - 1)
+    let total_len: f64 = 0.0
+    for i in 0u64..(n - 1) {
+        let seg = joints[i + 1].sub(joints[i]).length()
+        if !(seg > 1e-9 && std.f64.is_finite(seg)) {
+            fail .Invalid { field: "fabrik.bone_length" }
+        }
+        lengths.push(seg)
+        total_len += seg
+    }
+
+    let root = joints[0]
+    let pos = Vec.with_capacity<floki_math.Vec3>(n)
+    for j in joints { pos.push(j) }
+
+    // Keep a feasible seed even if a later projection satisfies a downstream
+    // hinge at the expense of an earlier bend, or increases the tip error.
+    let best = Vec.with_capacity<floki_math.Vec3>(n)
+    let best_error = std.f64.INFINITY
+    if links_feasible(joints, lengths, constraints, 0, n - 1) {
+        for joint in joints { best.push(joint) }
+        best_error = joints[n - 1].sub(target).length()
+    }
+    let extending = target.sub(root).length() >= total_len - 1e-12
+    let iters: u32 = 0
+    if !extending && best_error > options.tolerance {
+        // Break exact collinear singularity toward pole direction if present.
+        let target_dir = unit(target.sub(root), floki_math.vec3(0.0, 1.0, 0.0))
+        let collinear = for i in 1u64..(n - 1) {
+            if radial(pos[i].sub(root), target_dir).length() > 1e-5 {
+                break false
+            }
+        } else { true }
+        if collinear {
+            let nudge_dir = orthogonal(target_dir)
+            for c in constraints {
+                if c.pole_direction is .Some(pole) {
+                    nudge_dir = unit(radial(pole, target_dir), nudge_dir)
+                    break
+                }
+            }
+            for i in 1u64..(n - 1) {
+                pos[i] = pos[i].add(nudge_dir.scale(1e-3 * lengths[i - 1]))
+            }
+        }
+    }
+
+    let iterations = if extending { 1 } else { options.max_iterations }
+    for iter in 0u32..iterations {
+        if best_error <= options.tolerance { break }
+        iters = iter + 1
+        if !extending {
+            // Backward reaching: place end effector on target, pull chain backward.
+            pos[n - 1] = target
+            for rev in 0u64..(n - 1) {
+                let i = (n - 2) - rev
+                let fallback = unit(joints[i].sub(joints[i + 1]), floki_math.vec3(0.0, -1.0, 0.0))
+                let d = unit(pos[i].sub(pos[i + 1]), fallback)
+                pos[i] = pos[i + 1].add(d.scale(lengths[i]))
+            }
+        }
+        // Full extension and iterative reaching use the same constrained pass.
+        pos[0] = root
+        for i in 0u64..(n - 1) {
+            let fallback = joints[i + 1].sub(joints[i]).scale(1.0 / lengths[i])
+            let goal = if extending { target } else { pos[i + 1] }
+            let desired = unit(goal.sub(pos[i]), fallback)
+            let d = constrain_link(pos, constraints, i, desired, fallback)
+            pos[i + 1] = pos[i].add(d.scale(lengths[i]))
+        }
+
+        if !constraints.is_empty() && options.pole_weight > 0.0 {
+            for i in 1u64..(n - 1) {
+                if constraints[i].pole_direction is .Some(pole) {
+                    let before = pos[i]
+                    pos[i] = apply_pole_swivel(
+                        pos[i - 1], pos[i], pos[i + 1], pole, options.pole_weight,
+                    )
+                    // The swivel changes both incident links and the bend
+                    // at the following joint. Hard limits take priority.
+                    if !links_feasible(pos, lengths, constraints, i - 1, std.num.min(i + 2, n - 1)) {
+                        pos[i] = before
+                    }
+                }
+            }
+        }
+        let error = pos[n - 1].sub(target).length()
+        if error < best_error && links_feasible(pos, lengths, constraints, 0, n - 1) {
+            best.clear()
+            for joint in pos { best.push(joint) }
+            best_error = error
+        }
+    }
+
+    if best.is_empty() { fail .Invalid { field: "fabrik.infeasible_chain" } }
+
+    // Build consistent world-space bone orientations along each solved link.
+    let rotations = Vec.with_capacity<floki_math.Quat>(n)
+    for i in 0u64..(n - 1) {
+        let delta = best[i + 1].sub(best[i])
+        let front = floki_math.vec3(0.0, 0.0, 1.0)
+        if !constraints.is_empty() {
+            if constraints[i].pole_direction is .Some(p) {
+                front = unit(p, front)
+            }
+        }
+        rotations.push(bone_frame(delta, front).normalized()?)
+    }
+    rotations.push(rotations[n - 2])
+
+    FabrikResult {
+        positions: best,
+        rotations,
+        iterations: iters,
+        residual_error: best_error,
+        reached: best_error <= options.tolerance,
+    }
+}
+
+/// Hysteresis configuration for terrain-aware foot locking and contact blending.
+@derive(Copy, Eq)
+pub struct FootLockConfig {
+    pub lock_speed_threshold: f64 = 0.15
+    pub unlock_speed_threshold: f64 = 0.35
+    pub lock_height_threshold: f64 = 0.04
+    pub unlock_height_threshold: f64 = 0.09
+    pub max_stretch_m: f64 = 0.25
+    pub blend_in_time_s: f64 = 0.04
+    pub blend_out_time_s: f64 = 0.08
+}
+
+/// Persistent per-foot planting anchor state preventing foot sliding on sloped terrain.
+@derive(Eq)
+pub struct FootLockState {
+    pub locked: bool
+    pub lock_weight: f64
+    pub anchor_pos: floki_math.Vec3
+    pub anchor_normal: floki_math.Vec3
+    pub anchor_rot: floki_math.Quat
+}
+
+@derive(Eq)
+pub struct FootLockOutput {
+    pub position: floki_math.Vec3
+    pub rotation: floki_math.Quat
+    pub locked: bool
+    pub lock_weight: f64
+    pub slide_distance_m: f64
+}
+
+pub fn FootLockState.new() -> FootLockState {
+    FootLockState {
+        locked: false,
+        lock_weight: 0.0,
+        anchor_pos: floki_math.vec3(0.0, 0.0, 0.0),
+        anchor_normal: floki_math.vec3(0.0, 1.0, 0.0),
+        anchor_rot: floki_math.Quat.IDENTITY,
+    }
+}
+
+priv fn align_up_to_normal(rot: floki_math.Quat, normal: floki_math.Vec3) -> floki_math.Quat fails { floki_core.FlokiError } {
+    let up = floki_math.vec3(0.0, 1.0, 0.0)
+    let n = normal.normalized()?
+    let d = std.f64.clamp(up.dot(n), -1.0, 1.0)
+    if d > 0.999999 { return rot.normalized()? }
+    if d < -0.999999 {
+        return floki_math.axis_angle(floki_math.vec3(1.0, 0.0, 0.0), std.f64.PI)?.mul(rot).normalized()?
+    }
+    let axis = up.cross(n).normalized()?
+    let angle = std.f64.acos(d)
+    floki_math.axis_angle(axis, angle)?.mul(rot).normalized()?
+}
+
+priv fn validate_foot_lock_config(c: FootLockConfig) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(c.lock_speed_threshold) || !std.f64.is_finite(c.unlock_speed_threshold) ||
+        !std.f64.is_finite(c.lock_height_threshold) || !std.f64.is_finite(c.unlock_height_threshold) ||
+        !std.f64.is_finite(c.max_stretch_m) || !std.f64.is_finite(c.blend_in_time_s) ||
+        !std.f64.is_finite(c.blend_out_time_s) ||
+        c.lock_speed_threshold < 0.0 || c.unlock_speed_threshold < c.lock_speed_threshold ||
+        c.lock_height_threshold < 0.0 || c.unlock_height_threshold < c.lock_height_threshold ||
+        c.max_stretch_m <= 0.0 || c.blend_in_time_s < 0.0 || c.blend_out_time_s < 0.0 {
+        fail .Invalid { field: "foot_lock.config" }
+    }
+}
+
+/// Update foot-lock hysteresis and compute continuously blended foot target.
+pub fn FootLockState.update(
+    mut state: FootLockState,
+    raw_foot_pos: floki_math.Vec3,
+    raw_foot_rot: floki_math.Quat,
+    raw_foot_vel: floki_math.Vec3,
+    ground_height: f64,
+    ground_normal: floki_math.Vec3,
+    contact_hint: bool,
+    dt_s: f64,
+    config: FootLockConfig,
+) -> FootLockOutput fails { floki_core.FlokiError } {
+    validate_foot_lock_config(config)?
+    if !raw_foot_pos.is_finite() || !raw_foot_vel.is_finite() || !std.f64.is_finite(ground_height) ||
+        !ground_normal.is_finite() || !std.f64.is_finite(dt_s) || dt_s < 0.0 {
+        fail .Invalid { field: "foot_lock.input" }
+    }
+    let clean_rot = raw_foot_rot.normalized()?
+    let n = ground_normal.normalized()?
+    let clearance = raw_foot_pos.y - ground_height
+    let speed = raw_foot_vel.length()
+
+    if !state.locked {
+        let can_lock = (contact_hint || (clearance <= config.lock_height_threshold && speed <= config.lock_speed_threshold)) &&
+            clearance <= config.unlock_height_threshold
+        // Finish fading the previous anchor before replacing its position and rotation.
+        if can_lock && state.lock_weight == 0.0 {
+            state.locked = true
+            state.anchor_pos = floki_math.vec3(raw_foot_pos.x, ground_height, raw_foot_pos.z)
+            state.anchor_normal = n
+            state.anchor_rot = align_up_to_normal(clean_rot, n)?
+        }
+    } else {
+        let stretch = raw_foot_pos.sub(state.anchor_pos).length()
+        let should_unlock = (!contact_hint && speed > config.unlock_speed_threshold) ||
+            clearance > config.unlock_height_threshold ||
+            stretch > config.max_stretch_m
+        if should_unlock {
+            state.locked = false
+        }
+    }
+
+    if state.locked {
+        if config.blend_in_time_s <= 1e-9 {
+            state.lock_weight = 1.0
+        } else {
+            state.lock_weight = std.f64.clamp(state.lock_weight + dt_s / config.blend_in_time_s, 0.0, 1.0)
+        }
+    } else {
+        if config.blend_out_time_s <= 1e-9 {
+            state.lock_weight = 0.0
+        } else {
+            state.lock_weight = std.f64.clamp(state.lock_weight - dt_s / config.blend_out_time_s, 0.0, 1.0)
+            if state.lock_weight < 1e-12 { state.lock_weight = 0.0 }
+        }
+    }
+
+    let alpha = std.f64.smoothstep(0.0, 1.0, state.lock_weight)
+    let blended_pos = raw_foot_pos.lerp(state.anchor_pos, alpha)
+    let blended_rot = floki_math.Quat.slerp(clean_rot, state.anchor_rot, alpha)?
+    let slide = blended_pos.sub(state.anchor_pos).length()
+    FootLockOutput {
+        position: blended_pos,
+        rotation: blended_rot,
+        locked: state.locked,
+        lock_weight: state.lock_weight,
+        slide_distance_m: slide,
+    }
+}

@@ -28,7 +28,7 @@ blood --frozen --read-only-store build floki_cli.main --dev -o floki
 ./floki scout builtin:calibration-studio 0 wide
 ```
 
-The built-in [calibration studio](../pkg/graph/graph.blood) includes a gauge block and a recipe for placing additional props. Compare the catalog with the next step to see the instantiated set.
+The built-in [calibration studio](../pkg/graph/manifest.blood) includes a gauge block and a recipe for placing additional props. Compare the catalog with the next step to see the instantiated set.
 
 ## 3. Can the agent inspect that same scene?
 

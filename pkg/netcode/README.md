@@ -4,7 +4,7 @@
 
 ## Dedicated snapshot delivery
 
-[Authority](authority.blood) advances the simulation. [Replication](replication.blood) turns each tick into one bounded datagram per client. The [delivery tests](replication_tests.blood) exercise both ends with packet loss, reordered receipts, failed ticks and a constrained byte budget.
+[Authority](authority/dedicated.blood) advances the simulation (with kinematics, prediction, and lag compensation in [`kinematics.blood`](authority/kinematics.blood), [`prediction.blood`](authority/prediction.blood), and [`lag_comp.blood`](authority/lag_comp.blood)). [Replication](authority/replication.blood) turns each tick into one bounded datagram per client. The [delivery tests](authority/replication_tests.blood) exercise both ends with packet loss, reordered receipts, failed ticks and a constrained byte budget.
 
 1. Create a `DedicatedServerLoop`, connect each client and set world entities. Player and world entity IDs share one namespace. Pass movement commands to `submit_client_input`.
 2. Create a `DedicatedSnapshotPeer.new(client_id, mac_key, fragment_timeout_ms)` for each connection using the server's key setting. Route each `DedicatedOutboundPacket.wire_bytes` from `step_tick()` to its designated peer. Bind both directions to the same authenticated session in the host transport.
@@ -21,7 +21,7 @@ Dedicated fragments carry the full 64-bit logical tick in the first eight header
 
 ## Bit packing and sequence numbers
 
-[The codec](bitpack.blood) supports 1 to 64 bit fields, bounded integers, canonical varints, ZigZag coding, quantized floats and large-world millimetre offsets. `DeltaSnapshotCodec` encodes spawns, despawns and updates with six dirty bits. Unchanged fields take no update bytes. Integer fields round-trip exactly. Rotations use a quantized smallest-three quaternion, so compare orientations with `quat_angle_error_rad`. The [codec tests](bitpack_tests.blood) use prequantized rotations for exact snapshot equality and measure compression on a specific low-motion fixture.
+[The codec](bitpack/stream.blood) (paired with [snapshot delta coding](bitpack/snapshot.blood), [sequence tracking](bitpack/sequence.blood), and [packet framing](bitpack/framing.blood)) supports 1 to 64 bit fields, bounded integers, canonical varints, ZigZag coding, quantized floats and large-world millimetre offsets. `DeltaSnapshotCodec` encodes spawns, despawns and updates with six dirty bits. Unchanged fields take no update bytes. Integer fields round-trip exactly. Rotations use a quantized smallest-three quaternion, so compare orientations with `quat_angle_error_rad`. The [codec tests](bitpack/bitpack_tests.blood) use prequantized rotations for exact snapshot equality and measure compression on a specific low-motion fixture.
 
 `SequenceAckTracker` uses a 64-bit selective ACK mask and an explicit `has_ack` flag. Sequence numbers wrap from 65535 to 0. Values exactly half a range apart are unordered. The receiver rejects them as stale without advancing its window. The tracker exposes smoothed round-trip time, interarrival jitter and sliding-window loss. Envelopes and fragments carry a 64-bit BLAKE3 tag. Unkeyed mode checks integrity only.
 
@@ -33,7 +33,7 @@ Dedicated fragments carry the full 64-bit logical tick in the first eight header
 
 ## Rollback and RTS lockstep
 
-[Peer simulation](rollback_lockstep.blood) includes a serialized two-player fighter arena and a fixed-point RTS world. `RollbackSession` predicts missing inputs by repeating the most recent confirmed sample or using neutral input. Late corrections replay from a retained state.
+[Peer simulation](rollback/session.blood) includes a serialized two-player [fighter arena](rollback/fighter.blood) and a fixed-point [RTS lockstep world](rollback/lockstep.blood). `RollbackSession` predicts missing inputs by repeating the most recent confirmed sample or using neutral input. Late corrections replay from a retained state.
 
 Call `submit_local_input` before each `advance_frame`, including during the initial delay. Submit neutral input explicitly for idle frames. A missing submission returns `rollback.missing_local_input` without consuming the frame. Supply the sample and retry.
 

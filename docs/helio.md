@@ -46,7 +46,7 @@ Each SHA-256 covers the complete file, including its header. The manifest itself
 
 ## Replay the agent edit
 
-This example uses the built-in [calibration studio](../pkg/graph/graph.blood) (`builtin:calibration-studio`), independent of the procedural dial. Start the [MCP server](agent-session.md) with a new journal.
+This example uses the built-in [calibration studio](../pkg/graph/manifest.blood) (`builtin:calibration-studio`), independent of the procedural dial. Start the [MCP server](agent-session.md) with a new journal.
 
 ```sh
 ./floki daemon --stdio builtin:calibration-studio --name lab --state lab.session

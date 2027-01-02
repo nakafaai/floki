@@ -1,0 +1,390 @@
+/// Spatial interest management and headless dedicated server loop with BLAKE3 world hashing.
+namespace floki_netcode
+
+pub const DEDICATED_PROTOCOL_ID: u32 = 0x464C4B4Eu32
+
+/// Spatial replication tier assigned via `floki_graph.CellCoord` Chebyshev cell distance.
+@derive(Copy, Eq, std.Json)
+pub enum InterestTier {
+    FullRate,
+    HalfRate,
+    QuarterRate,
+    Culled,
+}
+
+/// Configuration for spatial interest tiering and per-client bandwidth budgeting.
+@derive(Eq, std.Json)
+pub struct InterestConfig {
+    pub cell_size_mm: i64 = 64_000
+    pub full_rate_cells: u64 = 1
+    pub half_rate_cells: u64 = 3
+    pub quarter_rate_cells: u64 = 6
+    pub full_weight: f64 = 4.0
+    pub half_weight: f64 = 2.0
+    pub quarter_weight: f64 = 1.0
+    pub max_bytes_per_tick: u64 = DEFAULT_MTU_BYTES
+    pub estimated_entity_bytes: u64 = 36
+}
+
+pub fn InterestConfig.validate(config: InterestConfig) -> () fails { floki_core.FlokiError } {
+    if config.cell_size_mm <= 0 ||
+        config.half_rate_cells < config.full_rate_cells ||
+        config.quarter_rate_cells < config.half_rate_cells ||
+        !std.f64.is_finite(config.full_weight) || config.full_weight <= 0.0 ||
+        !std.f64.is_finite(config.half_weight) || config.half_weight <= 0.0 ||
+        !std.f64.is_finite(config.quarter_weight) || config.quarter_weight <= 0.0 ||
+        config.max_bytes_per_tick == 0 || config.estimated_entity_bytes == 0 {
+        fail .Invalid { field: "interest.config" }
+    }
+}
+
+/// Deterministic interest selection report for one client on one tick.
+@derive(Eq, std.Json)
+pub struct InterestSelection {
+    pub selected_ids: Vec<u64>
+    pub full_rate_count: u64
+    pub half_rate_count: u64
+    pub quarter_rate_count: u64
+    pub culled_count: u64
+    pub deferred_count: u64
+    pub estimated_bytes: u64
+}
+
+@derive(Copy, Eq)
+priv struct PriorityCandidate {
+    priv entity_id: u64
+    priv priority: f64
+    priv index: u64
+}
+
+priv fn cmp_candidate_desc(a: PriorityCandidate, b: PriorityCandidate) -> Ordering {
+    if a.priority > b.priority {
+        .Less
+    } else if a.priority < b.priority {
+        .Greater
+    } else {
+        a.entity_id.cmp(b.entity_id)
+    }
+}
+
+/// Starvation-free LWC spatial interest manager using `floki_graph.CellCoord`
+/// Chebyshev distances and per-client accumulated priority queues.
+pub struct InterestManager {
+    priv cfg: InterestConfig
+    priv client_priorities: Map<u64, Map<u64, f64>> = Map.new()
+}
+
+pub fn InterestManager.new(config: InterestConfig) -> InterestManager fails { floki_core.FlokiError } {
+    config.validate()?
+    InterestManager { cfg: config.clone() }
+}
+
+pub fn InterestManager.config(m: InterestManager) -> InterestConfig { m.cfg.clone() }
+
+/// Classify an entity at `entity_pos_mm` relative to `viewer_pos_mm` using `floki_graph.CellCoord`.
+pub fn InterestManager.classify(
+    m: InterestManager, viewer_pos_mm: floki_graph.PointMm, entity_pos_mm: floki_graph.PointMm,
+) -> (InterestTier, u64) fails { floki_core.FlokiError } {
+    let viewer_cell = floki_graph.cell_of_point(viewer_pos_mm, m.cfg.cell_size_mm)?
+    let entity_cell = floki_graph.cell_of_point(entity_pos_mm, m.cfg.cell_size_mm)?
+    let dist = viewer_cell.chebyshev_distance(entity_cell)
+    let tier = if dist <= m.cfg.full_rate_cells {
+        InterestTier.FullRate
+    } else if dist <= m.cfg.half_rate_cells {
+        InterestTier.HalfRate
+    } else if dist <= m.cfg.quarter_rate_cells {
+        InterestTier.QuarterRate
+    } else {
+        InterestTier.Culled
+    }
+    (tier, dist)
+}
+
+priv struct InterestRanking {
+    priv candidates: Vec<PriorityCandidate> = []
+    priv priorities: Map<u64, f64> = Map.new()
+    priv full: u64 = 0
+    priv half: u64 = 0
+    priv quarter: u64 = 0
+    priv culled: u64 = 0
+}
+
+/// Rebuild priorities from visible entities only. The previous ranking stays
+/// intact until validation and the caller's bandwidth decision both succeed.
+priv fn rank_interest(
+    m: InterestManager, client_id: u64, viewer: floki_graph.PointMm, entities: [EntityNetState],
+) -> InterestRanking fails { floki_core.FlokiError } {
+    let ranking = InterestRanking {}
+    let seen = Set.new<u64>()
+    for i in 0u64..entities.len {
+        let id = entities[i].entity_id
+        if !seen.insert(id) { fail .Invalid { field: "interest.duplicate_entity_id" } }
+        let (tier, distance) = m.classify(viewer, entities[i].pos_mm)?
+        let weight = match tier {
+            .Culled => {
+                ranking.culled += 1
+                continue
+            },
+            .FullRate => {
+                ranking.full += 1
+                m.cfg.full_weight
+            },
+            .HalfRate => {
+                ranking.half += 1
+                m.cfg.half_weight
+            },
+            .QuarterRate => {
+                ranking.quarter += 1
+                m.cfg.quarter_weight
+            },
+        }
+        let previous = match m.client_priorities.get_view(client_id) {
+            .Some(priorities) => priorities.lookup(id) ?? 0.0,
+            .None => 0.0,
+        }
+        let priority = previous + weight / (1.0 + distance.to_f64())
+        ranking.priorities.insert(id, priority)
+        ranking.candidates.push(PriorityCandidate { entity_id: id, priority, index: i })
+    }
+    ranking.candidates.sort_by { a, b => cmp_candidate_desc(a, b) }
+    ranking
+}
+
+/// Select using the configured per-entity estimate. The dedicated loop also
+/// measures complete encoded packets before committing priority resets.
+pub fn InterestManager.select_for_client(
+    mut m: InterestManager,
+    client_id: u64,
+    viewer_pos_mm: floki_graph.PointMm,
+    entities: [EntityNetState],
+) -> InterestSelection fails { floki_core.FlokiError } {
+    let ranked = rank_interest(m, client_id, viewer_pos_mm, entities)?
+    let count = std.num.min(ranked.candidates.len(), m.cfg.max_bytes_per_tick / m.cfg.estimated_entity_bytes)
+    let selected = Vec.with_capacity<u64>(count)
+    for i in 0u64..count {
+        let id = ranked.candidates[i].entity_id
+        selected.push(id)
+        ranked.priorities.insert(id, 0.0)
+    }
+    m.client_priorities.insert(client_id, move ranked.priorities)
+    InterestSelection {
+        selected_ids: move selected,
+        full_rate_count: ranked.full,
+        half_rate_count: ranked.half,
+        quarter_rate_count: ranked.quarter,
+        culled_count: ranked.culled,
+        deferred_count: ranked.candidates.len() - count,
+        estimated_bytes: count * m.cfg.estimated_entity_bytes,
+    }
+}
+
+/// Outbound interest-filtered snapshot packet addressed to one connected client.
+@derive(Eq)
+pub struct DedicatedOutboundPacket {
+    pub client_id: u64
+    pub seq: u16
+    pub wire_bytes: Vec<u8>
+    pub replicated_entity_count: u64
+}
+
+/// Summary produced by one tick of `DedicatedServerLoop`.
+@derive(Eq)
+pub struct DedicatedTickReport {
+    pub tick: u64
+    pub world_blake3_hex: str
+    pub acked_states: Vec<(u64, AckedPlayerState)>
+    pub outbound_packets: Vec<DedicatedOutboundPacket>
+}
+
+
+/// Zero-GPU headless dedicated server loop uniting authoritative kinematics,
+/// lag-compensation hitbox recording, spatial interest management, delta snapshot
+/// encoding, and per-tick BLAKE3 authoritative world hashing.
+pub struct DedicatedServerLoop {
+    priv server: AuthoritativeServer
+    priv rewind: RewindHistory
+    priv interest: InterestManager
+    priv world_entities: Vec<EntityNetState> = []
+    priv clients: Vec<DedicatedClientSession> = []
+    priv mac_key: Option<[u8; 32]> = .None
+}
+
+pub fn DedicatedServerLoop.new(
+    kin_cfg: KinematicsConfig,
+    interest_cfg: InterestConfig,
+    move obstacles: Vec<floki_math.Aabb>,
+    rewind_capacity: u64,
+    mac_key: Option<[u8; 32]>,
+) -> DedicatedServerLoop fails { floki_core.FlokiError } {
+    if interest_cfg.max_bytes_per_tick <= ENVELOPE_HEADER_BYTES + FRAGMENT_HEADER_BYTES {
+        fail .Invalid { field: "dedicated.packet_budget" }
+    }
+    let server = AuthoritativeServer.new(kin_cfg, move obstacles)?
+    let rewind = RewindHistory.new(rewind_capacity)?
+    let interest = InterestManager.new(interest_cfg)?
+    DedicatedServerLoop { server, rewind, interest, mac_key }
+}
+
+pub fn DedicatedServerLoop.tick(d: DedicatedServerLoop) -> u64 { d.server.tick() }
+pub fn DedicatedServerLoop.rewind_history(d: DedicatedServerLoop) -> view RewindHistory { d.rewind }
+
+pub fn DedicatedServerLoop.connect_client(
+    mut d: DedicatedServerLoop, client_id: u64, spawn: PlayerKinematics,
+) -> () fails { floki_core.FlokiError } {
+    d.server.add_player(client_id, spawn)?
+    d.clients.push(DedicatedClientSession { client_id })
+    d.clients.sort_by { a, b => a.client_id.cmp(b.client_id) }
+}
+
+pub fn DedicatedServerLoop.set_world_entities(
+    mut d: DedicatedServerLoop, move entities: Vec<EntityNetState>,
+) -> () {
+    d.world_entities = move entities
+}
+
+pub fn DedicatedServerLoop.submit_client_input(
+    mut d: DedicatedServerLoop, client_id: u64, input: PlayerMoveInput,
+) -> bool fails { floki_core.FlokiError } {
+    d.server.submit_input(client_id, input)?
+}
+
+priv fn canonical_f64_bits(x: f64) -> u64 {
+    if x == 0.0 { 0u64 } else { std.f64.to_bits(x) }
+}
+
+priv fn hash_vector(mut buf: std.bytes.Bytes, v: floki_math.Vec3) -> () {
+    buf.push_u64_le(canonical_f64_bits(v.x))
+    buf.push_u64_le(canonical_f64_bits(v.y))
+    buf.push_u64_le(canonical_f64_bits(v.z))
+}
+
+/// Hash simulation rules and committed world state. Queued commands and
+/// packet delivery order are connection state outside the completed tick.
+pub fn DedicatedServerLoop.world_blake3_hex(d: DedicatedServerLoop) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("floki.netcode.dedicated.v2\0")
+    buf.push_u64_le(d.server.tick())
+    let cfg = d.server.config()
+    buf.push_u64_le(cfg.tick_rate.hz())
+    buf.push_u64_le(canonical_f64_bits(cfg.max_walk_speed))
+    buf.push_u64_le(canonical_f64_bits(cfg.max_sprint_speed))
+    buf.push_u64_le(canonical_f64_bits(cfg.ground_accel))
+    buf.push_u64_le(canonical_f64_bits(cfg.air_accel))
+    buf.push_u64_le(canonical_f64_bits(cfg.ground_friction))
+    buf.push_u64_le(canonical_f64_bits(cfg.gravity))
+    buf.push_u64_le(canonical_f64_bits(cfg.jump_speed))
+    buf.push_u64_le(canonical_f64_bits(cfg.floor_y))
+    buf.push_u64_le(d.server.obstacles.len())
+    for box in d.server.obstacles {
+        hash_vector(mut buf, box.min)
+        hash_vector(mut buf, box.max)
+    }
+
+    buf.push_u64_le(d.clients.len())
+    for client in d.clients {
+        let id = client.client_id
+        buf.push_u64_le(id)
+        if d.server.players.get_view(id) is .Some(player) {
+            buf.push_u32_le(player.last_processed_seq)
+            hash_vector(mut buf, player.state.pos)
+            hash_vector(mut buf, player.state.vel)
+            buf.push_u64_le(canonical_f64_bits(player.state.yaw_rad))
+            hash_vector(mut buf, player.state.half_extents)
+            buf.push_byte(if player.state.grounded { 1 } else { 0 })
+        }
+    }
+
+    let sorted_ents = d.world_entities.clone()
+    sorted_ents.sort_by { a, b => a.entity_id.cmp(b.entity_id) }
+    buf.push_u64_le(sorted_ents.len())
+    for e in sorted_ents {
+        buf.push_u64_le(e.entity_id)
+        buf.push_u64_le(e.pos_mm.x.cast_unsigned())
+        buf.push_u64_le(e.pos_mm.y.cast_unsigned())
+        buf.push_u64_le(e.pos_mm.z.cast_unsigned())
+        buf.push_u32_le(e.vel_mm_s[0].cast_unsigned())
+        buf.push_u32_le(e.vel_mm_s[1].cast_unsigned())
+        buf.push_u32_le(e.vel_mm_s[2].cast_unsigned())
+        buf.push_u64_le(canonical_f64_bits(e.rot.x))
+        buf.push_u64_le(canonical_f64_bits(e.rot.y))
+        buf.push_u64_le(canonical_f64_bits(e.rot.z))
+        buf.push_u64_le(canonical_f64_bits(e.rot.w))
+        buf.push_u16_le(e.health)
+        buf.push_u16_le(e.state_flags)
+        buf.push_u32_le(e.custom_bits)
+    }
+    std.enc.hex_str(std.hash.blake3(buf.view_of()))
+}
+
+/// The codec limit applies after interest filtering. Validate the entire ID
+/// namespace and all rotations, including actors invisible to every player.
+priv fn validate_world_entities(entities: [EntityNetState]) -> () fails { floki_core.FlokiError } {
+    let ids = Set.new<u64>()
+    for entity in entities {
+        if !ids.insert(entity.entity_id) { fail .Invalid { field: "snapshot.duplicate_entity_id" } }
+        let _ = pack_quat_48_bits(entity.rot)?
+    }
+}
+
+/// Step the headless dedicated server by one fixed tick: advance players, record
+/// hitboxes into `RewindHistory`, generate interest-filtered delta snapshot packets
+/// per client, and return the authoritative BLAKE3 world digest.
+pub fn DedicatedServerLoop.step_tick(
+    mut d: DedicatedServerLoop,
+) -> DedicatedTickReport fails { floki_core.FlokiError } {
+    // Prepare all client plans before consuming pending inputs or history.
+    let server = d.server.clone()
+    let acked = server.step_tick()?
+    let tick = server.tick()
+
+    // Build combined entity list (players + world entities) and record hitboxes.
+    let all_entities = d.world_entities.clone()
+    let hitbox_poses: Vec<HitboxPose> = []
+    for pair in acked {
+        let cid = pair.0
+        let ack_state = pair.1.clone()
+        let st = ack_state.state
+        all_entities.push(EntityNetState {
+            entity_id: cid,
+            pos_mm: st.position_mm(),
+            vel_mm_s: [
+                std.f64.round(st.vel.x * 1000.0).to_i32(),
+                std.f64.round(st.vel.y * 1000.0).to_i32(),
+                std.f64.round(st.vel.z * 1000.0).to_i32(),
+            ],
+            rot: st.orientation(),
+            health: 100,
+            state_flags: if st.grounded { 1 } else { 0 },
+            custom_bits: ack_state.last_processed_input_seq,
+        })
+        hitbox_poses.push(HitboxPose {
+            entity_id: cid,
+            center: floki_math.vec3(st.pos.x, st.pos.y + st.half_extents.y, st.pos.z),
+            half_extents: st.half_extents,
+            orientation: st.orientation(),
+        })
+    }
+    validate_world_entities(all_entities.view_of())?
+    let plans = Vec.with_capacity<ReplicationPlan>(d.clients.len())
+    for client in d.clients {
+        let .Some(player) = server.player_state(client.client_id) else { fail .OutOfRange }
+        plans.push(plan_replication(
+            client, d.interest, tick, player.position_mm(), all_entities.view_of(), d.mac_key,
+        )?)
+    }
+    d.rewind.record(HitboxSnapshot { tick, poses: move hitbox_poses })?
+    d.server = move server
+    let outbound = Vec.with_capacity<DedicatedOutboundPacket>(plans.len())
+    let index: u64 = 0
+    for plan in move plans {
+        outbound.push(commit_replication(mut d.clients[index], mut d.interest, move plan))
+        index += 1
+    }
+    let digest = d.world_blake3_hex()
+    DedicatedTickReport {
+        tick,
+        world_blake3_hex: digest,
+        acked_states: move acked,
+        outbound_packets: move outbound,
+    }
+}

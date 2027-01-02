@@ -39,7 +39,7 @@ The dimension lines show the two projected spans in each axial view. Dimensions 
 
 ## Use your own world
 
-`floki plan WORLD.json NEW.html [PART_INDEX TIME_NS CUT_M]` accepts the [world manifest](../pkg/graph/graph.blood). The optional arguments select a zero-based part, an absolute nanosecond within that part and a finite world Y height in metres. Defaults are 0, 0 and 1.2. The example at 1000000000 ns selects the second shot at its cut. Invalid options, unsupported physics bindings, duplicate identities and existing output paths fail.
+`floki plan WORLD.json NEW.html [PART_INDEX TIME_NS CUT_M]` accepts the [world manifest](../pkg/graph/manifest.blood). The optional arguments select a zero-based part, an absolute nanosecond within that part and a finite world Y height in metres. Defaults are 0, 0 and 1.2. The example at 1000000000 ns selects the second shot at its cut. Invalid options, unsupported physics bindings, duplicate identities and existing output paths fail.
 
 [Room dressing](../pkg/render/scene_builder.blood) supplies the components of each named fixture, including generated clutter. The calibration block occupies X = 0.75 to 1.25, Y = 0 to 0.6 and Z = −0.25 to 0.25 m before display rounding. The [native check](../pkg/render/plan/world_tests.blood) allows 0.000001 m for the float32 instance records. The camera axis runs from the evaluated eye to the focus point. The path samples the shot, independently of the chosen drawing time. The two gate results project the bounds centre through the actual wide and vertical matrices. A centre can fall outside while part of the object remains in frame. A centre inside can be occluded.
 
