@@ -66,7 +66,7 @@ the contacted chain. They take no host-solved tick data. Check each
 snapshot with `scene.unpack` and compare against the approved CPU state
 and geometry checks. The largest snapshot occupies 131,072 bytes. Stream
 snapshots in tick order to bound host memory. The [resident plan](../gpu/solver/pile.blood)
-can retain all 1,200 snapshots with `solver_pile(target, move input, budget, true)`. The [device tests](../cli/torture_dynamics_device_tests.blood)
+can retain all 1,200 snapshots with `solver_pile(target, move input, budget, true)`. The [device tests](../cli/torture/dynamics_device_tests.blood)
 compare each captured tower and lintel state with its independent reference.
 
 ## Convex rigid contact
