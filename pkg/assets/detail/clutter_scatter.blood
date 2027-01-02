@@ -1,0 +1,165 @@
+namespace floki_assets
+
+/// Request classes in priority order, typically large props first.
+/// The footprint is a bounding sphere about the embedded anchor.
+@derive(Copy, Eq)
+pub struct ClutterClass {
+    pub count: u32
+    pub radius: f64
+}
+
+@derive(Copy, Eq)
+pub struct ClutterObstacle {
+    pub low: Vec3f
+    pub high: Vec3f
+}
+
+pub struct ScatterOptions {
+    pub seed: u64
+    pub minimum_distance: f64
+    pub up: Vec3f
+    pub max_slope_rad: f64
+    pub max_bend_rad: f64
+    pub edge_clearance: f64 = 0.0
+    pub allow_overhang: bool = false
+    pub embed_depth: f64 = 0.0
+    pub attempts: u32 = 30
+}
+
+/// The local up axis maps to normal, then yaw rotates around it. The
+/// signed distance from the hit plane to position is -embed_depth.
+@derive(Copy, Eq)
+pub struct ClutterInstance {
+    pub position: floki_math.Vec3
+    pub normal: Vec3f
+    pub yaw_rad: f32
+    pub radius: f64
+    pub triangle: u64
+    pub class_index: u32
+}
+
+priv fn scatter_count(mesh: RawMesh, options: ScatterOptions, classes: [ClutterClass],
+    obstacles: [ClutterObstacle]) -> u64 fails { Error } {
+    if !(options.minimum_distance > 0.0 && std.f64.is_finite(options.minimum_distance * options.minimum_distance) &&
+        options.max_slope_rad >= 0.0 && options.max_slope_rad <= std.f64.PI &&
+        options.max_bend_rad >= 0.0 && options.max_bend_rad <= std.f64.PI &&
+        options.edge_clearance >= 0.0 && std.f64.is_finite(options.edge_clearance) &&
+        options.embed_depth >= 0.0 && std.f64.is_finite(options.embed_depth)) ||
+        options.attempts == 0 || classes.len() > std.u32.MAX.to_u64() {
+        fail .InvalidParam { field: "scatter.options" }
+    }
+    let count = 0u64
+    for kind in classes {
+        if kind.radius < 0.0 || !std.f64.is_finite(4.0 * kind.radius * kind.radius) {
+            fail .InvalidParam { field: "scatter.radius" }
+        }
+        count += kind.count.to_u64()
+    }
+    if count > std.u32.MAX.to_u64() { fail .LimitExceeded { limit: std.u32.MAX.to_u64(), declared: count } }
+    // Keep integer grid coordinates representable with cell-level
+    // resolution in f64, including anchors shifted by the embed depth.
+    for p in mesh.positions {
+        if (p.to_vec3().length() + options.embed_depth) / options.minimum_distance > 1.0e15 {
+            fail .InvalidParam { field: "scatter.grid_extent" }
+        }
+    }
+    for box in obstacles {
+        if !box.low.is_finite() || !box.high.is_finite() || box.low.x > box.high.x ||
+            box.low.y > box.high.y || box.low.z > box.high.z {
+            fail .InvalidParam { field: "scatter.obstacle" }
+        }
+    }
+    count
+}
+
+priv fn scatter_obstructed(p: floki_math.Vec3, radius: f64, obstacles: [ClutterObstacle]) -> bool {
+    for box in obstacles {
+        let q = floki_math.vec3(
+            std.f64.clamp(p.x, box.low.x.to_f64(), box.high.x.to_f64()),
+            std.f64.clamp(p.y, box.low.y.to_f64(), box.high.y.to_f64()),
+            std.f64.clamp(p.z, box.low.z.to_f64(), box.high.z.to_f64()),
+        )
+        let d = p.sub(q)
+        if d.dot(d) <= radius * radius { return true }
+    }
+    false
+}
+
+priv fn scatter_annulus(mesh: RawMesh, surface: ScatterSurface, anchor: ClutterInstance, radius: f64,
+    options: ScatterOptions, mut random: floki_core.Seed) -> Option<SurfaceHit> {
+    let edge = 3 * anchor.triangle
+    let normal = surface.topology.normals[anchor.triangle]
+    let center = anchor.position.add(normal.scale(options.embed_depth))
+    let start = SurfaceHit { face: anchor.triangle, point: center }
+    let r = std.f64.max(options.minimum_distance, anchor.radius + radius)
+    let length = r * std.f64.sqrt(1.0 + 3.0 * random.unit())
+    let (s, c) = std.f64.sin_cos(std.f64.TAU * random.unit())
+    let step = surface.tangents[edge].scale(c * length).add(surface.inward[edge].scale(s * length))
+    scatter_walk(mesh, surface, start, step)
+}
+
+/// Bridson (2007), adapted to indexed surfaces. Restart from the area
+/// distribution on exhausted components. Occasional independent seeds
+/// also let disconnected islands compete for a limited placement count.
+/// Saturation returns a shorter vector. No placement constraint relaxes.
+pub fn clutter_scatter(mesh: RawMesh, classes: [ClutterClass], obstacles: [ClutterObstacle],
+    options: ScatterOptions) -> Vec<ClutterInstance> fails { Error } {
+    let count = scatter_count(mesh, options, classes, obstacles)?
+    let surface = scatter_surface(mesh, options)?
+    if surface.faces.is_empty() || count == 0 { return [] }
+    let random = floki_core.Seed { state: options.seed }
+    // A caller can ask for more than fits the surface. Reserve a bounded
+    // prefix, then grow geometrically with the number actually placed.
+    let capacity = std.num.min(count, 4096u64)
+    let grid = scatter_grid(options.minimum_distance, capacity)
+    let items = Vec.with_capacity<ClutterInstance>(capacity)
+    let active = Vec.with_capacity<u64>(capacity)
+    let search = ClearanceSearch {
+        seen: Vec.filled<u64>(surface.topology.normals.len(), 0),
+        stack: Vec.with_capacity<u64>(surface.topology.normals.len()), stamp: 0,
+    }
+    for class_index in 0u64..classes.len() {
+        let kind = classes[class_index]
+        let target = items.len() + kind.count.to_u64()
+        let margin = options.edge_clearance + (if options.allow_overhang { 0.0 } else { kind.radius })
+        active.clear()
+        while items.len() < target {
+            let restart = active.is_empty()
+            let slot = if restart { 0u64 } else { random.next() % active.len() }
+            let before = items.len()
+            for attempt in 0u32..options.attempts {
+                let hit = if restart || (attempt == 0 && random.next() % 16 == 0) {
+                    scatter_seed(mesh, surface, mut random)
+                } else {
+                    let anchor = items[active[slot]]
+                    let .Some(local) = scatter_annulus(mesh, surface, anchor, kind.radius, options, mut random) else { continue }
+                    local
+                }
+                let normal = surface.topology.normals[hit.face]
+                let position = hit.point.sub(normal.scale(options.embed_depth))
+                if !scatter_clear(grid, items, position, kind.radius) ||
+                    scatter_obstructed(position, kind.radius, obstacles) ||
+                    !scatter_supported(mesh, surface, hit, margin, mut search) { continue }
+                let item = ClutterInstance {
+                    position, normal: Vec3f.from_vec3(normal), triangle: hit.face,
+                    yaw_rad: (std.f64.TAU * random.unit()).to_f32(),
+                    class_index: class_index.to_u32(), radius: kind.radius,
+                }
+                if items.len() == capacity {
+                    capacity = std.num.min(2 * capacity, count)
+                    grid = scatter_grid(options.minimum_distance, capacity)
+                    for placed in items { scatter_insert(mut grid, placed) }
+                }
+                scatter_insert(mut grid, item)
+                active.push(items.len())
+                items.push(item)
+                break
+            }
+            if items.len() == before {
+                if restart { break }
+                let _ = active.swap_remove(slot) ?? 0u64
+            }
+        }
+    }
+    move items
+}
