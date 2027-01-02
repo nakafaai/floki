@@ -100,7 +100,6 @@ Follow [Write your first shot](docs/production-guide.md#author-a-shot-in-blood) 
 
 | Project | What it demonstrates |
 | --- | --- |
-| [Tide Tower](docs/tide-tower.md) | Co-op drawbridge game with deterministic input replay. |
 | [Kestrel](docs/station.md) | Two-camera orbital fracture audited on the CPU. |
 | [After Rain](docs/after-rain.md) | Forest clearing framed for both widescreen and portrait. |
 | [Helio](docs/helio.md) | Offline CPU export of meshes, volumes, EXR plates, PNGs, and stereo audio. |
@@ -122,7 +121,7 @@ See [docs/showcase.md](docs/showcase.md) for transcripts and credits, and [docs/
 
 ## Platforms
 
-- **Windows:** Direct3D 12, DXR, Vulkan, NVENC, and native desktop playback ([Windows guide](docs/dxr-query.md), [desktop player](pkg/desktop/README.md)).
+- **Windows:** Direct3D 12, DXR, Vulkan, NVENC, and native desktop game playback ([Windows guide](docs/dxr-query.md), [game viewer](pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold)).
 - **Apple silicon:** Metal 3, VideoToolbox, AudioToolbox, native Metal film host capture/delivery, and standalone Metal film takes ([Apple guide](docs/apple-probe.md), [film host guide](pkg/film_host/README.md), [Metal film guide](pkg/film_metal/README.md)).
 - **Linux:** CPU verification, offline planning, and desktop game builds ([CI workflow](.github/workflows/ci.yml)).
 - **Web, mobile, and consoles:** Portable WASI game builds, Android and iOS native session libraries, and console HAL adapters ([export guide](pkg/mobile_web/README.md)).
@@ -133,7 +132,7 @@ Hardware execution requires explicit `--enable-hardware` opt-in. See the [backen
 
 Floki is organized as a strict acyclic Blood workspace where core engine libraries stay free of host I/O and platform drivers live at the edges.
 
-- [Canonical 6-layer, 50-package architecture](ARCHITECTURE.md) (machine-checked by `floki check-arch`)
+- [Canonical 6-layer, 49-package architecture](ARCHITECTURE.md) (machine-checked by `floki check-arch`)
 - [Production pipeline and package map](docs/production-guide.md#workspace-dependency-graph)
 - [Source boundary and Pure Blood inventory](docs/source-boundary.md)
 - [Architecture decisions](docs/adr/0002-unified-game-cinema-companion.md) ([Companion](docs/adr/0003-live-companion-viewport.md) · [Film pipeline](docs/adr/0005-film-pipeline.md) · [Cinema core](docs/adr/0006-cinema-core-pure-blood.md) · [Game pipeline](docs/adr/0007-game-pipeline.md) · [Film show boundary](docs/adr/0008-film-runtime-show-boundary.md))
