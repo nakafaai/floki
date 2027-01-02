@@ -33,7 +33,7 @@
 
 [replay.blood](replay.blood) ties controller, interaction world, triggers, and AI into `GameSession`:
 
-- [Game saves](save/record.blood) use a typed `GameSnapshotState`. Call `session.save_v1()?`, `encode_save(save)?`, `decode_save(bytes)?` and `GameSession.restore_v1(save, move walls)?`. Restore verifies the canonical static wall digest before returning a live session. Mutating a sealed snapshot invalidates its digest.
+- [Game saves](save/record.blood) use a typed `GameSave` and `GameSnapshotState`. Call `session.save()?`, `encode_save(save)?`, `decode_save(bytes)?` and `GameSession.restore(save, move walls)?`. Restore verifies the canonical static wall digest before returning a live session. Mutating a sealed snapshot invalidates its digest.
 - `GameSession.step` validates all frame inputs up front (including authoritative interaction reach and vehicle kinematics), executes atomically via staged commit, and applies hide-spot concealment and peek clamps immediately on entry ticks before stalker vision.
 - [Input tapes](save/tape.blood) record fixed-step `InputFrame` sequences including microphone, sound cues and vehicle input. `InputReplayLog.encode` and `InputReplayLog.decode` preserve the complete initial save, consecutive inputs and expected final hash. `execute_replay_log` checks integrity and wall identity before stepping and reports whether the final state matches.
 

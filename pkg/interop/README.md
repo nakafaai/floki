@@ -89,7 +89,7 @@ let back = codec.decode_report(bytes.view_of())?
 back.require_clean()?
 ```
 
-The document has one identity node and one mesh in right-handed Y-up metres. Each distinct material name gets one indexed primitive and a same-named, nonmetallic placeholder. Names sort lexically and faces sort by full ID within each name. Each polygon starts at its lowest point ID and follows the original winding. This gives the same fan and triangle IDs as `SceneInstanceV2.from_sop`. A vertex is shared only within one primitive for the same point ID and equal source UV. Distinct UVs stay split even when they round to the same binary32 pair.
+The document has one identity node and one mesh in right-handed Y-up metres. Each distinct material name gets one indexed primitive and a same-named, nonmetallic placeholder. Names sort lexically and faces sort by full ID within each name. Each polygon starts at its lowest point ID and follows the original winding. This gives the same fan and triangle IDs as `SceneInstance.from_sop`. A vertex is shared only within one primitive for the same point ID and equal source UV. Distinct UVs stay split even when they round to the same binary32 pair.
 
 ### Trace a decoded corner
 

@@ -20,7 +20,7 @@ Pick **Gate**. Its reference extent is 1 × 0.625 × 0.0625 m along X, Y and Z. 
 
 Use one local datum for the whole plan. With a distant site, call [to_camera_relative_m](../pkg/graph/world_partition.blood) on every integer millimetre position with the same origin before creating boxes or admitting vertices. Keep the site origin with your source. Use the same frame for pivots, eye, targets and cut level. At 100 km, adjacent float32 positions are 0.0078125 m apart. Rounding absolute positions first erases a 2 mm gap. The [shifted control](../pkg/render/plan/survey_tests.blood) requires the gap within 0.0000001 m after rebasing.
 
-The pose bridge rejects spacing above 0.0001 m. A plan also refuses coarse admitted bounds with `plan.local_frame`. This is a resolution check. It cannot recover digits lost before admission. Already-quantized boxes and SceneV2 vertices must originate in the local frame. Measurement tolerances describe the supplied geometry only.
+The pose bridge rejects spacing above 0.0001 m. A plan also refuses coarse admitted bounds with `plan.local_frame`. This is a resolution check. It cannot recover digits lost before admission. Already-quantized boxes and RenderScene vertices must originate in the local frame. Measurement tolerances describe the supplied geometry only.
 
 The datum is world (0, 0, 0). Positions use right-handed metres with +Y up, consistent with [glTF 2.0 coordinate units](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#coordinate-system-and-units). Floki cameras look along local −Z. A positive rotation about +Y moves +X toward −Z. The manifest stores degrees. Hinge records store radians.
 
@@ -49,10 +49,10 @@ The calibration room has six shell groups, eight props and ten wall markings. Ch
 
 ## Use a typed scene
 
-In a Floki workspace with [render](../pkg/render/README.md#measure-a-scene) and [Companion](../pkg/companion/README.md#open-an-offline-plan), pass an admitted `floki_render.SceneV2` to the following function.
+In a Floki workspace with [render](../pkg/render/README.md#measure-a-scene) and [Companion](../pkg/companion/README.md#open-an-offline-plan), pass an admitted `floki_render.RenderScene` to the following function.
 
 ```blood
-priv fn inspect(scene: floki_render.SceneV2) -> str fails { floki_core.FlokiError } {
+priv fn inspect(scene: floki_render.RenderScene) -> str fails { floki_core.FlokiError } {
     let plan = scene.plan()?
     floki_companion.plan_document(plan, 1.2)?
 }

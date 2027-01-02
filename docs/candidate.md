@@ -70,7 +70,7 @@ Keep precisely the following entries and the four device directories in `evidenc
 | `sbom.json` | Byte-for-byte match with the regenerated inventory. |
 | `clean-build.json`, `build.log`, `rebuilt` | Independently pinned receipt, actual log and byte-identical executable from the clean rebuild. |
 | `rollback-tree.txt`, `rollback-build.json`, `rollback/`, `restored/` | The old listing and build match the reviewed revision. Reopen the previous payload and the restored installation separately. Each must match the pinned old artifact and binary, including all guides, licenses and assets. |
-| `frame-v1.bin`, `frame-v2.bin`, `restored-v1.bin` | The original 32-byte capture and restored copy remain reviewed evidence. The current [frame codec](../pkg/core/frame_v2.blood) accepts only canonical 48-byte v2 records and must reject `frame-v1.bin` without conversion. The reviewer checks that `frame-v2.bin` round-trips and preserves the original width, height, frame, time and seed with no feature bits or view ID. The restored 32 bytes must match the original. |
+| `frame-v1.bin`, `frame-v2.bin`, `restored-v1.bin` | The original 32-byte capture and restored copy remain reviewed evidence. The current [frame codec](../pkg/core/frame_packet.blood) accepts only canonical 48-byte v2 records and must reject `frame-v1.bin` without conversion. The reviewer checks that `frame-v2.bin` round-trips and preserves the original width, height, frame, time and seed with no feature bits or view ID. The restored 32 bytes must match the original. |
 
 Keep historical `parity-reference.json` and `parity-candidate.json` files outside `evidence/`. The [inventory check](../pkg/cli/candidate/bundle.blood) rejects either extra file before reading any device proof.
 

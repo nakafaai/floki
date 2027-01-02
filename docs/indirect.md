@@ -53,7 +53,7 @@ shade_scene(scene: floki_render.PbrScene, materials: [Material], medium: Medium,
     query: Request, options: Shading, donors: [Indirect]) -> CameraLight
 ```
 
-- **Standalone geometry.** Give every [primitive](../pkg/render/transport/wavefront/pipeline.blood) a unique stable `Surface.id` and a zero-based `Surface.material`. Use metres and a finite, nondegenerate direction. The camera normalizes it. Only the primary segment is clipped. For a `SceneRayV2`, use `ray.ray()` and copy both distances from `ray.interval()` into `near_m` and `far_m`. Standalone intersections use an open interval. The ray epsilon suppresses self-intersections. After a bounce inside a closed triangle shell, an outward crossing of the innermost medium and material may lie closer than this epsilon. The integrator keeps the positive travel distance for absorption and scattering.
+- **Standalone geometry.** Give every [primitive](../pkg/render/transport/wavefront/pipeline.blood) a unique stable `Surface.id` and a zero-based `Surface.material`. Use metres and a finite, nondegenerate direction. The camera normalizes it. Only the primary segment is clipped. For a `SceneRay`, use `ray.ray()` and copy both distances from `ray.interval()` into `near_m` and `far_m`. Standalone intersections use an open interval. The ray epsilon suppresses self-intersections. After a bounce inside a closed triangle shell, an outward crossing of the innermost medium and material may lie closer than this epsilon. The integrator keeps the positive travel distance for absorption and scattering.
 - **Bound scene.** Use [`shade_scene`](../pkg/render/indirect/scene.blood) with `scene.request(x, y, sample)?` or `scene.request_at` to retain the lens, mask, half-open triangle edges and inclusive camera clip rules. Start with `scene.config().frame` and `scene.config().seed`. Supply the paints in ascending binding ID order, including masked slots. Visible slots must match the exposure's emission. The query must match the lens exactly.
 - **Replay.** Set `query.pixel` to the absolute pixel number and increment `query.sample` for independent estimates. Keep the seed, view, cut, frame and sample addresses fixed when comparing a control. Increase `Frame.cut` on a shot change and `Frame.epoch` on a discontinuity such as a material relink. Use a different `Frame.view` for every camera.
 
@@ -105,16 +105,16 @@ For a fresh estimate set `history_limit: 0` and pass `[]`. Accumulate independen
 
 ## Reproject a moving camera
 
-For centre samples in a bound scene, [`shade_motion`](../pkg/render/indirect/motion.blood) can select a donor directly from the [raster history](../pkg/render/scene_v2/history.blood).
+For centre samples in a bound scene, [`shade_motion`](../pkg/render/indirect/motion.blood) can select a donor directly from the [raster history](../pkg/render/scene/history.blood).
 
 ```text
 shade_motion(scene: floki_render.PbrScene, materials: [Material], medium: Medium,
-    query: Request, options: Shading, mapping: floki_render.SceneHistoryV2,
-    old_window: floki_render.SceneWindowV2, previous: [CameraLight])
+    query: Request, options: Shading, mapping: floki_render.SceneHistory,
+    old_window: floki_render.SceneWindow, previous: [CameraLight])
     -> MotionLight fails { floki_core.FlokiError }
 ```
 
-1. Keep one raster history per view. Start it with `SceneHistoryV2.start` on a rasterized window. Save that window's camera results in row-major order, including misses.
+1. Keep one raster history per view. Start it with `SceneHistory.start` on a rasterized window. Save that window's camera results in row-major order, including misses.
 2. Advance the raster history with the current tile. Pass this new mapping with the old window and previous camera results. Use `scene.request` at the pixel centre and leave both donor fields at zero. A reused raster mapping requires a valid old window of at most 65,536 pixels.
 3. Read `result.light.radiance()`. The motion vector points from the previous position to the current pixel centre, in pixels. `result.reason` reports the raster decision and `result.source` identifies the proposed previous pixel. Check `result.light.reused` and `result.light.reset` for the final transport decision. A cropped-out donor, exposed background or shot boundary uses fresh lighting.
 

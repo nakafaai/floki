@@ -20,7 +20,7 @@
 - Advances `TypewriterState` in milliseconds or exact 240 Hz rational ticks with comma and sentence punctuation pauses, character or word reveal mode, and `skip_to_end`.
 - Queues interpolated `<<command>>` events in deterministic emission order via `drain_commands`.
 - [Typed checkpoints](checkpoint.blood) use `StoryDirector.checkpoint()` and `StoryDirector.restore_checkpoint(program, checkpoint)?`. They preserve sorted variable and visit tables, pending commands, the active typewriter and already presented choices. Restore matches choices to the compiled instructions without replaying commands. The [game host](../host/checkpoint.blood) encodes this state directly in binary.
-- The separate `StorySaveV1` API used by narrative JSON consumers keeps its BLAKE3 digest and requires explicit current versions on both the envelope and payload.
+- The separate `StorySave` API used by narrative JSON consumers keeps its BLAKE3 digest and requires explicit current versions on both the envelope and payload.
 
 ## Internationalization and bidi run tagging
 

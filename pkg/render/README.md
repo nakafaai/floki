@@ -20,7 +20,7 @@ Use [shot_plan(world, part, t)](plan/world.blood) for a serialized room. Choose 
 
 The [calibration test](plan/world_tests.blood) and [renderer suite](pipeline_tests.blood) load the Pure Blood `floki_graph.calibration_studio()` preset directly in memory, check the first prop against its known coordinates, and replace it with a chair. The same logical ID now owns several solids. A second object with an identical name in the set fails admission. The inventory includes surface markings with a separate decal identity and excludes them from solid proximity checks. See [the plan guide](../../docs/scene-plan.md) for units, drawing controls and the scope of envelope checks.
 
-Call [SceneV2.plan()](plan/survey.blood) on an admitted exposure. Read `plan.sheet().items` for the actual world triangles, stable IDs, provider paths and world-axis bounds in metres. The motion line joins previous and current bounds centres only when every corner has history. Masked geometry stays in the inventory.
+Call [RenderScene.plan()](plan/survey.blood) on an admitted exposure. Read `plan.sheet().items` for the actual world triangles, stable IDs, provider paths and world-axis bounds in metres. The motion line joins previous and current bounds centres only when every corner has history. Masked geometry stays in the inventory.
 
 For contact geometry, call `ScenePlan.new(title)?` and `plan.add_box(label, solid)?` with the same oriented solids used by the physics queries. Keep each returned slot for [plan.swing](plan/checks.blood). Call `plan.bearing(receiver, underside, tolerance_m)?` with the two original surface IDs. Inspect the signed gaps and edge margin even when a bearing fails. The continuous sweep reports a lower bound and a sampled witness in metres. The 49-point line is a drawing aid. See the [independent measurement tests](plan/survey_tests.blood).
 
@@ -90,17 +90,17 @@ Run `blood --frozen test pkg/render/comp/pixels_tests.blood pkg/render/comp/lut_
 
 ## Scene v2 reference
 
-Build one [SceneV2](scene_v2/types.blood) for a rational frame, stage revision and seed. Supply triangle corners in world metres with face-varying UVs and optional previous positions. [SceneInstanceV2.from_sop](scene_v2/sop.blood) also accepts a verified cooked mesh, placement and material name table. Keep the provider ID and prim path. Stable IDs are 128-bit values. Numeric slots belong to one exposure. The renderer and [GLB exporter](../interop/README.md#export-an-edited-polygon-mesh-to-glb) derive the same ordered triangle IDs from the [polygon mesh](../graph/mesh.blood). Preserve the export map to trace a pick back to source corners.
+Build one [RenderScene](scene/types.blood) for a rational frame, stage revision and seed. Supply triangle corners in world metres with face-varying UVs and optional previous positions. [SceneInstance.from_sop](scene/sop.blood) also accepts a verified cooked mesh, placement and material name table. Keep the provider ID and prim path. Stable IDs are 128-bit values. Numeric slots belong to one exposure. The renderer and [GLB exporter](../interop/README.md#export-an-edited-polygon-mesh-to-glb) derive the same ordered triangle IDs from the [polygon mesh](../graph/mesh.blood). Preserve the export map to trace a pick back to source corners.
 
-Use [SceneViewV2.new](scene_v2/camera.blood) with a nonzero view ID, extent, row-major perspective matrix and visibility mask. Pass the two independently framed lenses to [raster_pair](scene_v2/raster.blood). For larger frames, iterate each view's `strips()` in order. Rasterize `strip.output` for raw samples or `strip.input` for ink, then crop with `tile.ink(style, strip.output)`. Each window permits 65,536 pixels and 1,048,576 fragments. Subdivide on overflow.
+Use [SceneView.new](scene/camera.blood) with a nonzero view ID, extent, row-major perspective matrix and visibility mask. Pass the two independently framed lenses to [raster_pair](scene/raster.blood). For larger frames, iterate each view's `strips()` in order. Rasterize `strip.output` for raw samples or `strip.input` for ink, then crop with `tile.ink(style, strip.output)`. Each window permits 65,536 pixels and 1,048,576 fragments. Subdivide on overflow.
 
-[Pick](scene_v2/visibility.blood) uses absolute top-left pixel coordinates. It reports the first covered surface, source path, world position, UV, geometric normal, original barycentrics, axial depth and ray distance. Cutouts reject zero alpha or alpha below the threshold. A thin sheet contributes `alpha * (1 - transmission)` and passes the rest straight through. Fully transmitting glass remains pickable. The opaque slot identifies the first blocker. Zero means no blocker. Output RGBA is associated and scene-linear.
+[Pick](scene/visibility.blood) uses absolute top-left pixel coordinates. It reports the first covered surface, source path, world position, UV, geometric normal, original barycentrics, axial depth and ray distance. Cutouts reject zero alpha or alpha below the threshold. A thin sheet contributes `alpha * (1 - transmission)` and passes the rest straight through. Fully transmitting glass remains pickable. The opaque slot identifies the first blocker. Zero means no blocker. Output RGBA is associated and scene-linear.
 
-Keep one [history](scene_v2/history.blood) per view and region. Supply the previous placement for motion, increment the cut or lighting epoch when appropriate, and inspect the per-pixel reset reason. [Ink and shader passes](scene_v2/style.blood) only return colors. [SceneDuotoneV2](scene_v2/duotone.blood) runs the same graph through the CPU interpreter and Slang emitter.
+Keep one [history](scene/history.blood) per view and region. Supply the previous placement for motion, increment the cut or lighting epoch when appropriate, and inspect the per-pixel reset reason. [Ink and shader passes](scene/style.blood) only return colors. [SceneDuotone](scene/duotone.blood) runs the same graph through the CPU interpreter and Slang emitter.
 
-[Pack a scene or view](scene_v2/pack.blood) to inspect its binary layout offline. The CPU evaluator is independent of the native ABI 1 renderer. It does not submit hardware queries.
+[Pack a scene or view](scene/pack.blood) to inspect its binary layout offline. The CPU evaluator is independent of the native ABI 1 renderer. It does not submit hardware queries.
 
-Run `blood --frozen test pkg/render/scene_v2/raster_tests.blood pkg/render/scene_v2/visibility_tests.blood pkg/render/scene_v2/native_tests.blood` to check triangle coverage, nearest hits and all pixels at the two production extents on the CPU.
+Run `blood --frozen test pkg/render/scene/raster_tests.blood pkg/render/scene/visibility_tests.blood pkg/render/scene/native_tests.blood` to check triangle coverage, nearest hits and all pixels at the two production extents on the CPU.
 
 ## CPU materials and light transport
 
@@ -108,7 +108,7 @@ Use the [After Rain lighting comparison](../../docs/after-rain.md#inspect-lighti
 
 For [camera transport](../../docs/indirect.md), call `floki_render.transport.shade_camera` on a standalone world or `shade_scene` on a bound lens. Inspect direct, indirect, emitted and volume light separately. The camera supports replayed indirect paths, colored fire and smoke, sloping liquid surfaces, hair, thin scattering layers and nested dielectric boundaries. Use [motion reprojection](indirect/motion.blood) with scene history. [Water tests](indirect/surface_tests.blood) check volume and optical thickness against the reconstructed surface.
 
-[Bind a scene](transport/wavefront/pbr_scene.blood) once per exposure and view. Supply one `PbrBinding` for every [scene material](scene_v2/types.blood), including hidden ones. The full 128-bit ID selects the physical material. The scene's RGB is radiance and can exceed one. The binding supplies reflectance, emission and thin-sheet transmission. Scene alpha and cutoff determine binary coverage. This path does not blend fractional coverage.
+[Bind a scene](transport/wavefront/pbr_scene.blood) once per exposure and view. Supply one `PbrBinding` for every [scene material](scene/types.blood), including hidden ones. The full 128-bit ID selects the physical material. The scene's RGB is radiance and can exceed one. The binding supplies reflectance, emission and thin-sheet transmission. Scene alpha and cutoff determine binary coverage. This path does not blend fractional coverage.
 
 In a Blood function that can fail with `floki_core.FlokiError`, use an admitted `scene`, a `lens`, a vector of `bindings` and world-space `lamps`. For the first pixel and sample, use the following calls.
 
@@ -131,7 +131,7 @@ let rgb = samples[0].radiance()
 - [Queue.trace](transport/wavefront/queue.blood) also accepts standalone triangle and sphere worlds with a custom BSDF. [Queue.render](transport/wavefront/image.blood) returns per-pixel sums, means and sample variances for a pinhole tile. Both paths use finite bounce limits, straight shadow segments and linear geometry scans. An intervening sheet blocks the direct connection. Transmission is sampled at scattering vertices.
 - For [LOD selection](pbr/lod.blood), construct `PbrCamera` from the projection alone. Supply view-space bounds, resident mesh levels and the previous mesh ID per object and view. Reset on cuts. Inspect `within_budget` if the wanted mesh is missing.
 
-Run `blood --frozen test pkg/render/transport/wavefront/pbr_scene_v2_tests.blood pkg/render/pbr/furnace_tests.blood pkg/render/pbr/cluster_tests.blood pkg/render/transport/wavefront/pipeline_tests.blood` for the shared CPU path, white furnace, overflow and transport controls.
+Run `blood --frozen test pkg/render/transport/wavefront/pbr_scene_tests.blood pkg/render/pbr/furnace_tests.blood pkg/render/pbr/cluster_tests.blood pkg/render/transport/wavefront/pipeline_tests.blood` for the shared CPU path, white furnace, overflow and transport controls.
 
 ### Render a scene tile through the original lens
 
@@ -198,7 +198,7 @@ A [static mesh collider](bake/collider.blood) may be open. The convex mode check
 
 ## Compare inline ray measurements
 
-Create a [scene query plan](scene_v2/query.blood) with `scene.queries(view, pixels)?` or `scene.query_tile(tile)?`. Preserve the returned frame order and custom instance IDs. The [shared-edge tests](scene_v2/query_tests.blood) compare CPU results to the raster tile. After a hardware batch, [verify every measured row](../../docs/vulkan-query.md#compare-a-scene) against the plan. The query compares nearest covered triangles. Shading and transparency accumulation need separate checks.
+Create a [scene query plan](scene/query.blood) with `scene.queries(view, pixels)?` or `scene.query_tile(tile)?`. Preserve the returned frame order and custom instance IDs. The [shared-edge tests](scene/query_tests.blood) compare CPU results to the raster tile. After a hardware batch, [verify every measured row](../../docs/vulkan-query.md#compare-a-scene) against the plan. The query compares nearest covered triangles. Shading and transparency accumulation need separate checks.
 
 ## Unified FrameGraph, Visibility Buffer, Radiance Cascades, VSM, and TSR
 

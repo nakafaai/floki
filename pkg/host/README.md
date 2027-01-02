@@ -23,7 +23,7 @@ The host atomically replaces `settings.bin` and `slot-N.save` under its configur
 | Record | Identifier | Maximum size | Payload |
 | --- | --- | --- | --- |
 | [Settings](settings.blood) | `FLKHCFG1` | 106 bytes | Volume, sensitivity, text scale, six flags and up to twelve key overrides in ascending action order |
-| [Title save](save.blood) | `FLKHSAV1` | 40 MiB | Payload schema, title and level identity, plan digest, tick, seed, [game save](../game/save/record.blood), optional story, emitted events, subtitles and optional VM snapshot |
+| [Title save](save.blood) | `FLKHSAV1` | 40 MiB | Payload schema, title and level identity, plan digest, tick, seed, [game save](../game/save/record.blood) (`floki_game.GameSave` via `GameSession.save` and `GameSession.restore`), optional story, emitted events, subtitles and optional VM snapshot |
 
 Both records start with their eight-byte identifier and a little-endian `u32` schema of 1. SHA-256 covers the entire record before the final 32 digest bytes. Lengths and counts are little-endian `u64`. Flags and enum tags are single bytes. UTF-8 fields are limited to 65,536 bytes and collections to 65,536 elements, with tighter limits of 1,024 visible subtitles and 17 MiB per VM snapshot. The host rejects invalid tags, unrecognized schemas, trailing bytes, malformed text, nonfinite floats and negative-zero encodings. It accepts only the binary format.
 

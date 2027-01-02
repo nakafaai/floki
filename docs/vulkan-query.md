@@ -1,6 +1,6 @@
 # Vulkan inline ray queries
 
-Use the [Blood generator](../pkg/gpu/vk/query/artifact.blood) to compile and inspect a compute shader offline. The separate [Windows x64 dispatcher](../pkg/gpu/vk/query/execute.blood) builds acceleration structures, runs a bounded batch and checks every returned row against a [CPU intersection reference](../pkg/gpu/vk/query/reference.blood). The [scene bridge](../pkg/render/scene_v2/query.blood) compares those measurements with the rasterizer and picker.
+Use the [Blood generator](../pkg/gpu/vk/query/artifact.blood) to compile and inspect a compute shader offline. The separate [Windows x64 dispatcher](../pkg/gpu/vk/query/execute.blood) builds acceleration structures, runs a bounded batch and checks every returned row against a [CPU intersection reference](../pkg/gpu/vk/query/reference.blood). The [scene bridge](../pkg/render/scene/query.blood) compares those measurements with the rasterizer and picker.
 
 The offline path needs no graphics device. A successful build, CPU callback test or shader receipt does not establish hardware parity. The existing image renderer, ABI 1 and native drivers are unchanged.
 
@@ -55,7 +55,7 @@ The ray parameter measures distance only for a unit direction. The graph clamps 
 Use `scene.queries(view, pixels)?` for sparse absolute top-left pixel coordinates. To check a complete crop, use `scene.query_tile(tile)?` with the raster tile for the same exposure. It checks row-major order, the camera, stable hit identities and the original center-ray result before returning a plan.
 
 - Submit `plan.frames()` in order. Each covered draw has one identity placement because the vertices are already in world space. Fully discarded draws and individual cutouts leave gaps in the original one-based identifiers. Resolve a covered primitive with `scene.identify(plan.slot(frame_index, hit.primitive)?)?`. Retain the same immutable scene.
-- The picker and rasterizer own shared edges by the top-left rule. Within one single-precision unit of an edge in barycentric space, the [sampling code](../pkg/render/scene_v2/query_edges.blood) preserves the side of the original center. At an exact edge it applies the top-left rule. It intersects the allowable screen directions across visible triangles and caps the shift at `width / 4194304` pixels horizontally and `height / 4194304` vertically. Inspect `plan.offsets()` for the actual fractional film positions. The original center remains the comparison target. If the packed rays cannot reproduce its nearest identity and value tolerances, planning returns `scene_v2.query_precision`.
+- The picker and rasterizer own shared edges by the top-left rule. Within one single-precision unit of an edge in barycentric space, the [sampling code](../pkg/render/scene/query_edges.blood) preserves the side of the original center. At an exact edge it applies the top-left rule. It intersects the allowable screen directions across visible triangles and caps the shift at `width / 4194304` pixels horizontally and `height / 4194304` vertically. Inspect `plan.offsets()` for the actual fractional film positions. The original center remains the comparison target. If the packed rays cannot reproduce its nearest identity and value tolerances, planning returns `scene.query_precision`.
 - Collect one vector of actual hits per frame. Call `plan.verify(rows.view_of())?` to check every draw, including occluded surfaces, then reduce the measured rows to one nearest global slot per ray. Equal measured distances choose the lower slot. Never replace a measured row with its expected value.
 - Covered glass remains pickable. This checks first-surface identity, distance and barycentrics. It does not evaluate transmission, shading, history or image quality.
 
@@ -114,7 +114,7 @@ After fetching the locked dependencies, select only the CPU files. Native callba
 ```powershell
 $env:BLOOD_NO_VERDICT_CACHE = "1"
 $tests = Get-ChildItem pkg/gpu/vk_query*_tests.blood | ForEach-Object { "pkg/gpu/" + $_.Name }
-$tests += "pkg/render/scene_v2/query_tests.blood"
+$tests += "pkg/render/scene/query_tests.blood"
 blood --frozen test @tests --engine native
 ```
 
