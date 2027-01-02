@@ -123,8 +123,21 @@ priv fn verify_video_track(
     }
 }
 
-pub fn verify_delivery_audio_track(parsed: ParsedMp4, fps: u32, frames: u32) -> () fails { VerifyError } {
-    if parsed.audio_tracks.len() != 1 || fps == 0 || frames == 0 { fail .Invalid { detail: "invalid audio count or clock" } }
+/// Strictly verify a delivered 48 kHz stereo AAC-LC audio track against an exact
+/// rational cinema video clock (`fps / fps_den`, defaulting `fps_den = 1`), allowing
+/// `<= 1` AAC frame (`< 22 ms`) parity tolerance and checking `elst` priming and segment duration.
+pub fn verify_delivery_audio_track(
+    parsed: ParsedMp4,
+    fps: u32,
+    frames: u32,
+    fps_den: u32 = 1u32,
+) -> () fails { VerifyError } {
+    if parsed.audio_tracks.len() != 1u64 || frames == 0u32 {
+        fail .Invalid { detail: "invalid audio count or clock" }
+    }
+    let clock = VideoClock.from_rational(fps, fps_den) catch {
+        _ => fail .Invalid { detail: "invalid rational video clock" }
+    }
     let at = parsed.audio_tracks[0]
     if !at.is_mp4a || at.sample_rate != 48_000u32 || at.timescale != 48_000u32 || at.channels != 2u16 {
         fail .Invalid { detail: "delivery audio must be 48 kHz stereo mp4a/AAC" }
@@ -136,9 +149,207 @@ pub fn verify_delivery_audio_track(parsed: ParsedMp4, fps: u32, frames: u32) -> 
         if mt < 0i64 { fail .Invalid { detail: "negative AAC priming media_time" } }
     }
     if at.elst_segment_duration is .Some(sd) {
-        let exp_samples = frames.to_u64() * (48_000u64 / fps.to_u64())
-        let exp_dur = (exp_samples * parsed.movie_timescale.to_u64()) / 48_000u64
-        if sd != exp_dur { fail .Invalid { detail: "delivery audio elst segment_duration mismatch" } }
+        let vis_samples = mul_div_round_u64(sd, 48_000u64, parsed.movie_timescale.to_u64()) catch {
+            _ => fail .Invalid { detail: "overflow converting audio edit duration" }
+        }
+        if !av_duration_within_samples(clock, frames.to_u64(), vis_samples, AAC_FRAME_SAMPLES.to_u64()) {
+            fail .Invalid { detail: "delivery audio duration diverges from video by more than 1 AAC frame" }
+        }
+        if clock.fps_den == 1u32 && AAC_SAMPLE_RATE % clock.fps_num == 0u32 {
+            let exp_samples = frames.to_u64() * (48_000u64 / clock.fps_num.to_u64())
+            let exp_dur = (exp_samples * parsed.movie_timescale.to_u64()) / 48_000u64
+            if sd != exp_dur { fail .Invalid { detail: "delivery audio elst segment_duration mismatch" } }
+        }
+    }
+}
+
+/// Strictly verify an HEVC (`hvc1` + `hvcC`) video track at an exact rational clock.
+pub fn verify_hevc_video_track(
+    mp4_bytes: [u8],
+    vt: VideoTrackInfo,
+    width: u32,
+    height: u32,
+    clock: VideoClock,
+    frames: u32,
+    require_pasp: bool,
+) -> HevcConfig fails { VerifyError } {
+    if width == 0u32 || height == 0u32 || frames == 0u32 {
+        fail .Invalid { detail: "incompatible track clock or geometry" }
+    }
+    if !vt.is_hvc1 || !vt.unity_matrix_ok || vt.has_ctts_nonzero {
+        fail .Invalid { detail: "HEVC video track must be hvc1 with unity matrix and zero B-frames" }
+    }
+    if vt.width != width || vt.height != height {
+        fail .Invalid { detail: "HEVC video track dimensions mismatch" }
+    }
+    let exp_dur = clock.video_duration(frames.to_u64()) catch {
+        _ => fail .Invalid { detail: "HEVC video duration overflow" }
+    }
+    if vt.timescale != clock.timescale || vt.duration != exp_dur {
+        fail .Invalid { detail: "HEVC video timescale or duration mismatch" }
+    }
+    match vt.colr {
+        .Some(c) if c.primaries == 1u16 && c.transfer == 1u16 && c.matrix == 1u16 && !c.full_range => {}
+        _ => fail .Invalid { detail: "colr must be BT.709 TV limited range (1/1/1/0)" }
+    }
+    if require_pasp {
+        match vt.pasp {
+            .Some((1u32, 1u32)) => {}
+            _ => fail .Invalid { detail: "pasp must be 1:1" }
+        }
+    }
+    let hvc = try { parse_hvcc(vt.hvcc.view_of())? } catch {
+        _ => fail .Invalid { detail: "bad hvcC" }
+    }
+    if hvc.vps_list.is_empty() || hvc.sps_list.is_empty() || hvc.pps_list.is_empty() {
+        fail .Invalid { detail: "hvcC missing VPS, SPS, or PPS" }
+    }
+    let sps = try { parse_hevc_sps(hvc.sps_list[0].view_of())? } catch {
+        _ => fail .Invalid { detail: "bad HEVC SPS" }
+    }
+    if sps.width != width || sps.height != height || sps.max_num_reorder_pics != 0u32 {
+        fail .Invalid { detail: "HEVC SPS geometry or reorder mismatch" }
+    }
+    if !hevc_level_allows(sps.level_idc, sps.coded_width, sps.coded_height, clock) {
+        fail .Invalid { detail: "HEVC level cannot cover frame geometry and rate" }
+    }
+    if vt.samples.len() != frames.to_u64() {
+        fail .Invalid { detail: "HEVC packet count mismatch" }
+    }
+    for i in 0..vt.samples.len() {
+        let s = vt.samples[i]
+        let tick = i.to_i64() * clock.sample_delta.to_i64()
+        if s.pts != tick || s.dts != tick || s.duration != clock.sample_delta {
+            fail .Invalid { detail: "invalid HEVC packet timestamp or duration" }
+        }
+        let end_off = s.offset + s.size.to_u64()
+        if end_off > mp4_bytes.len() { fail .Invalid { detail: "HEVC sample exceeds MP4 bounds" } }
+        let is_sync = try { hvcc_sample_is_sync(mp4_bytes[s.offset..end_off], hvc.nal_length_size)? } catch {
+            _ => fail .Invalid { detail: "malformed HVCC sample" }
+        }
+        if i == 0u64 && !is_sync { fail .Invalid { detail: "frame 0 is not an HEVC IRAP keyframe" } }
+        if s.is_sync != is_sync { fail .Invalid { detail: "HEVC sync flag mismatch with IRAP NAL" } }
+    }
+    hvc
+}
+
+/// Strictly verify an AVC (`avc1` + `avcC`) video track at an exact rational clock.
+pub fn verify_avc_video_track_rational(
+    mp4_bytes: [u8],
+    vt: VideoTrackInfo,
+    width: u32,
+    height: u32,
+    clock: VideoClock,
+    frames: u32,
+    require_pasp: bool,
+) -> AvcConfig fails { VerifyError } {
+    if width == 0u32 || height == 0u32 || frames == 0u32 {
+        fail .Invalid { detail: "incompatible track clock or geometry" }
+    }
+    if !vt.is_avc1 || !vt.unity_matrix_ok || vt.has_ctts_nonzero {
+        fail .Invalid { detail: "video track must be avc1 with unity matrix and zero B-frames" }
+    }
+    if vt.width != width || vt.height != height {
+        fail .Invalid { detail: "video track dimensions mismatch" }
+    }
+    let exp_dur = clock.video_duration(frames.to_u64()) catch {
+        _ => fail .Invalid { detail: "AVC video duration overflow" }
+    }
+    if vt.timescale != clock.timescale || vt.duration != exp_dur {
+        fail .Invalid { detail: "video timescale or duration mismatch" }
+    }
+    match vt.colr {
+        .Some(c) if c.primaries == 1u16 && c.transfer == 1u16 && c.matrix == 1u16 && !c.full_range => {}
+        _ => fail .Invalid { detail: "colr must be BT.709 TV limited range (1/1/1/0)" }
+    }
+    if require_pasp {
+        match vt.pasp {
+            .Some((1u32, 1u32)) => {}
+            _ => fail .Invalid { detail: "pasp must be 1:1" }
+        }
+    }
+    let avc = try { parse_avcc(vt.avcc.view_of())? } catch { _ => fail .Invalid { detail: "bad avcC" } }
+    if avc.sps_list.is_empty() || avc.pps_list.is_empty() {
+        fail .Invalid { detail: "avcC missing SPS or PPS" }
+    }
+    let sps = try { parse_h264_sps(avc.sps_list[0].view_of())? } catch { _ => fail .Invalid { detail: "bad H.264 SPS" } }
+    if sps.chroma_format_idc != 1u32 || sps.bit_depth_luma != 8u32 || sps.bit_depth_chroma != 8u32 {
+        fail .Invalid { detail: "SPS must be 8-bit 4:2:0" }
+    }
+    if sps.width != width || sps.height != height || sps.max_num_reorder_frames != 0u32 {
+        fail .Invalid { detail: "SPS geometry or reorder mismatch" }
+    }
+    let blocks = (sps.coded_width / 16u32).to_u64() * (sps.coded_height / 16u32).to_u64()
+    if !avc_level_allows(avc.sps_list[0].view_of(), blocks, clock) {
+        fail .Invalid { detail: "AVC level cannot cover frame geometry and rate" }
+    }
+    if vt.samples.len() != frames.to_u64() {
+        fail .Invalid { detail: "packet count mismatch" }
+    }
+    for i in 0..vt.samples.len() {
+        let s = vt.samples[i]
+        let tick = i.to_i64() * clock.sample_delta.to_i64()
+        if s.pts != tick || s.dts != tick || s.duration != clock.sample_delta {
+            fail .Invalid { detail: "invalid packet timestamp or duration" }
+        }
+        let end_off = s.offset + s.size.to_u64()
+        if end_off > mp4_bytes.len() { fail .Invalid { detail: "sample exceeds MP4 bounds" } }
+        let is_idr = try { avcc_sample_is_idr(mp4_bytes[s.offset..end_off], avc.nal_length_size)? } catch {
+            _ => fail .Invalid { detail: "malformed AVCC sample" }
+        }
+        if i == 0u64 && !is_idr { fail .Invalid { detail: "frame 0 is not an IDR keyframe" } }
+        if s.is_sync != is_idr { fail .Invalid { detail: "sync flag mismatch with IDR NAL" } }
+    }
+    avc
+}
+
+/// Strictly verify a delivered AVC (`avc1`) or HEVC (`hvc1`) fast-start MP4 at an exact
+/// rational cinema rate (`fps_num / fps_den`), checking `ftyp` brands, `moov < mdat`,
+/// video sample tables, sync samples, and optional 48 kHz AAC-LC audio track.
+pub fn verify_delivery_mp4_rational(
+    mp4_bytes: [u8],
+    codec: MuxCodec,
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    frames: u32,
+    require_audio: bool,
+) -> () fails { VerifyError } {
+    let clock = VideoClock.from_rational(fps_num, fps_den) catch {
+        _ => fail .Invalid { detail: "invalid rational clock" }
+    }
+    let ftyp = parse_mp4_ftyp(mp4_bytes) catch {
+        _ => fail .Container { detail: "missing or malformed ftyp" }
+    }
+    let need_brand = match codec { .H264 => "avc1", .Hevc => "hvc1" }
+    if ftyp.major_brand != "isom" || !ftyp.compatible_brands.contains("isom")
+        || !ftyp.compatible_brands.contains("iso2") || !ftyp.compatible_brands.contains("mp41")
+        || !ftyp.compatible_brands.contains(need_brand)
+    {
+        fail .Invalid { detail: "ftyp missing required compatible brands" }
+    }
+    let parsed = try { parse_mp4_bytes(mp4_bytes)? } catch {
+        _ => fail .Container { detail: "MP4 parse failed" }
+    }
+    let exp_audio: u64 = if require_audio { 1u64 } else { 0u64 }
+    if parsed.video_tracks.len() != 1u64 || parsed.audio_tracks.len() != exp_audio {
+        fail .Invalid { detail: "unexpected delivery track count" }
+    }
+    let .Some(mdat) = parsed.mdat_offset else { fail .Invalid { detail: "missing mdat" } }
+    if parsed.moov_offset >= mdat { fail .Invalid { detail: "delivery MP4 is not +faststart" } }
+    if parsed.movie_timescale != clock.timescale {
+        fail .Invalid { detail: "movie timescale mismatch" }
+    }
+    match codec {
+        .H264 => { let _ = verify_avc_video_track_rational(mp4_bytes, parsed.video_tracks[0], width, height, clock, frames, true)? }
+        .Hevc => { let _ = verify_hevc_video_track(mp4_bytes, parsed.video_tracks[0], width, height, clock, frames, true)? }
+    }
+    if require_audio {
+        verify_delivery_audio_track(parsed, fps_num, frames, fps_den)?
+        verify_aac_roll(mp4_bytes, parsed.audio_tracks[0].samples.len().to_u32()) catch {
+            _ => fail .Invalid { detail: "missing or invalid AAC roll group" }
+        }
     }
 }
 

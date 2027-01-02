@@ -69,15 +69,20 @@ The file must be a regular UTF-8 `.blood` source declaring `namespace show`, `pu
 
 ## Make a fast-start MP4 from an approved MOV
 
-Run [`film remux`](film/remux.blood) directly with the complete lowercase SHA-256 from the approved MOV receipt. Keep the receipt separate from the candidate. Replace `SHA256` with that digest. This offline command needs neither the film project nor a device.
+Run [`film remux`](film/remux.blood) directly with the complete lowercase SHA-256 from the approved input receipt. Keep the receipt separate from the candidate. Replace `SHA256` with that digest. This offline command needs neither the film project nor a device.
 
 ```sh
 floki film remux h264.mov --input-sha256 SHA256 --out clip.mp4
+floki film remux hevc.mov --input-sha256 SHA256 --out clip_hevc.mp4 --codec hevc
+floki film remux delivery/delivery.json --input-sha256 SHA256 --out clip.mp4 --codec auto
+floki film remux stream.h265 --input-sha256 SHA256 --out clip.mp4 --codec auto --fps 24000/1001
 ```
 
-Use a regular, single-link input file and a new output name in an existing, trusted directory. Both paths must be free of symbolic links. The CLI keeps one MOV handle open, streams the [verified AVC and stereo mix](../../docs/mux.md#make-a-fast-start-mp4) into `clip.mp4.partial` through a 1 MiB write buffer, syncs and closes it, then reopens it and checks the complete byte count and SHA-256. It checks the source identity and end of file again before creating the final name with a hard link. The output filesystem must support hard links. An occupied final or staging name stops the command. Cleanup removes only names that still identify this run's file.
+`--codec auto|h264|hevc` defaults to `auto`, detecting AVC (`avc1`) or HEVC (`hvc1`/`hev1`) from the pinned input MOV, MP4, raw Annex-B stream, or `delivery.json` manifest (for a dual-codec `delivery.json`, pass `--codec h264` or `--codec hevc`). `--fps RATE` accepts integer rates (`24`, `25`, `30`, `48`, `60`) or exact rational cinema rates (`24000/1001`, `30000/1001`, `60000/1001`, or generalized `NUM/DEN`); for raw Annex-B inputs without `--fps`, VUI timing in the SPS is used when present, and for container inputs an explicit `--fps` verifies exact rate equality. Integer rates preserve `timescale = fps * 1000` and `sample_delta = 1000`; fractional rates preserve exact `timescale = fps_num` and `sample_delta = fps_den` with 64-bit `co64` chunk offsets beyond 4 GiB. HEVC outputs carry `hvc1` in `ftyp` compatible brands (`isom`, `iso2`, `hvc1`, `mp41`), an ISO/IEC 14496-15 `hvcC` configuration box, `moov` before `mdat` (fast-start), and accurate `stss` sync entries for IDR, CRA, and BLA keyframes; `hev1` inputs with in-band parameter sets are normalized to `hvc1` on the fly.
 
-Exit 0 prints one schema 1 `film_remux` JSON record. Compare `source_sha256`, `video_sha256` and `pcm_sha256` with the approved master. Use `file_bytes` and `sha256` to check the published MP4. The record also gives `output`, `width`, `height`, `fps`, `frames`, `stereo_pairs` and `aac_packets`. The pair count excludes AAC priming and padding. Review decoded playback before release.
+Use a regular, single-link input file and a new output name in an existing, trusted directory. Both paths must be free of symbolic links. The CLI keeps one input handle open, streams the [verified video and 48 kHz stereo mix](../../docs/mux.md#make-a-fast-start-mp4) into `clip.mp4.partial` through a 1 MiB write buffer (reusing the two-pass zero-allocation AAC-LC path for MOV inputs), syncs and closes it, then reopens it and checks the complete byte count and SHA-256. It checks the source identity and end of file again before creating the final name with a hard link. The output filesystem must support hard links. An occupied final or staging name stops the command. Cleanup removes only names that still identify this run's file.
+
+Exit 0 prints one schema 1 `film_remux` JSON record. Compare `source_sha256`, `video_sha256` and `pcm_sha256` with the approved master. Use `file_bytes` and `sha256` to check the published MP4. The record also gives `output`, `codec` (`"h264"` or `"hevc"`), `width`, `height`, `fps`, `fps_num`, `fps_den`, `timescale`, `sample_delta`, `frames`, `stereo_pairs` and `aac_packets`. The pair count excludes AAC priming and padding. Review decoded playback before release.
 
 Exit 2 indicates invalid arguments. Exit 1 indicates a media, file or reporting error. If writing the report fails after publication, the verified MP4 remains in place. After an interruption inspect any existing files before retrying with a fresh name.
 
