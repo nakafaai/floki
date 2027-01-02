@@ -80,6 +80,10 @@ Supports desktop (`windows-x64`, `macos-arm64`, `linux-x64`), WASI (`wasm32-wasi
 
 Run `floki game run|preview|slice DIR [--level ID] [--ticks N] [--seed N] [--input FILE | --action TICK ID VALUE ...]` and `floki game replay DIR [game.run|game.preview|game.slice]` to record `FACT` inputs with state digests and verify convergence (`converged=true`; [player](../player/README.md#play-and-record), [title](../title/README.md#record-and-replay-a-session)).
 
+### Interactive Game Studio
+
+Run `floki game studio <new|inspect|sculpt|edit|export|preview>` ([command.blood](game/studio/command.blood), [bake.blood](game/studio/bake.blood), [metal_preview.blood](game/studio/metal_preview.blood)) for 100% Pure Blood interactive scene and asset authoring without JSON, Blender, or Godot. Connects [companion studio](../companion/studio/document.blood) sessions (`expected_rev` atomic revisions, undo/redo, authenticated loopback panel, Pure Blood `.blood` exporter with `--verify-check`) directly to G7-2 Quilez SDF Dual Contouring, Half-Edge corridor modeling, LSCM Auto-UV, Geodesic Auto-Skin, 2-bone IK + `.fanim`, MLS-MPM fluid splats, `DebugGizmoBatch`, `AudioPhysicsRouter`, canonical `.fpcg` recipes, and Apple Silicon Metal 3.1 viewport preview (`game_studio_render_metal_preview`).
+
 ## Generate a SteamPipe preview
 
 Run `floki steam vdf preview --app APP_ID --desc TEXT --depot DEPOT_ID TARGET --root DIR --file LOCAL DEST ...` to write multi-OS SteamPipe VDF scripts and a readback-verified `steampipe.receipt` offline without SteamCMD (`Preview` on, no `SetLive`; [steam](../steam/README.md), [docs/steam.md](../../docs/steam.md)).
