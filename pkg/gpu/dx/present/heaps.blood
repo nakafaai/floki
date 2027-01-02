@@ -1,0 +1,505 @@
+/// Placed-heap transient FrameGraph memory aliasing (`ID3D12Device::CreateHeap`
+/// + `CreatePlacedResource` + `D3D12_RESOURCE_BARRIER_TYPE_ALIASING`) and
+/// persistent-mapped 3-frame dynamic upload ring with one-time resident uploads.
+namespace floki_gpu
+
+pub const DX_PLACED_ALIGNMENT: u64 = 65536
+pub const DX_CBV_ALIGNMENT: u64 = 256
+pub const DX_UPLOAD_SLICE_BYTES: u64 = 65536
+pub const DX_UPLOAD_RING_SLOTS: u32 = 3
+pub const DX_BARRIER_TRANSITION: u32 = 0
+pub const DX_BARRIER_ALIASING: u32 = 1
+pub const DX_BARRIER_UAV: u32 = 2
+
+/// Zero-alloc power-of-two upward alignment helper.
+pub fn dx_align_up(value: u64, align: u64) -> u64 {
+    if align <= 1 { return value }
+    let rem = value % align
+    if rem == 0 { value } else { value + (align - rem) }
+}
+
+/// Zero-alloc D3D12 resource aliasing barrier (`D3D12_RESOURCE_BARRIER_TYPE_ALIASING`).
+pub fn dx_aliasing_barrier(before_res: u64, after_res: u64) -> DxBarrier {
+    DxBarrier {
+        kind: DX_BARRIER_ALIASING,
+        flags: 0,
+        payload: DxBarrierPayload { aliasing: [before_res, after_res] },
+    }
+}
+
+/// Zero-alloc D3D12 resource transition barrier covering all subresources.
+pub fn dx_transition_barrier(resource: u64, before: u32, after: u32) -> DxBarrier {
+    if before == after { return dx_uav_barrier(resource) }
+    DxBarrier {
+        kind: DX_BARRIER_TRANSITION,
+        flags: 0,
+        payload: DxBarrierPayload {
+            transition: DxTransition { resource, subresource: std.u32.MAX, before, after },
+        },
+    }
+}
+
+/// Zero-alloc D3D12 UAV synchronization barrier.
+pub fn dx_uav_barrier(resource: u64) -> DxBarrier {
+    DxBarrier {
+        kind: DX_BARRIER_UAV,
+        flags: 0,
+        payload: DxBarrierPayload { uav: resource },
+    }
+}
+
+/// Transient FrameGraph resource descriptor fed into the placed-heap alias planner.
+@derive(Copy, Eq)
+pub struct DxTransientSpec {
+    pub id: u32
+    pub width: u32
+    pub height: u32
+    pub format: u32
+    pub flags: u32
+    pub initial_state: u32
+    pub bytes_per_pixel: u32
+    pub first_pass: u16
+    pub last_pass: u16
+}
+
+/// Placed allocation span inside a single 64 KiB aligned D3D12 placed heap.
+@derive(Copy, Eq)
+pub struct DxPlacedSpan {
+    pub id: u32
+    pub offset_bytes: u64
+    pub size_bytes: u64
+    pub first_pass: u16
+    pub last_pass: u16
+}
+
+/// Scheduled aliasing barrier between two lifetime-disjoint placed resources.
+@derive(Copy, Eq)
+pub struct DxAliasBarrierSpec {
+    pub before_id: u32
+    pub after_id: u32
+    pub at_pass: u16
+}
+
+/// Verified placed-heap transient aliasing schedule and VRAM savings telemetry.
+pub struct DxPlacedHeapPlan {
+    pub spans: Vec<DxPlacedSpan>
+    pub barriers: Vec<DxAliasBarrierSpec>
+    pub unaliased_bytes: u64
+    pub aliased_heap_bytes: u64
+    pub savings_permille: u32
+}
+
+priv fn dx_transient_bytes(spec: DxTransientSpec) -> u64 fails { DxPresentFault } {
+    if spec.width == 0 || spec.height == 0 || spec.bytes_per_pixel == 0 || spec.first_pass > spec.last_pass {
+        fail .InvalidConfig { field: "heaps.transient_spec" }
+    }
+    let raw = spec.width.to_u64() * spec.height.to_u64() * spec.bytes_per_pixel.to_u64()
+    if raw == 0 || raw > 1_073_741_824 { fail .InvalidConfig { field: "heaps.transient_bytes" } }
+    dx_align_up(raw, DX_PLACED_ALIGNMENT)
+}
+
+priv fn dx_ranges_overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
+    a0 < b1 && b0 < a1
+}
+
+priv fn dx_lifetimes_overlap(a_first: u16, a_last: u16, b_first: u16, b_last: u16) -> bool {
+    a_first <= b_last && b_first <= a_last
+}
+
+/// Pack transient FrameGraph resources into a single aliased placed heap and emit
+/// exact `D3D12_RESOURCE_BARRIER_TYPE_ALIASING` transitions for reused spans.
+pub fn dx_plan_placed_heap(specs: [DxTransientSpec]) -> DxPlacedHeapPlan fails { DxPresentFault } {
+    if specs.len() == 0 {
+        return DxPlacedHeapPlan {
+            spans: [],
+            barriers: [],
+            unaliased_bytes: 0,
+            aliased_heap_bytes: 0,
+            savings_permille: 0,
+        }
+    }
+    let n = specs.len()
+    let sizes = Vec.with_capacity<u64>(n)
+    let order = Vec.with_capacity<u64>(n)
+    let unaliased: u64 = 0
+    for i in 0..n {
+        let bytes = dx_transient_bytes(specs[i])?
+        sizes.push(bytes)
+        order.push(i)
+        unaliased += bytes
+    }
+    // Sort indices by size descending (first-fit decreasing) for high packing density.
+    for i in 0..n {
+        let best = i
+        for j in (i + 1)..n {
+            if sizes[order[j]] > sizes[order[best]] { best = j }
+        }
+        if best != i {
+            let tmp = order[i]
+            order[i] = order[best]
+            order[best] = tmp
+        }
+    }
+
+    let placed = Vec.with_capacity<DxPlacedSpan>(n)
+    let heap_end: u64 = 0
+    for k in 0..n {
+        let idx = order[k]
+        let spec = specs[idx]
+        let size = sizes[idx]
+        let offset: u64 = 0
+        let searching = true
+        while searching {
+            let bumped = false
+            for p in placed {
+                if dx_lifetimes_overlap(spec.first_pass, spec.last_pass, p.first_pass, p.last_pass) &&
+                    dx_ranges_overlap(offset, offset + size, p.offset_bytes, p.offset_bytes + p.size_bytes) {
+                    offset = dx_align_up(p.offset_bytes + p.size_bytes, DX_PLACED_ALIGNMENT)
+                    bumped = true
+                }
+            }
+            if !bumped { searching = false }
+        }
+        let end = offset + size
+        if end > heap_end { heap_end = end }
+        placed.push(DxPlacedSpan {
+            id: spec.id,
+            offset_bytes: offset,
+            size_bytes: size,
+            first_pass: spec.first_pass,
+            last_pass: spec.last_pass,
+        })
+    }
+
+    // Reorder spans to match caller spec index order for O(1) resource lookup.
+    let ordered = Vec.filled<DxPlacedSpan>(
+        n, DxPlacedSpan { id: 0, offset_bytes: 0, size_bytes: 0, first_pass: 0, last_pass: 0 },
+    )
+    for p in placed {
+        for i in 0..n {
+            if specs[i].id == p.id { ordered[i] = p }
+        }
+    }
+
+    // Emit aliasing barriers whenever a later-starting resource overlaps an earlier-ending one.
+    let barriers = Vec.new<DxAliasBarrierSpec>()
+    for a in ordered {
+        for b in ordered {
+            if a.id == b.id { continue }
+            if a.last_pass < b.first_pass &&
+                dx_ranges_overlap(a.offset_bytes, a.offset_bytes + a.size_bytes, b.offset_bytes, b.offset_bytes + b.size_bytes) {
+                barriers.push(DxAliasBarrierSpec {
+                    before_id: a.id,
+                    after_id: b.id,
+                    at_pass: b.first_pass,
+                })
+            }
+        }
+    }
+
+    let savings = if unaliased > heap_end && unaliased > 0 {
+        (((unaliased - heap_end) * 1000) / unaliased).to_u32()
+    } else { 0 }
+
+    DxPlacedHeapPlan {
+        spans: move ordered,
+        barriers: move barriers,
+        unaliased_bytes: unaliased,
+        aliased_heap_bytes: heap_end,
+        savings_permille: savings,
+    }
+}
+
+/// Canonical interactive AAA render-pass transient set achieving >= 40% VRAM aliasing savings.
+pub fn dx_default_interactive_transients(width: u32, height: u32) -> Vec<DxTransientSpec> {
+    let half_w = std.num.max(1u32, width / 2)
+    let half_h = std.num.max(1u32, height / 2)
+    let shadow_edge: u32 = if width >= 1280 { 2048 } else { 1024 }
+    [
+        // Pass 0..2: Shadow Atlas (D32_FLOAT)
+        DxTransientSpec {
+            id: 0, width: shadow_edge, height: shadow_edge, format: DX_FMT_R32_TYPELESS,
+            flags: DX_RES_FLAG_ALLOW_DSV, initial_state: DX_STATE_DEPTH_WRITE,
+            bytes_per_pixel: 4, first_pass: 0, last_pass: 2,
+        },
+        // Pass 1..3: Main Reverse-Z Depth (D32_FLOAT)
+        DxTransientSpec {
+            id: 1, width, height, format: DX_FMT_R32_TYPELESS,
+            flags: DX_RES_FLAG_ALLOW_DSV, initial_state: DX_STATE_DEPTH_WRITE,
+            bytes_per_pixel: 4, first_pass: 1, last_pass: 3,
+        },
+        // Pass 1..2: 32-bit Visibility Buffer (R32_UINT)
+        DxTransientSpec {
+            id: 2, width, height, format: DX_FMT_R32_UINT,
+            flags: DX_RES_FLAG_ALLOW_RTV | DX_RES_FLAG_ALLOW_UAV, initial_state: DX_STATE_RENDER_TARGET,
+            bytes_per_pixel: 4, first_pass: 1, last_pass: 2,
+        },
+        // Pass 1..2: Hi-Z Reversed-Z Pyramid (R32_FLOAT)
+        DxTransientSpec {
+            id: 3, width, height, format: DX_FMT_R32_FLOAT,
+            flags: DX_RES_FLAG_ALLOW_UAV, initial_state: DX_STATE_UAV,
+            bytes_per_pixel: 4, first_pass: 1, last_pass: 2,
+        },
+        // Pass 2..4: Linear HDR Color Target (RGBA16F)
+        DxTransientSpec {
+            id: 4, width, height, format: DX_FMT_RGBA16_FLOAT,
+            flags: DX_RES_FLAG_ALLOW_RTV | DX_RES_FLAG_ALLOW_UAV, initial_state: DX_STATE_RENDER_TARGET,
+            bytes_per_pixel: 8, first_pass: 2, last_pass: 4,
+        },
+        // Pass 3..3: XeGTAO Raw Occlusion (R32_FLOAT)
+        DxTransientSpec {
+            id: 5, width, height, format: DX_FMT_R32_FLOAT,
+            flags: DX_RES_FLAG_ALLOW_UAV, initial_state: DX_STATE_UAV,
+            bytes_per_pixel: 4, first_pass: 3, last_pass: 3,
+        },
+        // Pass 3..4: Bloom Mip Chain A (RGBA16F)
+        DxTransientSpec {
+            id: 6, width: half_w, height: half_h, format: DX_FMT_RGBA16_FLOAT,
+            flags: DX_RES_FLAG_ALLOW_UAV, initial_state: DX_STATE_UAV,
+            bytes_per_pixel: 8, first_pass: 3, last_pass: 4,
+        },
+        // Pass 4..4: XeGTAO Filtered Occlusion (R32_FLOAT)
+        DxTransientSpec {
+            id: 7, width, height, format: DX_FMT_R32_FLOAT,
+            flags: DX_RES_FLAG_ALLOW_UAV, initial_state: DX_STATE_UAV,
+            bytes_per_pixel: 4, first_pass: 4, last_pass: 4,
+        },
+        // Pass 4..5: SVGF / DXR GI Denoise Scratch (RGBA16F)
+        DxTransientSpec {
+            id: 8, width, height, format: DX_FMT_RGBA16_FLOAT,
+            flags: DX_RES_FLAG_ALLOW_UAV, initial_state: DX_STATE_UAV,
+            bytes_per_pixel: 8, first_pass: 4, last_pass: 5,
+        },
+        // Pass 5..5: VHS / DoF Optical Scratch (RGBA16F)
+        DxTransientSpec {
+            id: 9, width, height, format: DX_FMT_RGBA16_FLOAT,
+            flags: DX_RES_FLAG_ALLOW_UAV, initial_state: DX_STATE_UAV,
+            bytes_per_pixel: 8, first_pass: 5, last_pass: 5,
+        },
+        // Pass 5..5: Final sRGB Output (RGBA8_UNORM)
+        DxTransientSpec {
+            id: 10, width, height, format: DX_FMT_RGBA8_UNORM,
+            flags: DX_RES_FLAG_ALLOW_RTV | DX_RES_FLAG_ALLOW_UAV, initial_state: DX_STATE_UAV,
+            bytes_per_pixel: 4, first_pass: 5, last_pass: 5,
+        },
+    ]
+}
+
+/// Live Win64 placed-heap transient pool backed by `ID3D12Heap` + `CreatePlacedResource`.
+pub linear struct DxPlacedHeaps {
+    pub plan: DxPlacedHeapPlan
+    priv heap: u64
+    priv resources: Vec<u64>
+    priv ids: Vec<u32>
+}
+
+pub fn DxPlacedHeaps.create(device: u64, specs: [DxTransientSpec])
+    -> DxPlacedHeaps needs { std.Unsafe, DxComCalls, DxQueryCalls, DxPresentCalls } fails { DxPresentFault } {
+    let plan = dx_plan_placed_heap(specs)?
+    let heap_size = std.num.max(plan.aliased_heap_bytes, DX_PLACED_ALIGNMENT)
+    let heap_desc = DxHeapDesc {
+        size_bytes: heap_size,
+        properties: DxQueryHeap { kind: 1 },
+        alignment: DX_PLACED_ALIGNMENT,
+        flags: 0,
+    }
+    let heap: u64 = 0
+    let create_heap_fp = dx_present_slot(device, .Heap, DX_SLOT_DEVICE_CREATE_HEAP)?
+    dx_present_hr(
+        .Heap,
+        DxPresentCalls.create_heap(create_heap_fp, device, heap_desc, dx_present_heap_iid(), mut heap),
+    )?
+    if heap == 0 { fail .BadComObject { step: .Heap } }
+    errdefer dx_present_release(heap)
+
+    let placed_fp = dx_present_slot(device, .PlacedResource, DX_SLOT_DEVICE_CREATE_PLACED)?
+    let res_iid = dx_query_resource_iid()
+    let resources = Vec.with_capacity<u64>(specs.len())
+    let ids = Vec.with_capacity<u32>(specs.len())
+
+    for i in 0..specs.len() {
+        let s = specs[i]
+        let span = plan.spans[i]
+        let desc = DxResourceDesc {
+            dimension: 3,
+            alignment: DX_PLACED_ALIGNMENT,
+            width: s.width.to_u64(),
+            height: s.height,
+            depth_or_array: 1,
+            mip_levels: 1,
+            format: s.format,
+            layout: 0,
+            flags: s.flags,
+        }
+        let raw: u64 = 0
+        let hr = DxPresentCalls.create_placed_res(
+            placed_fp, device, heap, span.offset_bytes, desc, s.initial_state, 0, res_iid, mut raw,
+        )
+        if hr < 0 || raw == 0 {
+            dx_present_release_slice(resources.view_of())
+            dx_present_hr(.PlacedResource, hr)?
+            fail .BadComObject { step: .PlacedResource }
+        }
+        resources.push(raw)
+        ids.push(s.id)
+    }
+
+    DxPlacedHeaps { plan: move plan, heap, resources: move resources, ids: move ids }
+}
+
+pub fn DxPlacedHeaps.resource_by_id(pool: DxPlacedHeaps, id: u32) -> u64 {
+    for i in 0..pool.ids.len() {
+        if pool.ids[i] == id { return pool.resources[i] }
+    }
+    0
+}
+
+/// Emit all aliasing barriers scheduled at `pass_index` onto `cmd_list`.
+pub fn DxPlacedHeaps.emit_pass_barriers(
+    pool: DxPlacedHeaps, cmd_list: u64, pass_index: u16,
+) needs { std.Unsafe, DxQueryCalls } fails { DxPresentFault } {
+    let barrier_fp = dx_present_slot(cmd_list, .Commands, DX_SLOT_CMD_BARRIER)?
+    for b in pool.plan.barriers {
+        if b.at_pass != pass_index { continue }
+        let before_res = pool.resource_by_id(b.before_id)
+        let after_res = pool.resource_by_id(b.after_id)
+        if before_res != 0 && after_res != 0 {
+            DxQueryCalls.barrier(barrier_fp, cmd_list, 1, dx_aliasing_barrier(before_res, after_res))
+        }
+    }
+}
+
+pub fn DxPlacedHeaps.close(move pool: DxPlacedHeaps) needs { std.Unsafe, DxComCalls } {
+    let DxPlacedHeaps { plan: _, heap, resources, ids: _ } = move pool
+    for r in resources { dx_present_release(r) }
+    dx_present_release(heap)
+}
+
+/// Deterministic 3-frame persistent upload ring & resident catalog upload accounting.
+@derive(Copy, Eq)
+pub struct DxUploadRingState {
+    pub slice_bytes: u64 = DX_UPLOAD_SLICE_BYTES
+    pub slot_count: u32 = DX_UPLOAD_RING_SLOTS
+    pub active_slot: u32 = 0
+    pub slot_cursor: u64 = 0
+    pub last_frame_dynamic_bytes: u64 = 0
+    pub last_frame_static_bytes: u64 = 0
+    pub total_static_uploads: u64 = 0
+    pub resident_catalog_rev: u64 = 0
+}
+
+/// Zero-alloc predicate returning true only when static resident VRAM must be rebuilt.
+pub fn dx_upload_needs_resident_rebuild(state: DxUploadRingState, incoming_rev: u64) -> bool {
+    incoming_rev == 0 || state.resident_catalog_rev == 0 || incoming_rev != state.resident_catalog_rev
+}
+
+/// Zero-alloc dynamic slice allocator within the active 64 KiB frame ring slot.
+pub fn dx_upload_ring_alloc(
+    mut state: DxUploadRingState, bytes: u64,
+) -> (u64, u64) fails { DxPresentFault } {
+    if bytes == 0 { fail .InvalidConfig { field: "upload.zero_bytes" } }
+    let aligned = dx_align_up(bytes, DX_CBV_ALIGNMENT)
+    if state.slot_cursor + aligned > state.slice_bytes {
+        fail .HeapOverflow { requested: state.slot_cursor + aligned, capacity: state.slice_bytes }
+    }
+    let offset = state.active_slot.to_u64() * state.slice_bytes + state.slot_cursor
+    state.slot_cursor += aligned
+    state.last_frame_dynamic_bytes += aligned
+    (offset, aligned)
+}
+
+/// Advance active frame ring slot and determine whether static upload is needed.
+pub fn dx_upload_ring_begin_frame(
+    mut state: DxUploadRingState, slot: u32, incoming_catalog_rev: u64,
+) -> bool {
+    state.active_slot = slot % state.slot_count
+    state.slot_cursor = 0
+    state.last_frame_dynamic_bytes = 0
+    state.last_frame_static_bytes = 0
+    dx_upload_needs_resident_rebuild(state, incoming_catalog_rev)
+}
+
+/// Mark one-time resident static catalog upload complete for `catalog_rev`.
+pub fn dx_upload_ring_record_static(mut state: DxUploadRingState, catalog_rev: u64, bytes: u64) {
+    state.resident_catalog_rev = catalog_rev
+    state.last_frame_static_bytes = bytes
+    state.total_static_uploads += 1
+}
+
+/// Reset resident catalog revision to 0 after device removal so next frame rebuilds VRAM.
+pub fn dx_upload_ring_invalidate_resident(mut state: DxUploadRingState) {
+    state.resident_catalog_rev = 0
+    state.last_frame_static_bytes = 0
+}
+
+/// Live persistently mapped 3-frame dynamic upload ring buffer (192 KiB total).
+pub linear struct DxUploadRing {
+    pub state: DxUploadRingState
+    priv buffer: u64
+    priv gpu_va: u64
+    priv mapped_ptr: u64
+    priv retired_staging: Vec<u64>
+}
+
+pub fn DxUploadRing.create(device: u64) -> DxUploadRing
+    needs { std.Unsafe, DxComCalls, DxQueryCalls, DxPresentCalls } fails { DxPresentFault } {
+    let total = DX_UPLOAD_SLICE_BYTES * DX_UPLOAD_RING_SLOTS.to_u64()
+    let desc = DxResourceDesc {
+        dimension: 1,
+        alignment: 0,
+        width: total,
+        height: 1,
+        depth_or_array: 1,
+        mip_levels: 1,
+        format: DX_FMT_UNKNOWN,
+        layout: 1,
+        flags: 0,
+    }
+    let buffer: u64 = 0
+    let commit_fp = dx_present_slot(device, .CommittedResource, DX_SLOT_DEVICE_CREATE_COMMITTED)?
+    dx_present_hr(
+        .Upload,
+        DxPresentCalls.create_committed_res(
+            commit_fp, device, DxQueryHeap { kind: 2 }, 0, desc, DX_STATE_GENERIC_READ, 0,
+            dx_query_resource_iid(), mut buffer,
+        ),
+    )?
+    if buffer == 0 { fail .BadComObject { step: .Upload } }
+    errdefer dx_present_release(buffer)
+
+    let gpu_va = DxQueryCalls.gpu_address(dx_present_slot(buffer, .Upload, 11)?, buffer)
+    let mapped_ptr: u64 = 0
+    dx_present_hr(
+        .Upload,
+        DxQueryCalls.map(dx_present_slot(buffer, .Upload, 8)?, buffer, 0, DxQueryRange {}, mut mapped_ptr),
+    )?
+    if mapped_ptr == 0 { fail .BadComObject { step: .Upload } }
+
+    DxUploadRing {
+        state: DxUploadRingState {},
+        buffer,
+        gpu_va,
+        mapped_ptr,
+        retired_staging: [],
+    }
+}
+
+/// Write per-frame dynamic bytes directly into the persistently mapped slice and return GPU VA.
+pub fn DxUploadRing.write_slice(mut ring: DxUploadRing, data: [u8])
+    -> u64 needs { std.Unsafe } fails { DxPresentFault } {
+    let (offset, _) = dx_upload_ring_alloc(mut ring.state, data.len())?
+    let dst = std.ffi.MutPtr.from_raw<u8>(ring.mapped_ptr + offset)
+    for i in 0..data.len() { dst.write_at(i, data[i]) }
+    ring.gpu_va + offset
+}
+
+pub fn DxUploadRing.close(move ring: DxUploadRing) needs { std.Unsafe, DxComCalls, DxQueryCalls } {
+    let DxUploadRing { state: _, buffer, gpu_va: _, mapped_ptr: _, retired_staging } = move ring
+    for st in retired_staging { dx_present_release(st) }
+    if buffer != 0 {
+        if (try dx_present_slot(buffer, .Upload, 9)) is .Ok(unmap_fp) {
+            DxQueryCalls.unmap(unmap_fp, buffer, 0, DxQueryRange {})
+        }
+        dx_present_release(buffer)
+    }
+}
