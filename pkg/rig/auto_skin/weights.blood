@@ -1,0 +1,233 @@
+/// Vertex weight interpolation, top-4 GPU weight quantization (exact sum 255),
+/// and direct `WeightedVertex` / `SkinBinding.bind` bridge for automatic character rigging.
+namespace floki_rig
+
+/// Complete automatic rigging output ready for both GPU `.fmesh` skinning streams
+/// (`joints: [u16; 4]`, `weights: [u8; 4]` summing to exact `255`) and double-precision
+/// `SkinBinding.bind` / `SkinBinding.deform`.
+pub struct AutoSkinResult {
+    pub joints: Vec<[u16; 4]>
+    pub weights: Vec<[u8; 4]>
+    pub weighted_vertices: Vec<WeightedVertex>
+    pub active_voxel_count: u64
+    pub voxel_size: f64
+    pub max_diffusion_residual: f64
+}
+
+/// Quantize up to 4 non-negative weights summing to 1.0 into `[u8; 4]` summing to exact `255`
+/// using largest-remainder rounding with deterministic tie-breaking.
+pub fn quantize_skin_weights_u8(raw: [f64; 4]) -> [u8; 4] {
+    let total = raw[0] + raw[1] + raw[2] + raw[3]
+    if !std.f64.is_finite(total) || total <= 1.0e-30 {
+        return [255u8, 0u8, 0u8, 0u8]
+    }
+    let scaled: [f64; 4] = [
+        (raw[0] / total) * 255.0,
+        (raw[1] / total) * 255.0,
+        (raw[2] / total) * 255.0,
+        (raw[3] / total) * 255.0,
+    ]
+    let floors: [u32; 4] = [
+        std.f64.floor(scaled[0]).to_u32(),
+        std.f64.floor(scaled[1]).to_u32(),
+        std.f64.floor(scaled[2]).to_u32(),
+        std.f64.floor(scaled[3]).to_u32(),
+    ]
+    let rem: [f64; 4] = [
+        scaled[0] - floors[0].to_f64(),
+        scaled[1] - floors[1].to_f64(),
+        scaled[2] - floors[2].to_f64(),
+        scaled[3] - floors[3].to_f64(),
+    ]
+    let sum = floors[0] + floors[1] + floors[2] + floors[3]
+    let used: [bool; 4] = [false; 4]
+    while sum < 255u32 {
+        let best_k: u64 = 0
+        let best_r: f64 = -1.0
+        for k in 0u64..4u64 {
+            if !used[k] && rem[k] > best_r {
+                best_r = rem[k]
+                best_k = k
+            }
+        }
+        floors[best_k] += 1u32
+        used[best_k] = true
+        sum += 1u32
+    }
+    [floors[0].to_u8(), floors[1].to_u8(), floors[2].to_u8(), floors[3].to_u8()]
+}
+
+priv fn sample_vertex_bone_weights(
+    dom: VoxelDomain,
+    vbw: VoxelBoneWeights,
+    pos: floki_math.Vec3,
+    mut out_w: Vec<f64>,
+) {
+    let jcount = vbw.joint_count
+    let n = vbw.active_count
+    for j in 0u64..jcount { out_w[j] = 0.0 }
+
+    let inv_h = 1.0 / dom.voxel_size
+    // Voxel center coordinates live at origin + (i + 0.5) * h, so shift by -0.5 for trilinear cell.
+    let fx = (pos.x - dom.origin.x) * inv_h - 0.5
+    let fy = (pos.y - dom.origin.y) * inv_h - 0.5
+    let fz = (pos.z - dom.origin.z) * inv_h - 0.5
+    let ix0 = std.f64.floor(fx).to_i64()
+    let iy0 = std.f64.floor(fy).to_i64()
+    let iz0 = std.f64.floor(fz).to_i64()
+    let tx = std.f64.clamp(fx - ix0.to_f64(), 0.0, 1.0)
+    let ty = std.f64.clamp(fy - iy0.to_f64(), 0.0, 1.0)
+    let tz = std.f64.clamp(fz - iz0.to_f64(), 0.0, 1.0)
+
+    let w_sum: f64 = 0.0
+    for dz in 0i64..2i64 {
+        let gz = iz0 + dz
+        if gz < 0 || gz >= dom.nz.to_i64() { continue }
+        let wz = if dz == 0 { 1.0 - tz } else { tz }
+        for dy in 0i64..2i64 {
+            let gy = iy0 + dy
+            if gy < 0 || gy >= dom.ny.to_i64() { continue }
+            let wy = if dy == 0 { 1.0 - ty } else { ty }
+            for dx in 0i64..2i64 {
+                let gx = ix0 + dx
+                if gx < 0 || gx >= dom.nx.to_i64() { continue }
+                let cell = (gz.to_u64() * dom.ny + gy.to_u64()) * dom.nx + gx.to_u64()
+                let aid = dom.cell_to_active[cell]
+                if aid == INVALID_VOXEL { continue }
+                let wx = if dx == 0 { 1.0 - tx } else { tx }
+                let cw = std.f64.max(wx * wy * wz, 1.0e-6)
+                w_sum += cw
+                let a = aid.to_u64()
+                for j in 0u64..jcount {
+                    out_w[j] += cw * vbw.weights[j * n + a]
+                }
+            }
+        }
+    }
+
+    if w_sum > 1.0e-12 {
+        let inv = 1.0 / w_sum
+        for j in 0u64..jcount { out_w[j] *= inv }
+        return
+    }
+
+    // Fallback: sample from the single nearest active voxel.
+    let aid = nearest_active_voxel_to_point(dom, pos).to_u64()
+    for j in 0u64..jcount { out_w[j] = vbw.weights[j * n + aid] }
+}
+
+/// Automatically compute smooth top-4 geodesic voxel + bone-heat skinning weights
+/// for a triangle mesh against `rest` joint poses and `bones` segments.
+/// Produces both GPU-packed `[u16; 4]`/`[u8; 4]` (exact sum 255) and `Vec<WeightedVertex>`
+/// directly consumable by `SkinBinding.bind`.
+pub fn auto_skin_mesh(
+    positions: [floki_math.Vec3],
+    normals: [floki_math.Vec3],
+    uvs: [floki_math.Vec2],
+    indices: [u32],
+    rest: [JointPose],
+    bones: [AutoSkinBone],
+    config: AutoSkinConfig,
+) -> AutoSkinResult fails { floki_core.FlokiError } {
+    let vc = positions.len()
+    if vc == 0 || rest.is_empty() { fail .Invalid { field: "auto_skin.empty" } }
+    if !normals.is_empty() && normals.len() != vc { fail .Invalid { field: "auto_skin.normals" } }
+    if !uvs.is_empty() && uvs.len() != vc { fail .Invalid { field: "auto_skin.uvs" } }
+    if rest.len() > std.u16.MAX.to_u64() { fail .Invalid { field: "auto_skin.joint_limit" } }
+
+    let dom = voxelize_mesh_domain(positions, indices, config)?
+    let vbw = solve_geodesic_bone_heat(dom, rest, bones, config)?
+
+    let jcount = rest.len()
+    let out_joints = Vec.with_capacity<[u16; 4]>(vc)
+    let out_weights = Vec.with_capacity<[u8; 4]>(vc)
+    let weighted_verts = Vec.with_capacity<WeightedVertex>(vc)
+    let w_buf = Vec.filled<f64>(jcount, 0.0)
+
+    for vi in 0u64..vc {
+        sample_vertex_bone_weights(dom, vbw, positions[vi], mut w_buf)
+
+        // Select top-4 strongest joint influences deterministically.
+        let top_j: [u64; 4] = [0; 4]
+        let top_w: [f64; 4] = [0.0; 4]
+        let picked: u64 = 0
+        for slot in 0u64..4u64 {
+            let best_j = std.u64.MAX
+            let best_w: f64 = 0.0
+            for j in 0u64..jcount {
+                let already = for k in 0u64..picked {
+                    if top_j[k] == j { break true }
+                } else {
+                    false
+                }
+                if already { continue }
+                let w = w_buf[j]
+                if w > best_w || (w == best_w && w > 0.0 && best_j != std.u64.MAX && rest[j].joint < rest[best_j].joint) {
+                    best_w = w
+                    best_j = j
+                }
+            }
+            if best_j == std.u64.MAX || best_w <= 1.0e-7 { break }
+            top_j[slot] = best_j
+            top_w[slot] = best_w
+            picked += 1
+        }
+        if picked == 0 {
+            top_j[0] = 0
+            top_w[0] = 1.0
+            picked = 1
+        }
+
+        let norm_sum = top_w[0] + top_w[1] + top_w[2] + top_w[3]
+        let inv_sum = 1.0 / norm_sum
+        let gpu_j: [u16; 4] = [0u16; 4]
+        let norm_w: [f64; 4] = [0.0; 4]
+        let influences = Vec.with_capacity<SkinInfluence>(picked)
+        for k in 0u64..picked {
+            let w_n = top_w[k] * inv_sum
+            norm_w[k] = w_n
+            let jid = rest[top_j[k]].joint
+            gpu_j[k] = jid.to_u16()
+            influences.push(SkinInfluence { joint: jid, weight: w_n })
+        }
+        let gpu_w = quantize_skin_weights_u8(norm_w)
+
+        let raw_n = if !normals.is_empty() { normals[vi] } else { floki_math.vec3(0.0, 1.0, 0.0) }
+        let n_len = raw_n.length()
+        let unit_n = if std.f64.is_finite(n_len) && n_len > 1.0e-9 {
+            raw_n.scale(1.0 / n_len)
+        } else {
+            floki_math.vec3(0.0, 1.0, 0.0)
+        }
+        let uv = if !uvs.is_empty() { uvs[vi] } else { floki_math.Vec2 { x: 0.0, y: 0.0 } }
+        let bind = SkinVertex { position: positions[vi], normal: unit_n, uv }
+
+        out_joints.push(gpu_j)
+        out_weights.push(gpu_w)
+        weighted_verts.push(WeightedVertex { bind, influences: move influences })
+    }
+
+    AutoSkinResult {
+        joints: move out_joints,
+        weights: move out_weights,
+        weighted_vertices: move weighted_verts,
+        active_voxel_count: dom.active_count,
+        voxel_size: dom.voxel_size,
+        max_diffusion_residual: vbw.max_residual,
+    }
+}
+
+/// Convenience wrapper deriving bone segments directly from `(rest, parents)` before
+/// running `auto_skin_mesh`.
+pub fn auto_skin_from_hierarchy(
+    positions: [floki_math.Vec3],
+    normals: [floki_math.Vec3],
+    uvs: [floki_math.Vec2],
+    indices: [u32],
+    rest: [JointPose],
+    parents: [Option<u32>],
+    config: AutoSkinConfig,
+) -> AutoSkinResult fails { floki_core.FlokiError } {
+    let bones = bones_from_hierarchy(rest, parents)?
+    auto_skin_mesh(positions, normals, uvs, indices, rest, bones.view_of(), config)?
+}
