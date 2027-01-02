@@ -1,0 +1,211 @@
+/// High-level owned-buffer `+faststart` ISO-BMFF MP4 muxers (audio-only AAC `.m4a`,
+/// H.264/AVC, H.265/HEVC, and zero-copy H.264 shot-clip concatenation).
+namespace floki_interop
+
+priv fn audio_index_from_aac(aac_opt: Option<EncodedAacTrack>) -> AudioIndex fails { Mp4Error } {
+    let audio = AudioIndex {}
+    if aac_opt is .Some(aac) {
+        if aac.sample_rate != AAC_SAMPLE_RATE || aac.channels != 2u16 || aac.packets.is_empty() {
+            fail .InvalidParams
+        }
+        audio.sizes.reserve(aac.packets.len())
+        for packet in aac.packets {
+            if packet.len() > std.u32.MAX.to_u64() { fail .InvalidParams }
+            audio.sizes.push(packet.len().to_u32())
+        }
+        audio.stsd = build_audio_stsd(aac.sample_rate, aac.channels, aac.audio_specific_config.view_of(), aac.bitrate)
+        audio.samples = aac.expected_samples
+        audio.delay = aac.encoder_delay
+    }
+    audio
+}
+
+priv fn finalize_faststart_mp4(
+    codec: MuxCodec,
+    width: u32,
+    height: u32,
+    clock: VideoClock,
+    decoder_config: [u8],
+    video_sizes: [u32],
+    video_sync: [u32],
+    video_payload: [u8],
+    aac_opt: Option<EncodedAacTrack>,
+) -> Vec<u8> fails { Mp4Error } {
+    let audio = audio_index_from_aac(aac_opt)?
+    let layout = layout_tracks_for(
+        codec, width, height, clock, .None, decoder_config,
+        video_sizes, video_sync, video_payload.len(), audio,
+    )?
+    let header_len = media_header_size(layout.payload)
+    let out = std.bytes.Bytes.with_capacity(layout.ftyp.len() + layout.moov.len() + header_len + layout.payload)
+    out.push_bytes(layout.ftyp.view_of())
+    out.push_bytes(layout.moov.view_of())
+    isobmff_push_mdat_header(mut out, layout.payload)
+    out.push_bytes(video_payload)
+    if aac_opt is .Some(aac) {
+        for packet in aac.packets {
+            out.push_bytes(packet.view_of())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Mux an audio-only AAC-LC `.m4a` / `.mp4` container (`+faststart`, `esds`, `edts/elst`) so
+/// Apple CoreAudio (`afconvert`) and Symphonia can decode and verify `floki_interop` AAC directly.
+pub fn mux_aac_m4a_bytes(aac: EncodedAacTrack) -> Vec<u8> fails { Mp4Error } {
+    if aac.packets.is_empty() { fail .EmptyStream }
+    let sizes: Vec<u32> = Vec.with_capacity<u32>(aac.packets.len())
+    let payload_len: u64 = 0u64
+    for packet in aac.packets {
+        let sz = packet.len().to_u32()
+        sizes.push(sz)
+        payload_len += sz.to_u64()
+    }
+    let pkt_count = aac.packets.len().to_u32()
+    let total_audio_dur = pkt_count.to_u64() * AAC_FRAME_SAMPLES.to_u64()
+    let visible_dur = aac.expected_samples
+
+    let ftyp = mp4_file_type()
+    let stsd = build_audio_stsd(aac.sample_rate, aac.channels, aac.audio_specific_config.view_of(), aac.bitrate)
+    let dinf = build_dinf()
+    let mdhd = build_mdhd_u64(aac.sample_rate, total_audio_dur)
+    let tkhd = build_tkhd_u64(1u32, visible_dur, 0x0100u16, 0u32, 0u32)
+    let edts = build_edts_u64(visible_dur, aac.encoder_delay.to_u64())
+    let mvhd = build_mvhd_u64(aac.sample_rate, visible_dur, 2u32)
+
+    let trak0 = build_audio_trak(
+        dinf.view_of(), stsd.view_of(), mdhd.view_of(), tkhd.view_of(), edts.view_of(),
+        pkt_count, sizes.view_of(), 0u64,
+    )
+    let moov0 = build_delivery_moov(mvhd.view_of(), trak0.view_of(), [])
+    let mdat_hdr = media_header_size(payload_len)
+    let audio_offset = ftyp.len() + moov0.len() + mdat_hdr
+    let trak = build_audio_trak(
+        dinf.view_of(), stsd.view_of(), mdhd.view_of(), tkhd.view_of(), edts.view_of(),
+        pkt_count, sizes.view_of(), audio_offset,
+    )
+    let moov = build_delivery_moov(mvhd.view_of(), trak.view_of(), [])
+
+    let out = std.bytes.Bytes.with_capacity(ftyp.len() + moov.len() + mdat_hdr + payload_len)
+    out.push_bytes(ftyp.view_of())
+    out.push_bytes(moov.view_of())
+    isobmff_push_mdat_header(mut out, payload_len)
+    for packet in aac.packets {
+        out.push_bytes(packet.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Mux Annex-B H.264 video frames + optional Pure-Blood 512 kbps AAC-LC audio into a
+/// `+faststart` BT.709 TV limited-range ISO-BMFF MP4 (`colr` 1/1/1/0, `pasp` 1:1, `esds`, `elst`).
+pub fn mux_delivery_mp4_bytes(
+    width: u32,
+    height: u32,
+    fps: u32,
+    video_frames: [H264AccessUnit],
+    aac_opt: Option<EncodedAacTrack>,
+) -> Vec<u8> fails { Mp4Error } {
+    if video_frames.is_empty() { fail .EmptyStream }
+    if width < 2u32 || height < 2u32 || width > 65535u32 || height > 65535u32 || fps == 0u32 {
+        fail .InvalidParams
+    }
+    let clock = VideoClock.from_rational(fps)?
+
+    let sps: Vec<u8> = []
+    let pps: Vec<u8> = []
+    let video_payload: Vec<u8> = []
+    let video_sizes: Vec<u32> = Vec.with_capacity<u32>(video_frames.len())
+    let video_sync: Vec<u32> = []
+    for idx in 0..video_frames.len() {
+        let (sample_len, is_idr) = append_annex_b_avcc(
+            video_frames[idx].annex_b.view_of(), mut sps, mut pps, mut video_payload,
+        )?
+        if is_idr { video_sync.push((idx + 1u64).to_u32()) }
+        video_sizes.push(sample_len.to_u32())
+    }
+    if sps.len() < 4u64 || pps.len() < 2u64 { fail .MissingParameterSets }
+    let avcc_payload = build_avcc_payload(sps.view_of(), pps.view_of())
+    finalize_faststart_mp4(
+        .H264, width, height, clock, avcc_payload.view_of(),
+        video_sizes.view_of(), video_sync.view_of(), video_payload.view_of(), aac_opt,
+    )?
+}
+
+/// Mux Annex-B H.265/HEVC access units + optional 512 kbps AAC-LC audio into a
+/// `+faststart` BT.709 `hvc1` ISO-BMFF MP4 with exact rational cinema timing.
+pub fn mux_hevc_mp4_bytes(
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    video_frames: [HevcAccessUnit],
+    aac_opt: Option<EncodedAacTrack>,
+) -> Vec<u8> fails { Mp4Error } {
+    if video_frames.is_empty() { fail .EmptyStream }
+    if width < 2u32 || height < 2u32 || width > 65535u32 || height > 65535u32 { fail .InvalidParams }
+    let clock = VideoClock.from_rational(fps_num, fps_den)?
+
+    let vps: Vec<u8> = []
+    let sps: Vec<u8> = []
+    let pps: Vec<u8> = []
+    let video_payload: Vec<u8> = []
+    let video_sizes: Vec<u32> = Vec.with_capacity<u32>(video_frames.len())
+    let video_sync: Vec<u32> = []
+    for idx in 0..video_frames.len() {
+        let (sample_len, is_irap) = append_annex_b_hvcc(
+            video_frames[idx].annex_b.view_of(), mut vps, mut sps, mut pps, mut video_payload,
+        )?
+        if is_irap { video_sync.push((idx + 1u64).to_u32()) }
+        video_sizes.push(sample_len.to_u32())
+    }
+    let hvcc_payload = build_hvcc_payload(vps.view_of(), sps.view_of(), pps.view_of())?
+    finalize_faststart_mp4(
+        .Hevc, width, height, clock, hvcc_payload.view_of(),
+        video_sizes.view_of(), video_sync.view_of(), video_payload.view_of(), aac_opt,
+    )?
+}
+
+/// Concatenate pre-encoded single-track H.264 shot MP4 byte buffers with ZERO video re-encoding
+/// (enforcing identical `avcC` and geometry across every clip) and mux Pure-Blood 512 kbps AAC-LC.
+pub fn concat_mux_mp4_bytes(
+    width: u32,
+    height: u32,
+    fps: u32,
+    clip_bytes: [Vec<u8>],
+    aac_opt: Option<EncodedAacTrack>,
+) -> Vec<u8> fails { Mp4Error } {
+    if clip_bytes.is_empty() { fail .EmptyStream }
+    if width < 2u32 || height < 2u32 || width > 65535u32 || height > 65535u32 || fps == 0u32 {
+        fail .InvalidParams
+    }
+    let clock = VideoClock.from_rational(fps)?
+
+    let expected_avcc: Vec<u8> = []
+    let v_sizes: Vec<u32> = []
+    let v_sync: Vec<u32> = []
+    let v_payload: Vec<u8> = []
+    let total_frames: u32 = 0u32
+    for ci in 0..clip_bytes.len() {
+        let cb = clip_bytes[ci].view_of()
+        let parsed = parse_mp4_bytes(cb)?
+        if parsed.video_tracks.len() != 1u64 { fail .InvalidParams }
+        let vt = parsed.video_tracks[0]
+        if vt.width != width || vt.height != height || vt.avcc.is_empty() { fail .InvalidParams }
+        if ci == 0u64 {
+            expected_avcc = vt.avcc.clone()
+        } else if vt.avcc.view_of() != expected_avcc.view_of() {
+            fail .InvalidParams
+        }
+        for s in vt.samples {
+            if s.is_sync { v_sync.push(total_frames + 1u32) }
+            v_sizes.push(s.size)
+            v_payload.push_bytes(cb[s.offset..s.offset + s.size.to_u64()])
+            total_frames += 1u32
+        }
+    }
+    if total_frames == 0u32 { fail .EmptyStream }
+    finalize_faststart_mp4(
+        .H264, width, height, clock, expected_avcc.view_of(),
+        v_sizes.view_of(), v_sync.view_of(), v_payload.view_of(), aac_opt,
+    )?
+}

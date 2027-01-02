@@ -1,6 +1,6 @@
 # Migrate an offline asset package
 
-Use [`migrate_asset`](../pkg/interop/migration.blood) to repack one file and [`migrate_stage`](../pkg/interop/migration_stage.blood) to check a package against a Floki layer stack. Both functions take bytes in memory and return complete results. Neither function opens files or contacts a resolver.
+Use [`migrate_asset`](../pkg/interop/migration/repack.blood) to repack one file and [`migrate_stage`](../pkg/interop/migration/stage.blood) to check a package against a Floki layer stack. Both functions take bytes in memory and return complete results. Neither function opens files or contacts a resolver.
 
 ## Check a single file
 
@@ -47,7 +47,7 @@ let cache = package.animation_cache("cast/hero.glb", request)?
 let at_cut = cache.sample(12)?
 ```
 
-Frame 12 is exactly 1001/2000 seconds. The [position cache](../pkg/interop/migration_cache.blood) computes each absolute instant from the reduced rational rate. Frame zero is clip time zero. Only the pose evaluation uses floating-point seconds. A subrange keeps its frame numbers and excludes the end. Use `.None` for the bind pose. Tracks hold their endpoints. A standalone `asset.animation_cache(rate, request)` takes an explicit `floki_core.RationalRate`.
+Frame 12 is exactly 1001/2000 seconds. The [position cache](../pkg/interop/migration/cache.blood) computes each absolute instant from the reduced rational rate. Frame zero is clip time zero. Only the pose evaluation uses floating-point seconds. A subrange keeps its frame numbers and excludes the end. Use `.None` for the bind pose. Tracks hold their endpoints. A standalone `asset.animation_cache(rate, request)` takes an explicit `floki_core.RationalRate`.
 
 The cache holds world-space positions in metres, fixed triangle indices, the skin index, request, rate and canonical GLB digest. Empty indices mean consecutive triangles. Use the original GLB for normals, UVs, shading, skeletons and editable tracks. The cache covers one mesh instance and primitive. It applies no additional prim transform or retiming from a separate USDA file. A request permits up to 4,096 frames and 4,194,304 total vertex samples. Invalid selections, stale bytes, overflowing times and consecutive instants that collapse to the same floating-point second fail.
 
@@ -55,9 +55,9 @@ The cache holds world-space positions in metres, fixed triangle indices, the ski
 
 - Supply every file once. Binding paths start at the virtual package root. A binding without a variant is always active for its visible prim. A variant binding uses the composed selection on that prim. Unknown choices and bindings outside the composed roots fail.
 - Declare sidecars in `MigrationSource.dependencies` relative to the containing file. For example, `fx/mask.png` on `set/hero.glb` resolves to `set/fx/mask.png`. A generated UsdVol layer supplies its own VDB edge. Do not repeat that edge. Sidecars cannot enable unsupported external GLB or USD references.
-- The [resolver](../pkg/interop/migration_dependencies.blood) validates all files and arcs, including inactive alternatives. Missing files, duplicate edges, cycles and incorrect optional source digests fail the entire operation. `assets` includes every supplied file. `active` lists selected files and their transitive dependencies. Both use lexical path order. Only active GLBs can be sampled through the package.
+- The [resolver](../pkg/interop/migration/dependencies.blood) validates all files and arcs, including inactive alternatives. Missing files, duplicate edges, cycles and incorrect optional source digests fail the entire operation. `assets` includes every supplied file. `active` lists selected files and their transitive dependencies. Both use lexical path order. Only active GLBs can be sampled through the package.
 - Inspect each asset's losses and each prim's `deferred` IDs. `package.require_clean()` also refuses deferred payloads. To admit a payload, provide its target in the layers and use `Composition.load` with an adequate `payload_limit`.
-- Use exact ASCII names with letters, digits, underscores, dots and hyphens, separated by forward slashes. The [path rules](../pkg/interop/migration_paths.blood) reject empty segments, dot segments, trailing dots, device names, URI escapes, drive prefixes, backslashes, case-insensitive file collisions and file/directory conflicts. Limits are 255 bytes per segment and 1,024 per path. The file map defines containment. A host writing to disk must separately enforce filesystem containment, including links and junctions.
+- Use exact ASCII names with letters, digits, underscores, dots and hyphens, separated by forward slashes. The [path rules](../pkg/interop/migration/paths.blood) reject empty segments, dot segments, trailing dots, device names, URI escapes, drive prefixes, backslashes, case-insensitive file collisions and file/directory conflicts. Limits are 255 bytes per segment and 1,024 per path. The file map defines containment. A host writing to disk must separately enforce filesystem containment, including links and junctions.
 - A package accepts 1 to 1,024 files, 1 to 4,096 bindings and up to 4,096 dependency edges. Input and output each have a 256 MiB budget. Repeated reads of paired VDBs have a separate 256 MiB budget. The [individual codec limits](interop.md) still apply.
 
 ## Format audit
@@ -69,7 +69,7 @@ The cache holds world-space positions in metres, fixed triangle indices, the ski
 | PNG | RGBA8 values, including RGB under zero alpha | The writer can drop ancillary chunks and suggested palettes. No color conversion is applied. |
 | OpenVDB | Scalar format 225 archive, transforms, grids, supported metadata and cell records | Compression, file UUID and generated statistics can change. A change to decoded grid records fails. |
 | USDA or text USD | One editable Floki ABI 1 layer with its optional clock | Native composition arcs, variants, arbitrary time samples and external references fail. USDC and USDZ are rejected. |
-| Paired UsdVol | Exact standalone layer emitted by [`VdbCodec.encode_stage`](../pkg/interop/stage_volume.blood) with its contained VDB | The whole layer must match regeneration from the resolved VDB. A matching path alone is insufficient. |
+| Paired UsdVol | Exact standalone layer emitted by [`VdbCodec.encode_stage`](../pkg/interop/stage/volume.blood) with its contained VDB | The whole layer must match regeneration from the resolved VDB. A matching path alone is insufficient. |
 | Alembic, MaterialX, OCIO and unknown formats | Explicit unsupported diagnostic | No geometry-cache conversion, shader translation or color configuration import is attempted. |
 
 ## Reproduce the CPU checks
@@ -77,7 +77,7 @@ The cache holds world-space positions in metres, fixed triangle indices, the ski
 After fetching the locked dependencies in a Floki workspace with Blood 0.0.30, run the focused native tests.
 
 ```sh
-blood --frozen test --engine native pkg/interop/migration_tests.blood pkg/interop/migration_cache_tests.blood pkg/interop/migration_stage_tests.blood
+blood --frozen test --engine native pkg/interop/migration/repack_tests.blood pkg/interop/migration/cache_tests.blood pkg/interop/migration/stage_tests.blood
 ```
 
-The [binary controls](../pkg/interop/migration_tests.blood) include a shifted EXR offset table, associated-alpha recomposition, exact integer IDs and unsupported headers. The [hand-built GLB](../pkg/interop/migration_cache_tests.blood) checks a translated joint, inverse bind and a weighted vertex. The [stage cases](../pkg/interop/migration_stage_tests.blood) exercise layer overrides, payload admission, contained VDB references, dependency failures and reordered inputs. All fixtures are generated in memory. These tests establish the Floki CPU profiles only. External reader interoperability and device performance require separate evidence.
+The [binary controls](../pkg/interop/migration/repack_tests.blood) include a shifted EXR offset table, associated-alpha recomposition, exact integer IDs and unsupported headers. The [hand-built GLB](../pkg/interop/migration/cache_tests.blood) checks a translated joint, inverse bind and a weighted vertex. The [stage cases](../pkg/interop/migration/stage_tests.blood) exercise layer overrides, payload admission, contained VDB references, dependency failures and reordered inputs. All fixtures are generated in memory. These tests establish the Floki CPU profiles only. External reader interoperability and device performance require separate evidence.

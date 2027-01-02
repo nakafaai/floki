@@ -1,0 +1,430 @@
+/// Strict Annex-B access-unit validator, VUI colour/rate checker, and slice-header
+/// picture-order checker shared by MOV muxing and MOV readback verification.
+namespace floki_interop
+
+/// One independently timed camera. first_frame sets the phase of the audio
+/// partition. Packet ordinals and track timestamps always start at zero.
+@derive(Copy, Eq, std.Json)
+pub struct MuxView {
+    pub stream: u32
+    pub codec: MuxCodec
+    pub extent: floki_core.Extent
+    pub fps_num: u32
+    pub fps_den: u32
+    pub frames: u32
+    pub first_frame: u64 = 0
+    /// Require an IDR at each multiple, allowing extra access points.
+    pub gop: u32
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct MuxPacket {
+    pub frame: u32
+    pub offset: u64
+    pub length: u64
+    pub pts: u64
+    pub dts: u64
+    pub duration: u64
+    pub idr: bool
+}
+
+@derive(Copy)
+priv struct MuxNal {
+    priv offset: u32
+    priv bytes: u32
+}
+
+// Both Annex B and length-prefixed pictures inspect this same prefix.
+priv const MUX_SLICE_PREFIX: u64 = 128u64
+
+// Signal facts shared by the Annex B writer and MOV reader. A MOV track
+// has no encoder stream number, GOP request or absolute edit origin.
+@derive(Copy)
+priv struct MuxSignal {
+    priv codec: MuxCodec
+    priv extent: floki_core.Extent
+    priv fps_num: u32
+    priv fps_den: u32
+    priv frames: u32
+}
+
+priv struct MuxConfig {
+    priv vps: Vec<u8> = []
+    priv sps: Vec<u8> = []
+    priv pps: Vec<u8> = []
+    priv sps_id: u64 = 0
+    priv pps_id: u64 = 0
+    priv extra_bits: u64 = 0
+    priv profile: [u8; 12] = [0; 12]
+    priv temporal: u8 = 0
+    priv order_bits: u64 = 0
+    priv next_order: u64 = 0
+    priv macroblocks: u64 = 0
+    priv output_flag: bool = false
+}
+
+@derive(Copy)
+priv struct MuxAccess {
+    priv count: u64 = 0
+    priv size: u64 = 0
+    priv sets: u8 = 0
+    priv picture: bool = false
+    priv kind: u8 = 0
+    priv previous_mb: u64 = 0
+    priv ended: bool = false
+    priv reference: bool = false
+}
+
+priv fn mux_geometry(mut bits: RbspBits, width: u64, height: u64, extent: floki_core.Extent)
+    fails { MuxError } {
+    let crop_x: u64 = 0u64
+    let crop_y: u64 = 0u64
+    if rbsp_read(mut bits, 1u64)? == 1u64 {
+        crop_x = 2u64 * (rbsp_ue(mut bits)? + rbsp_ue(mut bits)?)
+        crop_y = 2u64 * (rbsp_ue(mut bits)? + rbsp_ue(mut bits)?)
+    }
+    if width != extent.width.to_u64() + crop_x || height != extent.height.to_u64() + crop_y
+        || width > 8192u64 || height > 8192u64
+    {
+        fail .ParameterSet
+    }
+}
+
+// Validate the elementary signal before assigning the MOV colour atom.
+// Clocks come from the packet contract. An optional coded timing declaration
+// in this progressive, constant-rate profile must describe the same rate.
+priv fn mux_vui(mut bits: RbspBits, view: MuxSignal) fails { MuxError } {
+    if rbsp_read(mut bits, 1u64)? == 0u64 { fail .Color }
+    if rbsp_read(mut bits, 1u64)? == 1u64 {
+        let aspect = rbsp_read(mut bits, 8u64)?
+        if aspect == 255u64 {
+            let width = rbsp_read(mut bits, 16u64)?
+            if width == 0u64 || rbsp_read(mut bits, 16u64)? != width { fail .ParameterSet }
+        } else if aspect > 1u64 {
+            fail .ParameterSet
+        }
+    }
+    if rbsp_read(mut bits, 1u64)? == 1u64 { let _ = rbsp_read(mut bits, 1u64)? }
+    if rbsp_read(mut bits, 1u64)? == 0u64 { fail .Color }
+    let _ = rbsp_read(mut bits, 3u64)?
+    // full_range = 0, colour_description_present = 1, all three codes = 1.
+    if rbsp_read(mut bits, 26u64)? != 0x0101_0101u64 { fail .Color }
+    if rbsp_read(mut bits, 1u64)? == 1u64 {
+        let top = rbsp_ue(mut bits)?
+        if top > 1u64 || rbsp_ue(mut bits)? != top { fail .Color }
+    }
+    if view.codec == .Hevc {
+        let _ = rbsp_read(mut bits, 1u64)?
+        if rbsp_read(mut bits, 1u64)? != 0u64 { fail .ParameterSet }
+        let _ = rbsp_read(mut bits, 1u64)?
+        if rbsp_read(mut bits, 1u64)? == 1u64 {
+            for _ in 0..4 {
+                if rbsp_ue(mut bits)? != 0u64 { fail .ParameterSet }
+            }
+        }
+    }
+    if rbsp_read(mut bits, 1u64)? == 0u64 { return }
+    let units = rbsp_read(mut bits, 32u64)?
+    let scale = rbsp_read(mut bits, 32u64)?
+    let ticks: u64 = 2u64
+    if view.codec == .Hevc {
+        ticks = if rbsp_read(mut bits, 1u64)? == 0u64 { 1u64 } else { rbsp_ue(mut bits)? + 1u64 }
+    }
+    let rate = floki_core.RationalRate.new(scale, units * ticks) catch { _ => fail .Clock }
+    let target = floki_core.RationalRate.new(view.fps_num.to_u64(), view.fps_den.to_u64()) catch { _ => fail .Clock }
+    if rate != target { fail .Clock }
+}
+
+priv fn mux_avc_sps(mut config: MuxConfig, view: MuxSignal) fails { MuxError } {
+    let bits = rbsp_bits(config.sps, 1u64)
+    let profile = rbsp_read(mut bits, 8u64)?
+    let flags = rbsp_read(mut bits, 8u64)?
+    let level = rbsp_read(mut bits, 8u64)?
+    if flags % 4u64 != 0u64 || level == 0u64 { fail .ParameterSet }
+    config.sps_id = rbsp_ue(mut bits)?
+    if config.sps_id > 31u64 { fail .ParameterSet }
+    if profile == 100u64 {
+        // High, 8-bit 4:2:0 without a custom scaling matrix.
+        if rbsp_ue(mut bits)? != 1u64 || rbsp_ue(mut bits)? != 0u64 || rbsp_ue(mut bits)? != 0u64
+            || rbsp_read(mut bits, 2u64)? != 0u64
+        {
+            fail .ParameterSet
+        }
+    } else if profile != 66u64 && profile != 77u64 {
+        fail .ParameterSet
+    }
+    config.order_bits = rbsp_ue(mut bits)? + 4u64
+    if config.order_bits > 16u64 { fail .ParameterSet }
+    let poc = rbsp_ue(mut bits)?
+    if poc == 0u64 {
+        if rbsp_ue(mut bits)? > 12u64 { fail .ParameterSet }
+    } else if poc != 2u64 {
+        fail .ParameterSet
+    }
+    if rbsp_ue(mut bits)? > 16u64 { fail .ParameterSet }
+    let _ = rbsp_read(mut bits, 1u64)?
+    let width = (rbsp_ue(mut bits)? + 1u64) * 16u64
+    let height = (rbsp_ue(mut bits)? + 1u64) * 16u64
+    if rbsp_read(mut bits, 1u64)? == 0u64 { fail .ParameterSet }
+    let _ = rbsp_read(mut bits, 1u64)?
+    mux_geometry(mut bits, width, height, view.extent)?
+    config.macroblocks = width * height / 256u64
+    mux_vui(mut bits, view)?
+}
+
+priv fn mux_hevc_sps(mut config: MuxConfig, view: MuxSignal) fails { MuxError } {
+    let bits = rbsp_bits(config.sps, 2u64)
+    if rbsp_read(mut bits, 4u64)? != (config.vps[2] >> 4u8).to_u64() { fail .ParameterSet }
+    let layers = rbsp_read(mut bits, 3u64)?
+    let nested = rbsp_read(mut bits, 1u64)?
+    if layers > 6u64 || (layers == 0u64 && nested == 0u64) { fail .ParameterSet }
+    config.temporal = ((layers + 1u64) * 8u64 + nested * 4u64 + 3u64).to_u8()
+    for i in 0..12 { config.profile[i] = rbsp_read(mut bits, 8u64)?.to_u8() }
+    if (config.profile[0] & 0x1Fu8) != 1u8 || config.profile[11] == 0u8 { fail .ParameterSet }
+    if layers > 0u64 {
+        let flags: [u64; 8] = [0u64; 8]
+        for i in 0..layers { flags[i] = rbsp_read(mut bits, 2u64)? }
+        if rbsp_read(mut bits, 2u64 * (8u64 - layers))? != 0u64 { fail .ParameterSet }
+        for i in 0..layers {
+            if flags[i] >= 2u64 {
+                let _ = rbsp_read(mut bits, 48u64)?
+                let _ = rbsp_read(mut bits, 40u64)?
+            }
+            if flags[i] % 2u64 != 0u64 { let _ = rbsp_read(mut bits, 8u64)? }
+        }
+    }
+    config.sps_id = rbsp_ue(mut bits)?
+    if config.sps_id > 15u64 || rbsp_ue(mut bits)? != 1u64 { fail .ParameterSet }
+    let width = rbsp_ue(mut bits)?
+    let height = rbsp_ue(mut bits)?
+    mux_geometry(mut bits, width, height, view.extent)?
+    if rbsp_ue(mut bits)? != 0u64 || rbsp_ue(mut bits)? != 0u64 { fail .ParameterSet }
+    config.order_bits = rbsp_ue(mut bits)? + 4u64
+    if config.order_bits > 16u64 || (config.profile[5] & 192u8) == 64u8 { fail .ParameterSet }
+    mux_hevc_tools(mut bits, layers, config.order_bits)?
+    mux_vui(mut bits, view)?
+}
+
+priv fn mux_pps(mut config: MuxConfig, codec: MuxCodec) fails { MuxError } {
+    let hevc = codec == .Hevc
+    let bits = rbsp_bits(config.pps, if hevc { 2u64 } else { 1u64 })
+    config.pps_id = rbsp_ue(mut bits)?
+    if config.pps_id > (if hevc { 63u64 } else { 255u64 }) || rbsp_ue(mut bits)? != config.sps_id {
+        fail .ParameterSet
+    }
+    if hevc {
+        let _ = rbsp_read(mut bits, 1u64)?
+        config.output_flag = rbsp_read(mut bits, 1u64)? == 1u64
+        config.extra_bits = rbsp_read(mut bits, 3u64)?
+    } else {
+        let _ = rbsp_read(mut bits, 2u64)?
+        if rbsp_ue(mut bits)? != 0u64 { fail .ParameterSet }
+    }
+}
+
+priv fn mux_slice(mut state: MuxAccess, config: MuxConfig, hevc: bool, kind: u8,
+    packet: MuxPacket, nal: [u8]) fails { MuxError } {
+    let frame = packet.frame
+    let idr = if hevc { hevc_nal_is_idr(kind) } else { kind == 5u8 }
+    if packet.idr != idr { fail .Keyframe { frame } }
+    if (idr && state.sets != 3u8) || config.pps.is_empty() || (state.picture && kind != state.kind) {
+        fail .AccessUnit { frame }
+    }
+    let header: u64 = if hevc { 2u64 } else { 1u64 }
+    let prefix = rbsp_bits(nal[0..std.num.min(nal.len(), MUX_SLICE_PREFIX)], header)
+    let order = if idr { 0u64 } else { config.next_order }
+    if hevc {
+        let first = rbsp_read(mut prefix, 1u64)? == 1u64
+        if first == state.picture { fail .AccessUnit { frame } }
+        if idr { let _ = rbsp_read(mut prefix, 1u64)? }
+        if rbsp_ue(mut prefix)? != config.pps_id { fail .ParameterSet }
+        if first {
+            let _ = rbsp_read(mut prefix, config.extra_bits)?
+            let slice = rbsp_ue(mut prefix)?
+            if slice == 0u64 || slice > 2u64 || (idr && slice != 2u64) { fail .AccessUnit { frame } }
+            if config.output_flag && rbsp_read(mut prefix, 1u64)? == 0u64 { fail .AccessUnit { frame } }
+            if !idr && rbsp_read(mut prefix, config.order_bits)? != order { fail .AccessUnit { frame } }
+        }
+    } else {
+        let mb = rbsp_ue(mut prefix)?
+        let slice = rbsp_ue(mut prefix)?
+        if mb >= config.macroblocks || (mb == 0u64) == state.picture
+            || (state.picture && mb <= state.previous_mb)
+            || slice > 9u64 || (slice % 5u64 != 0u64 && slice % 5u64 != 2u64)
+            || (idr && slice % 5u64 != 2u64)
+        {
+            fail .AccessUnit { frame }
+        }
+        let reference = (nal[0] & 96u8) != 0u8
+        if state.picture && state.reference != reference { fail .AccessUnit { frame } }
+        state.reference = reference
+        state.previous_mb = mb
+        if rbsp_ue(mut prefix)? != config.pps_id { fail .ParameterSet }
+        if rbsp_read(mut prefix, config.order_bits)? != order { fail .AccessUnit { frame } }
+    }
+    state.kind = kind
+    state.picture = true
+}
+
+// avc1 and hvc1 use one stable, out-of-band decoder configuration. Strip
+// repeated sets only after comparing their exact bytes with the first IDR.
+priv fn mux_parameter(mut state: MuxAccess, mut config: MuxConfig, view: MuxSignal,
+    kind: u8, nal: [u8]) fails { MuxError } {
+    if state.picture { fail .ParameterSet }
+    if view.codec == .Hevc {
+        if nal.len() < 3u64 || nal[0] != kind << 1u8 || nal[1] != 1u8 { fail .ParameterSet }
+    } else if nal.len() < 2u64 || (nal[0] & 159u8) != kind || (nal[0] & 96u8) == 0u8 {
+        fail .ParameterSet
+    }
+    if kind == 32u8 {
+        if state.sets != 0u8 || nal.len() < 6u64 { fail .ParameterSet }
+        let _ = mux_keep_parameter(mut config.vps, nal)?
+        state.sets = 1u8
+    } else if kind == 7u8 || kind == 33u8 {
+        if state.sets != (if kind == 7u8 { 0u8 } else { 1u8 }) { fail .ParameterSet }
+        if mux_keep_parameter(mut config.sps, nal)? {
+            if kind == 7u8 { mux_avc_sps(mut config, view)? }
+            else { mux_hevc_sps(mut config, view)? }
+        }
+        state.sets = 2u8
+    } else {
+        if state.sets != 2u8 { fail .ParameterSet }
+        if mux_keep_parameter(mut config.pps, nal)? { mux_pps(mut config, view.codec)? }
+        state.sets = 3u8
+    }
+}
+
+// Returns true for NALs carried in the MOV sample. The other NALs become
+// the track's decoder configuration.
+priv fn mux_check_nal(view: MuxSignal, packet: MuxPacket, nal: [u8],
+    mut state: MuxAccess, mut config: MuxConfig) -> bool fails { MuxError } {
+    let frame = packet.frame
+    let hevc = view.codec == .Hevc
+    if nal.len() < (if hevc { 3u64 } else { 2u64 }) || (nal[0] & 128u8) != 0u8 || state.ended {
+        fail .AccessUnit { frame }
+    }
+    state.count += 1u64
+    if state.count > 4096u64 { fail .Limit }
+    let kind = if hevc { hevc_nal_type(nal[0]) } else { nal[0] & 31u8 }
+    if hevc && ((nal[0] & 1u8) != 0u8 || (nal[1] & 248u8) != 0u8 || (nal[1] & 7u8) == 0u8) {
+        fail .AccessUnit { frame }
+    }
+    let parameter = if hevc { kind >= 32u8 && kind <= 34u8 } else { kind == 7u8 || kind == 8u8 }
+    if parameter {
+        if !packet.idr { fail .ParameterSet }
+        mux_parameter(mut state, mut config, view, kind, nal)?
+        return false
+    }
+    let vcl = if hevc { kind <= 1u8 || hevc_nal_is_idr(kind) } else { kind == 1u8 || kind == 5u8 }
+    let terminal = if hevc { kind == 36u8 || kind == 37u8 } else { kind == 10u8 || kind == 11u8 }
+    if !hevc && !vcl && (nal[0] & 96u8) != 0u8 { fail .AccessUnit { frame } }
+    if vcl {
+        if hevc && (nal[1] & 7u8) > (config.temporal >> 3u8) { fail .AccessUnit { frame } }
+        if packet.idr && ((hevc && nal[1] != 1u8) || (!hevc && (nal[0] & 96u8) == 0u8)) {
+            fail .AccessUnit { frame }
+        }
+        mux_slice(mut state, config, hevc, kind, packet, nal)?
+    } else if kind == (if hevc { 35u8 } else { 9u8 }) {
+        let header: u64 = if hevc { 2u64 } else { 1u64 }
+        if state.count != 1u64 || nal.len() != header + 1u64 || (nal[header] & 31u8) != 16u8
+            || (hevc && nal[header] >> 5u8 > 2u8)
+        {
+            fail .AccessUnit { frame }
+        }
+    } else if terminal {
+        if !state.picture || frame + 1u32 != view.frames { fail .AccessUnit { frame } }
+        state.ended = true
+    } else {
+        let prefix = kind == (if hevc { 39u8 } else { 6u8 })
+        let suffix = hevc && kind == 40u8
+        let filler = kind == (if hevc { 38u8 } else { 12u8 })
+        if !(filler || (prefix && !state.picture) || (suffix && state.picture)) {
+            fail .AccessUnit { frame }
+        }
+    }
+    true
+}
+
+priv fn mux_nal(view: MuxSignal, packet: MuxPacket, offset: u64, nal: [u8],
+    mut state: MuxAccess, mut config: MuxConfig, mut nals: Vec<MuxNal>) fails { MuxError } {
+    if !mux_check_nal(view, packet, nal, mut state, mut config)? { return }
+    if nals.len() >= 4194304u64 { fail .Limit }
+    nals.push(MuxNal { offset: offset.to_u32(), bytes: nal.len().to_u32() })
+    state.size += 4u64 + nal.len()
+}
+
+// H.264 7.4.1 allows a slice ending in cabac_zero_word to terminate
+// with an emulation prevention byte. Match the active PPS entropy mode
+// before accepting that exact terminal escape. Keep the NAL bytes intact.
+priv fn avc_pps_is_cabac(pps: [u8]) -> bool fails { MuxError } {
+    if pps.is_empty() { return false }
+    let bits = rbsp_bits(pps, 1u64)
+    let _ = rbsp_ue(mut bits)?
+    let _ = rbsp_ue(mut bits)?
+    rbsp_read(mut bits, 1u64)? == 1u64
+}
+
+priv fn terminal_cabac_nal(codec: MuxCodec, pps: [u8], first_byte: u8, nal_len: u64)
+    -> bool fails { MuxError } {
+    if codec != .H264 || nal_len < 5u64 || pps.is_empty() { return false }
+    let kind = first_byte & 31u8
+    if kind != 1u8 && kind != 5u8 { return false }
+    avc_pps_is_cabac(pps)?
+}
+
+priv fn terminal_cabac(view: MuxSignal, config: MuxConfig, slice: [u8]) -> bool fails { MuxError } {
+    if slice.is_empty() { return false }
+    terminal_cabac_nal(view.codec, config.pps.view_of(), slice[0], slice.len())?
+}
+
+priv fn mux_access_unit(camera: MuxView, packet: MuxPacket, data: [u8],
+    mut config: MuxConfig, mut nals: Vec<MuxNal>) -> u64 fails { MuxError } {
+    let view = MuxSignal {
+        codec: camera.codec, extent: camera.extent, fps_num: camera.fps_num,
+        fps_den: camera.fps_den, frames: camera.frames,
+    }
+    let frame = packet.frame
+    let state = MuxAccess {}
+    let start: u64 = 0u64
+    let zeros: u64 = 0u64
+    for i in 0..data.len() {
+        let byte = data[i]
+        if byte == 0u8 {
+            zeros += 1u64
+            continue
+        }
+        if byte == 1u8 && zeros >= 2u64 {
+            if start != 0u64 {
+                mux_nal(view, packet, start, data[start..i - zeros],
+                    mut state, mut config, mut nals)?
+            }
+            start = i + 1u64
+        } else if start == 0u64 || zeros > 2u64 || (zeros == 2u64 && byte == 2u8) {
+            fail .AccessUnit { frame }
+        } else if zeros == 2u64 && byte == 3u8 {
+            if i + 1u64 == data.len() {
+                if !terminal_cabac(view, config, data[start..data.len()])? { fail .AccessUnit { frame } }
+            } else if data[i + 1u64] > 3u8 {
+                fail .AccessUnit { frame }
+            }
+        }
+        zeros = 0u64
+    }
+    if start == 0u64 { fail .AccessUnit { frame } }
+    mux_nal(view, packet, start, data[start..data.len() - zeros],
+        mut state, mut config, mut nals)?
+    mux_finish_picture(view, packet, state, mut config)?
+    state.size
+}
+
+priv fn mux_finish_picture(view: MuxSignal, packet: MuxPacket, state: MuxAccess,
+    mut config: MuxConfig) fails { MuxError } {
+    if !state.picture { fail .AccessUnit { frame: packet.frame } }
+    // AVC increments frame_num on reference pictures. HEVC increments
+    // picture order for every output in this no-reordering profile.
+    if packet.idr { config.next_order = 1u64 }
+    else if view.codec == .Hevc || state.reference {
+        let one: u64 = 1u64
+        config.next_order = (config.next_order + 1u64) % (one << config.order_bits)
+    }
+}
