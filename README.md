@@ -66,9 +66,9 @@ Bootstrap Floki from https://github.com/nakafaai/floki and follow docs/agent-qui
 
 1. Use Blood 0.0.30 with its matching standard library, clone nakafaai/floki, and run `blood pkg fetch` then `blood --frozen check`.
 2. Build the CLI with `blood --frozen --read-only-store build floki_cli.main --dev -o floki` (use `-o floki.exe` on Windows).
-3. Start `./floki daemon --stdio examples/room.json --name lab --read-only`, query the scene over MCP, and report its cameras and entities.
+3. Start `./floki daemon --stdio builtin:calibration-studio --name lab --read-only`, query the scene over MCP, and report its cameras and entities.
 4. Run `./floki station-audit` and confirm the separation ticks and camera checks pass.
-5. Ask for my device permission before running hardware commands unless already granted. If approved, run `./floki torture run E01 d3d12 --enable-hardware 0` on Windows D3D12 or `./floki torture run E01 metal --enable-hardware default` on Apple silicon Metal, plus `./floki render examples/room.json opening.png --part 0 --shot wide --time-ns 0`. Report the adapter, output path, and verification result, or state clearly when hardware checks are skipped.
+5. Ask for my device permission before running hardware commands unless already granted. If approved, run `./floki torture run E01 d3d12 --enable-hardware 0` on Windows D3D12 or `./floki torture run E01 metal --enable-hardware default` on Apple silicon Metal, plus `./floki render builtin:calibration-studio opening.png --part 0 --shot wide --time-ns 0`. Report the adapter, output path, and verification result, or state clearly when hardware checks are skipped.
 ```
 
 ### Run the checks yourself
@@ -87,9 +87,9 @@ Build the [CLI](pkg/cli/README.md) (use `-o floki.exe` and `.\floki.exe` on Wind
 
 ```sh
 blood --frozen --read-only-store build floki_cli.main --dev -o floki
-./floki probe examples/room.json
-./floki catalog examples/room.json
-./floki scout examples/room.json 0 wide
+./floki probe builtin:calibration-studio
+./floki catalog builtin:calibration-studio
+./floki scout builtin:calibration-studio 0 wide
 ```
 
 ### Author a shot in Blood
