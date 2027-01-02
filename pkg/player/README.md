@@ -55,6 +55,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
   order. It runs once even on ticks with no actions.
 - `digest` returns the 32-byte BLAKE3 of all gameplay-relevant state in a stable
   encoding. The player records one digest immediately after each step.
+- `catalog_delta` returns optional resident 3D asset updates since `since_rev`,
+  defaulting to `.None` for 2D titles or steady-state frames with unchanged
+  resident assets.
 - `present` receives the current state and a read-only [frame interval](playback.blood).
   Return a [Frame](presentation.blood) with the picture and just that interval's audio.
 - `describe` returns the text to show initially and after each live step.
@@ -71,34 +74,43 @@ The same wall sets the collision boundary, screen position and level identity.
 Run `blood --frozen test rules playable bridge` in the generated workspace
 to check movement, frame commands, replay and native frame delivery.
 
-## Send an indexed scene
+## Resident 3D worlds and FLKW binary framing
 
-Set `Frame.scene` to `.Some(scene)` in `Rules.present`. The [scene contract](scene3d/contract.blood)
-and [codec](scene3d/codec.blood) need no host services. The same frame can
-carry rectangles, a HUD and stereo PCM. Leaving the scene absent preserves
-the 2D wire format.
+Set `Frame.scene` to `.Some(scene)` in `Rules.present` and emit resident
+meshes, textures, materials, environment, and post-FX profiles only on load or
+revision bump through `Rules.catalog_delta(state, since_rev)`. Leaving
+`Frame.scene` as `.None` preserves compact 2D overlay frames.
 
-Use metres, a right-handed camera and a vertical field of view in radians.
-For orthographic views set `projection` to `.Orthographic` and supply the
-full vertical span in `height`. A mesh contains positions, unit normals and
-a triangle list. Mesh and material IDs index the frame's tables from zero.
-One draw can reuse the geometry of another with a different transform or
-pose. Apply rigid skin transforms in mesh space including inverse bind,
-then positive scale, unit xyzw rotation and translation. Each vertex blends
-two joint indices with weights `1 - weight` and `weight`. Use the default
-zero indices and empty palette for static geometry.
+- [contract.blood](scene3d/contract.blood) defines nonzero resident handles
+  (`MeshHandle`, `TextureHandle`, `MaterialHandle`, `AudioHandle`), 60-byte `Vertex3d`
+  (position, normal, MikkTSpace tangent + handedness, UV0, 4-bone normalized `u8` skinning),
+  OpenPBR `Material3d` with `LookBin` routing (`OpenPbr`, `RetroVhs`, `SootCel`, `Hair`,
+  `Water`), `Environment`, `PostFxProfile` (60 B `@derive(Copy)`), `WorldCatalogDelta`,
+  and `SceneFrame` (Reverse-Z camera, up to 64 lights with up to 8 simultaneous shadow
+  casters across Directional, Spot, and Point lights, and previous-frame transforms for
+  motion vectors).
+- [codec.blood](scene3d/codec.blood) provides deterministic little-endian
+  `S3DC` (`0x43443353`) catalog delta and `S3DF` (`0x46443353`) per-frame scene delta
+  codecs with BLAKE3 digests, and [world_builder.blood](scene3d/world_builder.blood)
+  supplies ergonomic catalog, frame, flashlight, and post-FX preset builders.
+- [wire.blood](scene3d/wire.blood) defines `FLKW` (`0x574B4C46`) 16-byte
+  CRC32C-checked binary envelopes (`CMD_CATALOG_SYNC`, `CMD_STEP_AND_PRESENT`,
+  `CMD_PRESENT`, `CMD_QUIT`, `MSG_READY`, `MSG_CATALOG_DELTA`, `MSG_FRAME`,
+  `MSG_DONE`, `MSG_ERROR`) carrying raw `S3DC`/`S3DF` payloads, 20-byte overlay rects,
+  UTF-8 HUD, and raw interleaved `PCM16LE` stereo audio with zero hex encoding.
+- [playback.blood](playback.blood) provides `NativeSession` backing the single
+  canonical 6-export binary C-ABI (`copy_bindings`, `copy_catalog`, batched `step` for
+  `1..=16` ticks with ONE `present` call and full `ticks * 200` stereo PCM, and
+  zero-allocation `copy_frame`), while [agent.blood](agent.blood) exposes `serve` for
+  the `FLKW` binary stdio loop.
+- [input_map.blood](input_map.blood) and [bindings.blood](bindings.blood) support
+  `InputSource` variants `.Key`, `.Button`, `.StickLeft`, `.StickRight`, `.MouseLook`,
+  `.StickLeft2D`, `.StickRight2D`, `.TriggerLeft`, and `.TriggerRight` (wire tags `1..9`,
+  with zero source code for stick/analog sources) plus `add_mouse_look`, `take_mouse_look`,
+  and `windows_pad_axes`.
 
-Supply opaque linear RGBA, perceptual roughness, metallic and linear emission.
-Light direction follows the rays. A spot uses the cosine of its outer
-half-angle. One directional light can cast shadows within a light-space
-cube centred at `shadow_center` with half-width `shadow_radius` and depth
-bias in metres. Point and spot lights use inverse-square attenuation.
-
-Each frame allows 1,024 meshes, 32,768 vertices, 98,304 indices, 4,096
-materials, 32 lights and 4,096 draws. A draw can reference 256 joints.
-Together the draws can use 8,192 joint transforms and 3,145,728 corners.
 Call `Frame.check` before delivery. To bind a simulation trace to the
-picture, include the validated `Scene3d.digest()` bytes alongside gameplay
+picture, include the validated `SceneFrame.digest()` bytes alongside gameplay
 state in `Rules.digest`. The [room title](../cli/game/presentation/room_tests.blood)
 does this and compares both the replayed frames and the trace.
 
@@ -201,7 +213,7 @@ Wait for the complete ready line. The player validates the selected session's
 control declarations before writing it.
 
 ```text
-ready protocol=2 level_index=I seed=S tick_limit=T plan_sha256=HASH bindings_hex=HEX
+ready level_index=I seed=S tick_limit=T plan_sha256=HASH bindings_hex=HEX
 ```
 
 Pass the value after `bindings_hex=` without the final LF to
@@ -212,9 +224,9 @@ and preserves declaration order. Multibyte fields are little-endian.
 
 | Byte offset | Type | Field |
 | --- | --- | --- |
-| 0 | `u8` | Source tag, 1 for key, 2 for button, 3 for stick left or 4 for stick right |
+| 0 | `u8` | Source tag: 1 key, 2 button, 3 stick left, 4 stick right, 5 mouse look, 6 stick left 2D, 7 stick right 2D, 8 trigger left, 9 trigger right |
 | 1 | `u8` | Mode, 1 for press or 2 for held |
-| 2 | `u32` | Key code, zero-extended button mask or zero for either stick direction |
+| 2 | `u32` | Key code, zero-extended button mask, or zero for stick and analog sources |
 | 6 | `u32` | Action ID |
 | 10 | `i32` | Action value |
 
@@ -266,10 +278,10 @@ frame tick=N state_blake3=HASH first_sample=S samples=C clear=U32 rects_le_hex=H
 ```
 
 For 3D only, insert `scene3d_blake3=HASH scene3d_le_hex=HEX` between
-`clear` and `rects_le_hex`. Protocol 2 requires both fields together.
-The hash covers the decoded scene bytes. The packet starts with `S3D1`,
-four table lengths and the camera, then meshes, materials, lights and
-draws in declaration order. Scalars are little-endian u32 or binary32.
+`clear` and `rects_le_hex`. Both fields are required together.
+The hash covers the decoded `S3DF` scene frame bytes (`0x46443353` magic,
+catalog revision, frame index, camera, lights, instances, skin palette, and
+optional overrides). Scalars are little-endian u32 or binary32.
 The [decoder](observation.blood) checks the hash, sizes, tags, references
 and geometry before handing the frame to the host. A separate state
 digest still identifies the simulation.
@@ -287,60 +299,69 @@ The starter's `portable.main` calls [floki_player.serve](agent.blood) with
 the same title, resources and state factory as the desktop entry. It starts
 at level zero with that level's seed. The entry requires only standard
 streams. A WASI Preview 1 host can run the command with no directory grants.
-Send the same [agent commands](#control-a-running-game) over stdin and read
-the same replies on stdout. Keep transcripts on the host if needed.
-Launch arguments, file recording and native devices belong to other hosts.
+`serve` speaks canonical `FLKW` binary framing ([wire.blood](scene3d/wire.blood)):
+it emits `MSG_READY`, then handles `CMD_CATALOG_SYNC`, `CMD_PRESENT`,
+`CMD_STEP_AND_PRESENT` (batching `1..=16` simulation ticks into one `MSG_FRAME`),
+and `CMD_QUIT` (replying `MSG_DONE`). Launch arguments, file recording and
+native devices belong to other hosts.
 
-Queue each audio interval once. A `frame` query after `step_frame` returns the
-same PCM bytes until the next step. At 48 kHz, each completed tick covers
-200 stereo pairs. An empty payload means silence for that interval. The
-[agent tests](agent_tests.blood) compare signed samples across both entry
-points and check that an unpaired channel stops the session before the
-invalid frame reaches stdout.
+Queue each audio interval once. A `CMD_PRESENT` query after
+`CMD_STEP_AND_PRESENT` returns the same raw `PCM16LE` bytes until the next step.
+At 48 kHz, each completed tick covers 200 stereo pairs (four ticks span 800
+stereo pairs). An empty payload means silence for that interval. The
+[agent tests](agent_tests.blood) verify signed samples across desktop and
+binary wire entry points and check that an unpaired channel stops the session
+before the invalid frame reaches stdout.
 
 ## Embed a native session
 
 In Blood, pass a fresh [Playback](playback.blood) to
 `floki_player.NativeSession.new(move playback)?`. Construction validates the
-physical bindings and stores them alongside the checked initial frame. Call `session.copy_frame(mut output)` to copy it.
-Only a complete copy permits `session.advance(actions)` to commit one tick.
-Repeat the copy after every successful advance, including the last tick.
+physical bindings and stores them alongside the checked initial `FLKW` frame.
+Call `session.copy_frame(mut output)` to copy it. Only a complete copy permits
+`session.step(ticks, actions, look_dx, look_dy)` to commit a batch of `1..=16`
+ticks with ONE `present` call. Repeat `copy_frame` after every successful step,
+including the last tick.
 
 The [starter bridge](../cli/game/native/bridge.blood) exposes the same
-sequence through five functions. Follow the generated header's thread and
+sequence through six functions. Follow the generated header's thread and
 trap rules. Keep the token on the creating thread and supply your own buffers.
 
 1. Call `floki_game_open(level, seed)`. A nonzero token identifies the
    session. Invalid levels, controls or initial frames fail before delivery.
-   Optionally call `floki_game_bindings` with that token and a writable byte
-   slice. It copies the validated `bindings_hex` value followed by LF. The
-   empty list is one LF byte. Size queries and short copies follow the frame
-   rules below. This read never acknowledges a frame or gates advancement.
+2. Optionally call `floki_game_bindings(token, out_ptr, out_len)` to copy
+   validated raw 14-byte little-endian binary binding records (`0` when empty).
+   Size queries and short copies leave the buffer untouched and never gate stepping.
    In Blood use `session.copy_bindings(mut output)`.
-2. Call `floki_game_frame` with the token and a writable byte slice. It
-   returns the required byte count, including LF and excluding any NUL.
-   Query with zero capacity or retry a short buffer. Both leave the buffer
-   unchanged. A successful copy writes exactly that many bytes.
-3. Call `floki_game_advance` with the token and up to 16 ordered ID/value
-   pairs as signed 64-bit words. The slice length counts words. An empty
-   slice requests a tick with no actions. A result of 1 commits one tick.
-   Return to step 2 before sending more input.
-4. Call `floki_game_close` once before unloading the library. It returns
+3. Call `floki_game_catalog(token, since_rev, out_ptr, out_len)` to fetch a
+   binary `FLKW` `MSG_CATALOG_DELTA` (`S3DC`) envelope whenever resident assets
+   changed since `since_rev`. Steady-state frames return `0` without modifying
+   the buffer. In Blood use `session.copy_catalog(since_rev, mut output)`.
+4. Call `floki_game_frame(token, out_ptr, out_len)` to copy one binary `FLKW`
+   `MSG_FRAME` packet (optional `S3DF` scene, rects, UTF-8 HUD, raw `PCM16LE`).
+   Query with zero capacity or retry a short buffer; both leave the buffer
+   unchanged. A successful copy writes the exact byte count and releases stepping.
+5. Call `floki_game_step(token, ticks, actions_ptr, actions_len, look_dx, look_dy)`
+   with `1..=16` simulation ticks, up to 16 ordered ID/value pairs as signed
+   64-bit words, and raw mouse look deltas. A result of 1 commits the tick batch
+   and generates one presentation covering `ticks * 200` stereo audio frames.
+   Return to step 3/4 before sending more input.
+6. Call `floki_game_close(token)` once before unloading the library. It returns
    1 on release. Calls on a released or busy token return zero.
 
-Pass the copied bytes as one complete UTF-8 line including LF to
-[`floki_player.decode_frame`](observation.blood). The decoder checks the
-[frame format](#control-a-running-game), clock, geometry and stereo layout.
-It returns an `Observation` with the title's state digest. The app schedules
-ticks, maps platform events to actions and presents the picture and sound.
-Repeated copies for redraws return the same reply. Submit its audio only once.
+Pass the copied frame bytes to [`floki_player.decode_wire_observation`](observation.blood).
+The decoder checks the `FLKW` CRC32C envelope, clock, `S3DF` geometry, rects,
+UTF-8 HUD, and stereo PCM layout, returning an `Observation` with the title's
+state digest. Repeated copies for redraws return the same packet with zero
+heap allocations. Submit its audio only once.
 
-A rejected advance returns `false` in Blood or 0 through the bridge and
-consumes no tick. Check that the preceding copy completed and that the input
-and tick budget are valid. A zero frame length means delivery failed.
-If presentation fails after an accepted advance, the tick remains committed.
-Close the session without resending that input. The [delivery tests](playback_tests.blood)
-cover short buffers, redraws, the final tick and failed presentation.
+A rejected step returns `false` in Blood or 0 through the bridge and consumes
+no tick. Check that the preceding frame copy completed and that the tick batch,
+input, and budget are valid. A zero frame length means delivery failed. If
+presentation fails after an accepted step, the ticks remain committed. Close
+the session without resending that input. The [delivery tests](playback_tests.blood)
+cover batched stepping, steady-state catalog skips, short buffers, redraws, the
+final tick, and failed presentation.
 
 ## Automate and replay
 

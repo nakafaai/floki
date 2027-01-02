@@ -34,7 +34,7 @@ priv fn game_camera(c: floki_player.Camera3d, extent: floki_core.Extent)
 }
 
 priv fn game_shadow_matrix(light: floki_player.Light3d) -> floki_math.Mat4 fails { floki_core.FlokiError } {
-    let center = game_vector(light.shadow_center)
+    let center = game_vector(light.position)
     let radius = light.shadow_radius.to_f64()
     let direction = game_vector(light.direction).normalized()?
     let up = if std.f64.abs(direction.y) < 0.99 {
@@ -50,7 +50,7 @@ priv fn game_lights(mut upload: floki_gpu.RasterScene, lights: [floki_player.Lig
         let kind: f32 = match light.kind { .Directional => 0.0, .Point => 1.0, .Spot => 2.0 }
         let axis = game_vector(light.direction).normalized()?
         upload.lights.push(game_axis(axis, kind))
-        upload.lights.push(game_row(light.position, light.spot_cos))
+        upload.lights.push(game_row(light.position, light.outer_cos))
         upload.lights.push(game_row(light.color, light.intensity))
         if light.cast_shadow {
             upload.sun = game_shadow_matrix(light)?.to_f32_row_major()
@@ -59,54 +59,97 @@ priv fn game_lights(mut upload: floki_gpu.RasterScene, lights: [floki_player.Lig
     }
 }
 
-// One vertex upload per mesh. Each triangle corner selects its instance
-// and vertex, so the two passes can issue a single Draw each.
-priv fn game_geometry(mut upload: floki_gpu.RasterScene, scene: floki_player.Scene3d) {
-    let starts = Vec.with_capacity<u32>(scene.meshes.len())
-    for mesh in scene.meshes {
-        starts.push((upload.vertices.len() / 3).to_u32())
-        for v in mesh.vertices {
-            upload.vertices.push(game_row(v.position, v.weight))
-            upload.vertices.push(game_row(v.normal, 0.0))
-            upload.vertices.push([v.joints[0].to_f32(), v.joints[1].to_f32(), 0.0, 0.0])
+priv fn game_sorted_handles(keys: [u32]) -> Vec<u32> {
+    let sorted = Vec.with_capacity<u32>(keys.len())
+    for k in keys { sorted.push(k) }
+    sorted.sort()
+    move sorted
+}
+
+// Lower inline meshes and resident instances onto the current GPU raster upload
+// until Phase 2 backends consume S3DC/S3DF resident buffers natively.
+priv fn game_geometry(
+    mut upload: floki_gpu.RasterScene,
+    catalog: ResidentCatalogState,
+    scene: floki_player.SceneFrame,
+    mat_indices: Map<u32, u32>,
+) fails { floki_core.FlokiError } {
+    let mesh_starts = Map.new<u32, u32>()
+    for handle in game_sorted_handles(catalog.meshes.keys_view()) {
+        let .Some(entry) = catalog.meshes.get_view(handle) else { continue }
+        match entry.source {
+            .Inline { vertices, .. } => {
+                mesh_starts.insert(handle, (upload.vertices.len() / 3).to_u32())
+                for v in vertices {
+                    let w1 = v.weights[1].to_f32() / 255.0
+                    upload.vertices.push(game_row(v.position, w1))
+                    upload.vertices.push(game_row(v.normal, 0.0))
+                    upload.vertices.push([v.joints[0].to_f32(), v.joints[1].to_f32(), 0.0, 0.0])
+                }
+            },
+            .FmeshResource => (),
         }
     }
     upload.palette.push([0.0, 0.0, 0.0, 1.0])
     upload.palette.push([0.0; 4])
-    for i in 0..scene.draws.len() {
-        let draw: view floki_player.MeshDraw = scene.draws[i]
-        let t = draw.transform
-        let first = if draw.palette.is_empty() { 0u64 } else { upload.palette.len() / 2 }
-        for joint in draw.palette {
+    for i in 0..scene.instances.len() {
+        let inst: view floki_player.DrawInstance = scene.instances[i]
+        let .Some(start) = mesh_starts.lookup(inst.mesh.raw) else {
+            fail .Invalid { field: "game.raster.mesh" }
+        }
+        let .Some(mat_idx) = mat_indices.lookup(inst.material.raw) else {
+            fail .Invalid { field: "game.raster.material" }
+        }
+        let t = inst.transform
+        let first = if inst.skin_count == 0 { 0u64 } else { upload.palette.len() / 2 }
+        let base = inst.skin_offset.to_u64()
+        for k in 0..inst.skin_count.to_u64() {
+            let joint = scene.skin_palette[base + k]
             upload.palette.push(joint.rotation)
             upload.palette.push(game_row(joint.translation, 0.0))
         }
-        let flags: f32 = if draw.cast_shadow { 1.0 } else { 0.0 }
-        if draw.receive_shadow { flags += 2.0 }
+        let flags: f32 = if (inst.flags & floki_player.DRAW_FLAG_CAST_SHADOW) != 0 { 1.0 } else { 0.0 }
+        if (inst.flags & floki_player.DRAW_FLAG_RECEIVE_SHADOW) != 0 { flags += 2.0 }
         upload.instances.push(game_row(t.translation, 0.0))
         upload.instances.push(t.rotation)
         upload.instances.push(game_row(t.scale, 0.0))
-        upload.instances.push([first.to_f32(), draw.material_id.to_f32(), flags, 0.0])
-        let mesh = draw.mesh_id.to_u64()
-        for index in scene.meshes[mesh].indices { upload.corners.push([starts[mesh] + index, i.to_u32()]) }
+        upload.instances.push([first.to_f32(), mat_idx.to_f32(), flags, 0.0])
+        let .Some(entry) = catalog.meshes.get_view(inst.mesh.raw) else {
+            fail .Invalid { field: "game.raster.mesh" }
+        }
+        match entry.source {
+            .Inline { indices, .. } => {
+                for index in indices { upload.corners.push([start + index, i.to_u32()]) }
+            },
+            .FmeshResource => fail .Invalid { field: "game.raster.mesh" },
+        }
     }
 }
 
-priv fn game_raster(scene: floki_player.Scene3d, extent: floki_core.Extent)
-    -> floki_gpu.RasterScene fails { floki_core.FlokiError } {
+priv fn game_raster(
+    catalog: ResidentCatalogState,
+    scene: floki_player.SceneFrame,
+    extent: floki_core.Extent,
+) -> floki_gpu.RasterScene fails { floki_core.FlokiError } {
+    if scene.catalog_rev != catalog.catalog_rev { fail .Invalid { field: "game.raster.catalog_rev" } }
     let digest = scene.digest()?
-    let c = scene.camera
+    let c: view floki_player.Camera3d = scene.camera
     let toward = game_vector(c.eye).sub(game_vector(c.target)).normalized()?
     let upload = floki_gpu.RasterScene {
-        digest, camera: game_camera(c, extent)?.to_f32_row_major(), sun: [0.0; 16], eye: c.eye,
+        digest, camera: game_camera(scene.camera, extent)?.to_f32_row_major(), sun: [0.0; 16], eye: c.eye,
         toward_eye: game_axis(toward, if c.projection == .Orthographic { 1.0 } else { 0.0 }),
     }
-    for material in scene.materials {
-        upload.materials.push(material.base_color_rgba)
+    let mat_indices = Map.new<u32, u32>()
+    let next_mat: u32 = 0
+    for handle in game_sorted_handles(catalog.materials.keys_view()) {
+        let .Some(material) = catalog.materials.get_view(handle) else { continue }
+        mat_indices.insert(handle, next_mat)
+        next_mat += 1
+        upload.materials.push(material.base_color)
         upload.materials.push([material.roughness, material.metallic, 0.0, 0.0])
         upload.materials.push(game_row(material.emissive, 0.0))
     }
     game_lights(mut upload, scene.lights.view_of())?
-    game_geometry(mut upload, scene)
+    game_geometry(mut upload, catalog, scene, mat_indices)?
     move upload
 }

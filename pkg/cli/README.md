@@ -308,9 +308,9 @@ Declare both the slug and profile as `ios-sim-arm64` for the ARM64 iOS Simulator
 
 Keep the generated `bridge/package.blood` and `bridge/src/entry.blood` together and unchanged. The CLI checks their contents against its templates. It rejects extra Blood modules in that directory and rejects native declarations in the title. Edit movement in `rules/` and presentation in `playable/`. The library receipt identifies the compiled bytes. The app still needs its host, signing and platform package.
 
-Call `floki_game_bindings` to copy the validated protocol 2 controls and LF. The optional copy follows the frame buffer size rules and leaves frame delivery unchanged. Build the generated bridge with a player revision that includes `NativeSession.copy_bindings` using `game new DIR --floki-rev SHA`.
+Call `floki_game_bindings` to copy the validated raw 14-byte little-endian binary controls (0 bytes when empty). The optional copy follows the buffer size rules and leaves frame delivery unchanged.
 
-Follow the [`NativeSession` delivery rules](../player/playback.blood) on the thread that opened the handle. Call `floki_game_frame` before the first advance and after each accepted tick. If the buffer is too short, the call leaves it untouched and returns the required byte count, including LF. Copy the full frame before calling `floki_game_advance` again. A return value of 1 from advance commits one tick. If frame delivery then returns zero, close the handle and treat the session as failed. Replaying that input could apply it twice.
+Follow the [`NativeSession` delivery rules](../player/playback.blood) on the thread that opened the handle. Call `floki_game_catalog` with the host's last applied `since_rev` (`0` initially) to fetch resident `FLKW` `MSG_CATALOG_DELTA` (`S3DC`) packets; steady-state frames return `0` without touching the buffer. Call `floki_game_frame` before the first step and after each accepted step batch. If the buffer is too short, the call leaves it untouched and returns the required byte count. Copy the full binary `FLKW` `MSG_FRAME` packet before calling `floki_game_step(token, ticks, actions, look_dx, look_dy)` (`1..=16` simulation ticks in one batch). A return value of 1 commits the tick batch and runs `present` once over the full stereo audio span. If frame delivery then returns zero, close the handle and treat the session as failed. Replaying that input could apply it twice.
 
 ### Inspect or display a verified player
 
@@ -335,13 +335,19 @@ The [CLI entry](dispatch/entrypoint.blood) selects native services by mode. Read
 | `floki game view . --probe-av` | On Windows, present up to three frames on a hidden D3D11 swap chain. Submit their stereo samples through a WASAPI stream with verified zero gain. The test leaves session and system volume alone. |
 | `floki game view . --window --audio` | On Windows, open a local D3D11 window and WASAPI output. The starter maps A and D, the arrows, mouse buttons, D-pad and left stick to movement. Esc exits. |
 
-The CLI validates the desktop receipt before starting the executable in agent mode. The [stream](game/stream.blood) requires `ready protocol=2` with the selected level index, effective seed, capped tick limit, plan digest and `bindings_hex` before the host opens a device. Every frame must match its expected tick and audio interval. Each sample row includes the zero-based `input_tick` (`none` for the opening frame), the exact newline-terminated command in `request_hex`, the finished `hud_hex` and the SHA-256 of the original little-endian PCM16 payload in `pcm16le_sha256`. An empty audio payload hashes zero bytes. The device probe checks the converted samples before accepting a presentation or reporting a drain. The host rejects malformed or late replies.
+The CLI validates the desktop receipt before starting the executable in agent mode. The [stream](game/stream.blood) requires `ready` with the selected level index, effective seed, capped tick limit, plan digest and `bindings_hex` before the host opens a device. Every frame must match its expected tick and audio interval. Each sample row includes the zero-based `input_tick` (`none` for the opening frame), the exact newline-terminated command in `request_hex`, the finished `hud_hex` and the SHA-256 of the original little-endian PCM16 payload in `pcm16le_sha256`. An empty audio payload hashes zero bytes. The device probe checks the converted samples before accepting a presentation or reporting a drain. The host rejects malformed or late replies.
 
-For a [3D title](../player/README.md#send-an-indexed-scene), the same
-`--readback` route draws indexed meshes with depth and directional shadows
-before the rectangular overlays and HUD. The [canvas adapter](game/presentation/geometry.blood)
-builds the camera and shadow projections from the validated frame.
-`canvas_sha256` includes the scene digest when present.
+For a [resident 3D world](../player/README.md#resident-3d-worlds-and-flkw-binary-framing), the
+[canvas adapter](game/presentation/geometry.blood) and
+[world bridge](game/presentation/world_bridge.blood) maintain `ResidentCatalogState`
+from `S3DC` catalog deltas and lower `S3DF` `SceneFrame` packets into Reverse-Z camera,
+multi-shadow light, and `LookBin`-bucketed draw records with zero static asset uploads on
+steady-state frames. `canvas_sha256` includes the `S3DF` scene digest when present.
+[bridge.blood](game/native/bridge.blood) defines the single canonical 6-export native C-ABI
+(`floki_game_open`, `floki_game_bindings`, `floki_game_catalog`, `floki_game_step`,
+`floki_game_frame`, `floki_game_close`) enforced by [source.blood](game/source.blood), and
+[wire.blood](game/transport/wire.blood) implements the `FLKW` binary transport client
+(`game_transport_sync_catalog`, `game_transport_step_and_present`).
 
 Run the [room probes](game/presentation/parity_tests.blood) without a device
 using `blood --frozen test pkg/cli/game/presentation --engine native --skip-tag hardware`.

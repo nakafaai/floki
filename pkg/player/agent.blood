@@ -23,7 +23,7 @@ priv fn agent_ready(spec: floki_title.TitleSpec, index: u64, seed: u64, limit: u
         }
     }
     let controls = encode_bindings(bindings)?
-    let line = "ready protocol=2 level_index=$index seed=$seed tick_limit=$limit"
+    let line = "ready level_index=$index seed=$seed tick_limit=$limit"
     line.push(" plan_sha256=${spec.plan_digest()} bindings_hex=$controls\n")
     std.sys.Stdio.write_out(line)?
 }
@@ -65,8 +65,6 @@ priv fn find_level(spec: floki_title.TitleSpec, id: str)
     std.sys.Stdio.write_out(line)?
 }
 
-// The caller steps only after the entire line succeeds. A rejected event
-// aborts the session before any part of the batch can run or be saved.
 priv fn agent_actions(mut log: floki_title.ActionLog, tick: u64, fields: [str]) fails { Usage } {
     if fields.len() % 2 != 0 || fields.len() / 2 > MAX_STEP_ACTIONS {
         fail Usage { message: "expected step with up to $MAX_STEP_ACTIONS ID VALUE pairs" }
@@ -116,8 +114,6 @@ priv fn agent_turn<S: Rules>(
     .Quit
 }
 
-// Both hosts send the same messages. Only the desktop caller may persist a
-// completed session. A cancelled session never reports successful completion.
 priv fn control<S: Rules>(
     spec: floki_title.TitleSpec, index: u64, seed: u64, ticks: u64, mut state: S,
     mut log: floki_title.ActionLog, mut trace: floki_title.SimulationTrace,
@@ -143,23 +139,127 @@ priv fn control<S: Rules>(
 
 priv fn agent_done(log: floki_title.ActionLog, trace: floki_title.SimulationTrace)
     needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("done ticks=${trace.ticks()} actions=${log.events().len}\n")?
+    std.sys.Stdio.write_out("done ticks=${trace.ticks()} actions=${log.events().len()}\n")?
 }
 
-/// Run the agent protocol using only standard streams. The host supplies
-/// resources in memory. Start at the first declared level with its own seed.
-pub fn serve<S: Rules + std.Storable>(spec: floki_title.TitleSpec, resources: [floki_title.Resource],
-    create: (u64, u64, [floki_title.Resource]) -> S) -> u8 needs { std.sys.Stdio } {
+priv struct WireBinReader {
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv offset: u64 = 0
+    priv ended: bool = false
+}
+
+priv fn WireBinReader.read_exact(mut reader: WireBinReader, count: u64, mut out: Vec<u8>) -> bool
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let need = count
+    while need > 0 {
+        let avail = reader.buf.len() - reader.offset
+        if avail == 0 {
+            if reader.ended { return false }
+            reader.buf.clear()
+            reader.offset = 0
+            let chunk = std.num.min(need, 65536)
+            if std.sys.Stdio.read_in_max(mut reader.buf, chunk)? == 0 {
+                reader.ended = true
+                return false
+            }
+            continue
+        }
+        let take = std.num.min(avail, need)
+        out.push_bytes(reader.buf.view_of()[reader.offset..reader.offset + take])
+        reader.offset += take
+        need -= take
+    }
+    true
+}
+
+priv fn read_wire_stdin(mut reader: WireBinReader) -> Option<Vec<u8>>
+    needs { std.sys.Stdio } fails { Usage, std.sys.IoError } {
+    let frame = Vec.with_capacity<u8>(WIRE_HEADER_BYTES)
+    if !reader.read_exact(WIRE_HEADER_BYTES, mut frame)? {
+        if frame.is_empty() { return .None }
+        fail Usage { message: "truncated FLKW wire header" }
+    }
+    let .Some(header) = decode_wire_header(frame.view_of()) else {
+        fail Usage { message: "invalid FLKW wire header" }
+    }
+    let payload_len = header.payload_len.to_u64()
+    if payload_len > 0 {
+        if !reader.read_exact(payload_len, mut frame)? {
+            fail Usage { message: "truncated FLKW wire payload" }
+        }
+    }
+    .Some(move frame)
+}
+
+priv fn wire_loop<S: Rules>(
+    spec: floki_title.TitleSpec, index: u64, seed: u64, mut playback: Playback<S>,
+) needs { std.sys.Stdio } fails { Usage, std.sys.IoError, floki_core.FlokiError } {
+    let bindings_raw = encode_bindings_raw(playback.state.bindings())?
+    let ready = encode_wire_ready(WireReady {
+        level_index: index,
+        seed,
+        tick_limit: playback.limit,
+        plan_sha256: spec.plan_digest(),
+        bindings_raw: move bindings_raw,
+    })?
+    std.sys.Stdio.write_out(ready.view_of())?
+    let reader = WireBinReader {}
+    while read_wire_stdin(mut reader)? is .Some(raw) {
+        let cmd = decode_wire_command(raw.view_of()) catch {
+            _ => fail Usage { message: "invalid FLKW command" },
+        }
+        match move cmd {
+            .Quit => break,
+            .CatalogSync(req) => {
+                let delta = playback.state.catalog_delta(req.since_rev)
+                let wire = encode_wire_catalog_delta(delta)?
+                std.sys.Stdio.write_out(wire.view_of())?
+            },
+            .Present => {
+                let wire = wire_frame_packet(playback.state, playback.trace, playback.span())?
+                std.sys.Stdio.write_out(wire.view_of())?
+            },
+            .StepAndPresent(step) => {
+                let base = playback.ticks()
+                let events = Vec.with_capacity<floki_title.ActionEvent>(step.per_tick_actions.len())
+                for ev in step.per_tick_actions {
+                    events.push(floki_title.ActionEvent {
+                        tick: base + ev.tick_offset.to_u64(),
+                        action: ev.action,
+                        value: ev.value,
+                    })
+                }
+                playback.advance(step.ticks.to_u64(), events.view_of()) catch {
+                    _ => fail Usage { message: "invalid FLKW step batch" },
+                }
+                let wire = wire_frame_packet(playback.state, playback.trace, playback.span())?
+                std.sys.Stdio.write_out(wire.view_of())?
+                if playback.ticks() == playback.limit { break }
+            },
+        }
+    }
+    let done = encode_wire_done(WireDone {
+        ticks: playback.ticks(),
+        actions: playback.log.events().len(),
+    })?
+    std.sys.Stdio.write_out(done.view_of())?
+}
+
+/// Run the canonical `FLKW` binary wire loop using standard streams only.
+/// Start at the first declared level with its own seed.
+pub fn serve<S: Rules + std.Storable>(
+    spec: floki_title.TitleSpec,
+    resources: [floki_title.Resource],
+    create: (u64, u64, [floki_title.Resource]) -> S,
+) -> u8 needs { std.sys.Stdio } {
     if spec.levels.is_empty() {
         std.sys.Stdio.eprintln("player: missing level")
         return 1
     }
     try {
         let seed = spec.levels[0].seed
-        let session = start(spec, resources, 0, seed, create)?
-        if control(spec, 0, seed, session.limit, mut session.state, mut session.log, mut session.trace)? {
-            agent_done(session.log, session.trace)?
-        }
+        let playback = start(spec, resources, 0, seed, create)?
+        wire_loop(spec, 0, seed, mut playback)?
         0
     } catch {
         Usage { message } => {
