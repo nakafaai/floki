@@ -1,0 +1,377 @@
+/// Normal Offset Bias, Jimenez 2014 Interleaved Gradient Noise (`ign`),
+/// deterministic 16-tap rotated Vogel/Poisson disk PCF and PCSS shadow filters,
+/// and a Reverse-Z CPU shadow-atlas depth rasterizer for GPU parity verification
+/// in 100% Pure Blood (`caps: []`).
+namespace floki_render
+
+pub const SHADOW_POISSON_TAP_COUNT: u32 = 16
+pub const SHADOW_GOLDEN_ANGLE_RAD: f32 = 2.39996323f32
+
+/// Deterministic 16-tap Vogel/Poisson unit-disk offsets (strictly inside radius 1.0).
+pub const SHADOW_POISSON_DISK_16: [[f32; 2]; 16] = [
+    [0.17677670f32, 0.00000000f32],
+    [-0.22563437f32, 0.20671645f32],
+    [0.03445222f32, -0.39377055f32],
+    [0.34749317f32, 0.31307381f32],
+    [-0.51773918f32, 0.11495763f32],
+    [0.34643102f32, -0.47306809f32],
+    [0.09725408f32, 0.62991244f32],
+    [-0.56293905f32, -0.38953313f32],
+    [0.72094136f32, -0.10790929f32],
+    [-0.36988992f32, 0.67598629f32],
+    [-0.26477554f32, -0.76545668f32],
+    [0.76765281f32, 0.36000001f32],
+    [-0.86910301f32, 0.23925135f32],
+    [0.37128320f32, -0.84049916f32],
+    [0.44089144f32, 0.84145391f32],
+    [-0.90377045f32, -0.38971516f32],
+]
+
+/// Filter parameters for rotated 16-tap Poisson PCF and PCSS evaluation.
+@derive(Copy, Eq, std.Json)
+pub struct ShadowFilterConfig {
+    pub pcf_radius_texels: f32 = 2.0f32
+    pub pcss_search_radius_texels: f32 = 6.0f32
+    pub pcss_light_size_texels: f32 = 12.0f32
+    pub pcss_min_radius_texels: f32 = 1.0f32
+    pub pcss_max_radius_texels: f32 = 8.0f32
+}
+
+priv fn shadow_unit_or_zero(v: floki_math.Vec3) -> floki_math.Vec3 {
+    let len = v.length()
+    if !std.f64.is_finite(len) || len <= 1e-12 {
+        return floki_math.vec3(0.0, 0.0, 0.0)
+    }
+    v.scale(1.0 / len)
+}
+
+/// Compute the Normal Offset Biased shadow lookup position:
+/// `P_biased = P + N * (normal_texels * texel_world_size * (1.0 - saturate(dot(N, L))))`,
+/// where `to_light_dir` (`L`) points from the shading surface toward the light.
+pub fn shadow_normal_offset_pos(
+    world_pos: floki_math.Vec3,
+    normal: floki_math.Vec3,
+    to_light_dir: floki_math.Vec3,
+    normal_texels: f64,
+    texel_world_size: f64,
+) -> floki_math.Vec3 {
+    if !world_pos.is_finite() || !std.f64.is_finite(normal_texels) || !std.f64.is_finite(texel_world_size) {
+        return world_pos
+    }
+    let nt = std.f64.max(0.0, normal_texels)
+    let tw = std.f64.max(0.0, texel_world_size)
+    if nt == 0.0 || tw == 0.0 {
+        return world_pos
+    }
+    let n = shadow_unit_or_zero(normal)
+    let l = shadow_unit_or_zero(to_light_dir)
+    if n.dot(n) == 0.0 {
+        return world_pos
+    }
+    let ndotl = std.f64.clamp(n.dot(l), 0.0, 1.0)
+    let offset = nt * tw * (1.0 - ndotl)
+    world_pos.add(n.scale(offset))
+}
+
+/// Jimenez (SIGGRAPH 2014) Interleaved Gradient Noise in `[0.0, 1.0)`.
+pub fn interleaved_gradient_noise(px: f32, py: f32) -> f32 {
+    let dot = 0.06711056f32 * px + 0.00583715f32 * py
+    let frac_dot = dot - std.f32.floor(dot)
+    let prod = 52.9829189f32 * frac_dot
+    prod - std.f32.floor(prod)
+}
+
+/// Integer pixel-coordinate convenience wrapper for Jimenez 2014 Interleaved Gradient Noise.
+pub fn ign(px: u32, py: u32) -> f32 {
+    interleaved_gradient_noise(px.to_f32(), py.to_f32())
+}
+
+/// Evaluate one Vogel disk sample rotated by `rotation_rad` radians.
+pub fn shadow_vogel_tap(tap_index: u32, tap_count: u32, rotation_rad: f32) -> [f32; 2] {
+    if tap_count == 0 {
+        return [0.0f32, 0.0f32]
+    }
+    let idx = tap_index % tap_count
+    let r = std.f32.sqrt((idx.to_f32() + 0.5f32) / tap_count.to_f32())
+    let theta = idx.to_f32() * SHADOW_GOLDEN_ANGLE_RAD + rotation_rad
+    let (s, c) = std.f32.sin_cos(theta)
+    [r * c, r * s]
+}
+
+/// Rotate one of the 16 canonical Poisson/Vogel taps by `2 * PI * ign(px, py)`.
+pub fn shadow_rotated_poisson_tap(tap_index: u32, px: u32, py: u32) -> [f32; 2] {
+    let base = SHADOW_POISSON_DISK_16[(tap_index % SHADOW_POISSON_TAP_COUNT).to_u64()]
+    let angle = std.f32.TAU * ign(px, py)
+    let (s, c) = std.f32.sin_cos(angle)
+    [base[0] * c - base[1] * s, base[0] * s + base[1] * c]
+}
+
+/// Project a world position into a shadow tile's local `(tile_u, tile_v, rev_z)` coordinates.
+/// Uses top-left texture coordinates (`u = 0.5 + 0.5 * ndc_x`, `v = 0.5 - 0.5 * ndc_y`)
+/// and Reverse-Z depth `rev_z in [0.0, 1.0]` (`1.0` near, `0.0` far).
+pub fn project_to_shadow_tile(
+    view_proj: floki_math.Mat4,
+    world_pos: floki_math.Vec3,
+) -> Option<(f32, f32, f32)> {
+    if !world_pos.is_finite() {
+        return .None
+    }
+    let clip = view_proj.transform(floki_math.Vec4 { x: world_pos.x, y: world_pos.y, z: world_pos.z, w: 1.0 })
+    if !std.f64.is_finite(clip.w) || clip.w <= 1e-9 {
+        return .None
+    }
+    let inv_w = 1.0 / clip.w
+    let u = 0.5 + 0.5 * clip.x * inv_w
+    let v = 0.5 - 0.5 * clip.y * inv_w
+    let rz = clip.z * inv_w
+    if !std.f64.is_finite(u) || !std.f64.is_finite(v) || !std.f64.is_finite(rz) {
+        return .None
+    }
+    if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 || rz < 0.0 || rz > 1.0 {
+        return .None
+    }
+    .Some((u.to_f32(), v.to_f32(), rz.to_f32()))
+}
+
+/// Sample one Reverse-Z depth texel strictly clamped within `entry`'s tile pixel
+/// bounds `[pixel_x .. pixel_x + tile_size - 1] x [pixel_y .. pixel_y + tile_size - 1]`.
+pub fn sample_shadow_tile_depth(
+    depths: [f32],
+    atlas_res: u32,
+    entry: ShadowAtlasEntry,
+    tile_u: f32,
+    tile_v: f32,
+) -> f32 {
+    if atlas_res == 0 || entry.tile_size == 0 ||
+        depths.len() != atlas_res.to_u64() * atlas_res.to_u64() {
+        return 0.0f32
+    }
+    let u = std.f32.clamp(tile_u, 0.0f32, 1.0f32)
+    let v = std.f32.clamp(tile_v, 0.0f32, 1.0f32)
+    let max_local = (entry.tile_size - 1u32).to_i64()
+    let lx = std.num.clamp(std.f32.floor(u * entry.tile_size.to_f32()).to_i64(), 0i64, max_local).to_u32()
+    let ly = std.num.clamp(std.f32.floor(v * entry.tile_size.to_f32()).to_i64(), 0i64, max_local).to_u32()
+    let ax = std.num.min(atlas_res - 1u32, entry.pixel_x + lx).to_u64()
+    let ay = std.num.min(atlas_res - 1u32, entry.pixel_y + ly).to_u64()
+    depths[ay * atlas_res.to_u64() + ax]
+}
+
+/// Evaluate 16-tap IGN-rotated Poisson PCF shadow visibility in `[0.0, 1.0]`
+/// over a Reverse-Z shadow atlas (`1.0` = fully lit, `0.0` = fully shadowed).
+pub fn evaluate_shadow_pcf(
+    depths: [f32],
+    atlas_res: u32,
+    entry: ShadowAtlasEntry,
+    view_proj: floki_math.Mat4,
+    world_pos: floki_math.Vec3,
+    normal: floki_math.Vec3,
+    to_light_dir: floki_math.Vec3,
+    screen_px: u32,
+    screen_py: u32,
+    config: ShadowFilterConfig,
+) -> f32 {
+    if entry.tile_size == 0 || atlas_res == 0 {
+        return 1.0f32
+    }
+    let p_biased = shadow_normal_offset_pos(
+        world_pos,
+        normal,
+        to_light_dir,
+        entry.normal_offset_bias.to_f64(),
+        entry.texel_world_size.to_f64(),
+    )
+    let .Some((u, v, receiver_rz)) = project_to_shadow_tile(view_proj, p_biased) else {
+        return 1.0f32
+    }
+    let radius_uv = std.f32.max(0.0f32, config.pcf_radius_texels) / entry.tile_size.to_f32()
+    let angle = std.f32.TAU * ign(screen_px, screen_py)
+    let (sin_a, cos_a) = std.f32.sin_cos(angle)
+
+    let lit: f32 = 0.0f32
+    let cmp_rz = receiver_rz + entry.depth_bias
+    for i in 0u64..16u64 {
+        let tap = SHADOW_POISSON_DISK_16[i]
+        let rx = tap[0] * cos_a - tap[1] * sin_a
+        let ry = tap[0] * sin_a + tap[1] * cos_a
+        let stored_rz = sample_shadow_tile_depth(depths, atlas_res, entry, u + rx * radius_uv, v + ry * radius_uv)
+        if cmp_rz >= stored_rz {
+            lit += 1.0f32
+        }
+    }
+    lit / 16.0f32
+}
+
+/// Evaluate Percentage-Closer Soft Shadows (PCSS) over a Reverse-Z shadow atlas:
+/// 16-tap IGN-rotated blocker search followed by penumbra-scaled 16-tap Poisson PCF.
+pub fn evaluate_shadow_pcss(
+    depths: [f32],
+    atlas_res: u32,
+    entry: ShadowAtlasEntry,
+    view_proj: floki_math.Mat4,
+    world_pos: floki_math.Vec3,
+    normal: floki_math.Vec3,
+    to_light_dir: floki_math.Vec3,
+    screen_px: u32,
+    screen_py: u32,
+    config: ShadowFilterConfig,
+) -> f32 {
+    if entry.tile_size == 0 || atlas_res == 0 {
+        return 1.0f32
+    }
+    let p_biased = shadow_normal_offset_pos(
+        world_pos,
+        normal,
+        to_light_dir,
+        entry.normal_offset_bias.to_f64(),
+        entry.texel_world_size.to_f64(),
+    )
+    let .Some((u, v, receiver_rz)) = project_to_shadow_tile(view_proj, p_biased) else {
+        return 1.0f32
+    }
+    let tile_f = entry.tile_size.to_f32()
+    let search_uv = std.f32.max(0.5f32, config.pcss_search_radius_texels) / tile_f
+    let angle = std.f32.TAU * ign(screen_px, screen_py)
+    let (sin_a, cos_a) = std.f32.sin_cos(angle)
+
+    // Stage 1: Blocker search in Reverse-Z (stored_rz > cmp_rz indicates closer occluder).
+    let cmp_rz = receiver_rz + entry.depth_bias
+    let blocker_sum: f32 = 0.0f32
+    let blocker_count: u32 = 0
+    for i in 0u64..16u64 {
+        let tap = SHADOW_POISSON_DISK_16[i]
+        let rx = tap[0] * cos_a - tap[1] * sin_a
+        let ry = tap[0] * sin_a + tap[1] * cos_a
+        let stored_rz = sample_shadow_tile_depth(depths, atlas_res, entry, u + rx * search_uv, v + ry * search_uv)
+        if stored_rz > cmp_rz {
+            blocker_sum += stored_rz
+            blocker_count += 1
+        }
+    }
+    if blocker_count == 0 {
+        return 1.0f32
+    }
+
+    // Stage 2: Penumbra radius proportional to blocker-to-receiver separation in Reverse-Z.
+    let avg_blocker_rz = blocker_sum / blocker_count.to_f32()
+    let gap = std.f32.max(0.0f32, avg_blocker_rz - receiver_rz)
+    let denom = std.f32.max(1.0f32 - avg_blocker_rz, 0.05f32)
+    let raw_radius = (gap / denom) * std.f32.max(0.0f32, config.pcss_light_size_texels)
+    let min_r = std.f32.max(0.0f32, config.pcss_min_radius_texels)
+    let max_r = std.f32.max(min_r, config.pcss_max_radius_texels)
+    let penumbra_uv = std.f32.clamp(raw_radius, min_r, max_r) / tile_f
+
+    // Stage 3: Decorrelated 16-tap rotated Poisson PCF at penumbra radius.
+    let (sin_b, cos_b) = std.f32.sin_cos(angle + SHADOW_GOLDEN_ANGLE_RAD * 0.5f32)
+    let lit: f32 = 0.0f32
+    for i in 0u64..16u64 {
+        let tap = SHADOW_POISSON_DISK_16[i]
+        let rx = tap[0] * cos_b - tap[1] * sin_b
+        let ry = tap[0] * sin_b + tap[1] * cos_b
+        let stored_rz = sample_shadow_tile_depth(depths, atlas_res, entry, u + rx * penumbra_uv, v + ry * penumbra_uv)
+        if cmp_rz >= stored_rz {
+            lit += 1.0f32
+        }
+    }
+    lit / 16.0f32
+}
+
+/// CPU Reference Reverse-Z Shadow Atlas Depth Buffer (`0.0` far/empty -> `1.0` near)
+/// for deterministic CPU-to-GPU parity verification.
+pub struct ShadowAtlasDepthBuffer {
+    pub resolution: u32
+    pub depths: Vec<f32>
+}
+
+pub fn ShadowAtlasDepthBuffer.new(resolution: u32) -> ShadowAtlasDepthBuffer fails { floki_core.FlokiError } {
+    if !shadow_is_pow2(resolution) || resolution < 64 || resolution > 8192 {
+        fail .Invalid { field: "shadows.depth_buffer.resolution" }
+    }
+    let count = resolution.to_u64() * resolution.to_u64()
+    ShadowAtlasDepthBuffer {
+        resolution,
+        depths: Vec.filled<f32>(count, 0.0f32),
+    }
+}
+
+priv fn shadow_edge_2d(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+/// Rasterize one world-space triangle into `entry`'s tile region keeping MAX Reverse-Z depth.
+pub fn ShadowAtlasDepthBuffer.rasterize_triangle(
+    mut buf: ShadowAtlasDepthBuffer,
+    entry: ShadowAtlasEntry,
+    view_proj: floki_math.Mat4,
+    v0: floki_math.Vec3,
+    v1: floki_math.Vec3,
+    v2: floki_math.Vec3,
+) {
+    if entry.tile_size == 0 || entry.pixel_x + entry.tile_size > buf.resolution ||
+        entry.pixel_y + entry.tile_size > buf.resolution {
+        return
+    }
+    let c0 = view_proj.transform(floki_math.Vec4 { x: v0.x, y: v0.y, z: v0.z, w: 1.0 })
+    let c1 = view_proj.transform(floki_math.Vec4 { x: v1.x, y: v1.y, z: v1.z, w: 1.0 })
+    let c2 = view_proj.transform(floki_math.Vec4 { x: v2.x, y: v2.y, z: v2.z, w: 1.0 })
+    if c0.w <= 1e-6 || c1.w <= 1e-6 || c2.w <= 1e-6 {
+        return
+    }
+    let tf = entry.tile_size.to_f64()
+    let x0 = (0.5 + 0.5 * c0.x / c0.w) * tf
+    let y0 = (0.5 - 0.5 * c0.y / c0.w) * tf
+    let z0 = c0.z / c0.w
+
+    let x1 = (0.5 + 0.5 * c1.x / c1.w) * tf
+    let y1 = (0.5 - 0.5 * c1.y / c1.w) * tf
+    let z1 = c1.z / c1.w
+
+    let x2 = (0.5 + 0.5 * c2.x / c2.w) * tf
+    let y2 = (0.5 - 0.5 * c2.y / c2.w) * tf
+    let z2 = c2.z / c2.w
+
+    let area = shadow_edge_2d(x0, y0, x1, y1, x2, y2)
+    if !std.f64.is_finite(area) || std.f64.abs(area) < 1e-8 {
+        return
+    }
+    let inv_area = 1.0 / area
+    let sign = if area > 0.0 { 1.0 } else { -1.0 }
+
+    let min_x = std.f64.min(x0, std.f64.min(x1, x2))
+    let max_x = std.f64.max(x0, std.f64.max(x1, x2))
+    let min_y = std.f64.min(y0, std.f64.min(y1, y2))
+    let max_y = std.f64.max(y0, std.f64.max(y1, y2))
+    if max_x < 0.0 || min_x >= tf || max_y < 0.0 || min_y >= tf {
+        return
+    }
+
+    let ts_max = entry.tile_size - 1u32
+    let lx0 = std.f64.floor(std.f64.max(0.0, min_x)).to_u32()
+    let lx1 = std.num.min(ts_max, std.f64.floor(std.f64.max(0.0, max_x)).to_u32())
+    let ly0 = std.f64.floor(std.f64.max(0.0, min_y)).to_u32()
+    let ly1 = std.num.min(ts_max, std.f64.floor(std.f64.max(0.0, max_y)).to_u32())
+    let res_u64 = buf.resolution.to_u64()
+
+    for ly in ly0..=ly1 {
+        let sy = ly.to_f64() + 0.5
+        let row = (entry.pixel_y + ly).to_u64() * res_u64
+        for lx in lx0..=lx1 {
+            let sx = lx.to_f64() + 0.5
+            let w0 = shadow_edge_2d(x1, y1, x2, y2, sx, sy)
+            let w1 = shadow_edge_2d(x2, y2, x0, y0, sx, sy)
+            let w2 = shadow_edge_2d(x0, y0, x1, y1, sx, sy)
+            if w0 * sign >= -1e-7 && w1 * sign >= -1e-7 && w2 * sign >= -1e-7 {
+                let b0 = w0 * inv_area
+                let b1 = w1 * inv_area
+                let b2 = w2 * inv_area
+                let rz = b0 * z0 + b1 * z1 + b2 * z2
+                if rz >= 0.0 && rz <= 1.0 {
+                    let rz32 = rz.to_f32()
+                    let idx = row + (entry.pixel_x + lx).to_u64()
+                    if rz32 > buf.depths[idx] {
+                        buf.depths[idx] = rz32
+                    }
+                }
+            }
+        }
+    }
+}

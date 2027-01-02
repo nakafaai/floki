@@ -1,0 +1,347 @@
+namespace floki_render
+
+priv fn bary_test_near(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= tol
+}
+
+priv fn bary_test_v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn bary_test_v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn bary_test_clip(vp: floki_math.Mat4, p: floki_math.Vec3) -> [f32; 4] {
+    let c = vp.transform(floki_math.Vec4 { x: p.x, y: p.y, z: p.z, w: 1.0 })
+    [c.x.to_f32(), c.y.to_f32(), c.z.to_f32(), c.w.to_f32()]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bary_hot_path_zero_alloc_check(
+    c0: [f32; 4],
+    c1: [f32; 4],
+    c2: [f32; 4],
+    ndc_x: f32,
+    ndc_y: f32,
+    width: u32,
+    height: u32,
+) -> (BarycentricDerivatives, VisId, TangentFrame, [f32; 3]) fails { floki_core.FlokiError } {
+    let raw_id = pack_vis_id(12_345_678u32, 127u32)?
+    let .Some((mid, tid)) = unpack_vis_id(raw_id) else { fail .Invalid { field: "vis_id" } }
+    assert mid == 12_345_678u32 && tid == 127u32
+    let id = VisId { raw: raw_id }
+    let bary = calc_full_bary(c0, c1, c2, ndc_x, ndc_y, width, height)
+    let (_, dx, dy) = interpolate_with_grad(bary, [0.0f32, 0.0f32], [4.0f32, 0.0f32], [0.0f32, 4.0f32])
+    let lod = compute_anisotropic_mip_level(dx, dy, 1024, 1024, 8.0f32)
+    assert std.f32.is_finite(lod) && lod >= 0.0f32
+    let frame = reconstruct_tbn([0.0f32, 1.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32, -1.0f32])
+    let ts_n = unpack_tangent_normal_rg([0.65f32, 0.35f32])
+    let wn = frame.to_world(ts_n)
+    (bary, id, frame, wn)
+}
+
+test "VisId packs 25-bit visible meshlet IDs up to 33,554,431 and 7-bit local triangles with 0 reserved for sky" {
+    assert VisId.empty().raw == 0
+    assert VisId.empty().is_empty()
+    assert unpack_vis_id(0u32).is_none()
+    assert VisId.empty().unpack().is_none()
+    assert VisId.empty().meshlet_id().is_none()
+    assert VisId.empty().triangle_id().is_none()
+
+    // Minimum non-empty ID (meshlet 0, tri 0) must still be non-zero so sky stays unambiguously 0.
+    let first_raw = pack_vis_id(0u32, 0u32)?
+    let first = VisId.pack(0u32, 0u32)?
+    assert first_raw == 128u32 && first.raw == 128u32 && !first.is_empty()
+    assert unpack_vis_id(first_raw) == .Some((0u32, 0u32))
+    assert first.unpack() == .Some((0u32, 0u32))
+
+    // Beyond the legacy 12-bit 4,095 cap up to maximum 25-bit visible meshlet ID.
+    let high = pack_vis_id(1_000_000u32, 63u32)?
+    assert unpack_vis_id(high) == .Some((1_000_000u32, 63u32))
+
+    let max_raw = pack_vis_id(VIS_ID_MAX_MESHLETS - 1u32, VIS_ID_MAX_TRIANGLES - 1u32)?
+    let max_id = VisId { raw: max_raw }
+    assert max_id.raw == 0xffff_ffffu32
+    assert unpack_vis_id(max_raw) == .Some((VIS_ID_MAX_MESHLETS - 1u32, VIS_ID_MAX_TRIANGLES - 1u32))
+    assert max_id.meshlet_id() == .Some(VIS_ID_MAX_MESHLETS - 1u32)
+    assert max_id.triangle_id() == .Some(VIS_ID_MAX_TRIANGLES - 1u32)
+
+    // Out-of-range meshlet or triangle IDs fail cleanly.
+    assert (try pack_vis_id(VIS_ID_MAX_MESHLETS, 0u32)).err() == .Some(.OutOfRange)
+    assert (try pack_vis_id(0u32, VIS_ID_MAX_TRIANGLES)).err() == .Some(.OutOfRange)
+    assert (try pack_vis_id(std.u32.MAX, 127u32)).err() == .Some(.OutOfRange)
+
+    // Legacy 32-bit VisPixel remains untouched and backward-compatible.
+    let legacy = floki_gpu.VisPixel.pack(12, 4095, 255)?
+    assert legacy.material_slot() == 12 && legacy.instance_id() == 4095 && legacy.triangle_id() == 255
+}
+
+test "calc_full_bary matches central finite-difference UV derivatives to < 1e-4 under strong perspective foreshortening and oblique angles" {
+    let w: u32 = 1280
+    let h: u32 = 720
+    let cam = VisCamera.new(
+        floki_math.vec3(0.0, 1.4, 2.2),
+        floki_math.vec3(0.3, 0.2, -4.0),
+        floki_math.vec3(0.0, 1.0, 0.0),
+        1.05,
+        0.1,
+        w,
+        h,
+    )?
+
+    // Strongly foreshortened oblique triangle spanning near (z=-0.5) to far (z=-9.5) and tilted in Y.
+    let wp0 = floki_math.vec3(-2.4, -0.2, -0.5)
+    let wp1 = floki_math.vec3(2.8, 0.15, -2.5)
+    let wp2 = floki_math.vec3(-0.6, 1.1, -9.5)
+    let uv0: [f32; 2] = [0.0f32, 0.0f32]
+    let uv1: [f32; 2] = [3.5f32, 0.25f32]
+    let uv2: [f32; 2] = [0.75f32, 6.25f32]
+
+    let c0 = bary_test_clip(cam.view_proj, wp0)
+    let c1 = bary_test_clip(cam.view_proj, wp1)
+    let c2 = bary_test_clip(cam.view_proj, wp2)
+
+    // Test multiple interior sample points with distinct perspective depth gradients.
+    let sample_weights: [[f64; 3]; 4] = [
+        [0.60, 0.25, 0.15],
+        [0.20, 0.55, 0.25],
+        [0.15, 0.20, 0.65],
+        [0.34, 0.33, 0.33],
+    ]
+    let eps_px: f32 = 0.01f32
+    let dndc_x = (2.0f32 / w.to_f32()) * eps_px
+    let dndc_y = (-2.0f32 / h.to_f32()) * eps_px
+
+    for sw in sample_weights {
+        let wp = wp0.scale(sw[0]).add(wp1.scale(sw[1])).add(wp2.scale(sw[2]))
+        let cp = cam.view_proj.transform(floki_math.Vec4 { x: wp.x, y: wp.y, z: wp.z, w: 1.0 })
+        let ndc_x = (cp.x / cp.w).to_f32()
+        let ndc_y = (cp.y / cp.w).to_f32()
+
+        let bary = calc_full_bary(c0, c1, c2, ndc_x, ndc_y, w, h)
+        assert bary.valid
+        // Barycentrics must recover exact world-space weights and sum to 1.0.
+        assert bary_test_near(bary.lambda[0], sw[0].to_f32(), 1e-4f32)
+        assert bary_test_near(bary.lambda[1], sw[1].to_f32(), 1e-4f32)
+        assert bary_test_near(bary.lambda[2], sw[2].to_f32(), 1e-4f32)
+        assert bary_test_near(bary.lambda[0] + bary.lambda[1] + bary.lambda[2], 1.0f32, 1e-5f32)
+        // Partial derivatives of barycentrics must sum to 0.
+        assert bary_test_near(bary.dlambda_dx[0] + bary.dlambda_dx[1] + bary.dlambda_dx[2], 0.0f32, 1e-6f32)
+        assert bary_test_near(bary.dlambda_dy[0] + bary.dlambda_dy[1] + bary.dlambda_dy[2], 0.0f32, 1e-6f32)
+
+        let (_, duv_dx, duv_dy) = interpolate_with_grad(bary, uv0, uv1, uv2)
+
+        // Central finite differences in screen pixel units: (uv(x + eps) - uv(x - eps)) / (2 * eps).
+        let bx_pos = calc_full_bary(c0, c1, c2, ndc_x + dndc_x, ndc_y, w, h)
+        let bx_neg = calc_full_bary(c0, c1, c2, ndc_x - dndc_x, ndc_y, w, h)
+        let (uv_xp, _, _) = interpolate_with_grad(bx_pos, uv0, uv1, uv2)
+        let (uv_xn, _, _) = interpolate_with_grad(bx_neg, uv0, uv1, uv2)
+        let fd_dx_u = (uv_xp[0] - uv_xn[0]) / (2.0f32 * eps_px)
+        let fd_dx_v = (uv_xp[1] - uv_xn[1]) / (2.0f32 * eps_px)
+
+        let by_pos = calc_full_bary(c0, c1, c2, ndc_x, ndc_y + dndc_y, w, h)
+        let by_neg = calc_full_bary(c0, c1, c2, ndc_x, ndc_y - dndc_y, w, h)
+        let (uv_yp, _, _) = interpolate_with_grad(by_pos, uv0, uv1, uv2)
+        let (uv_yn, _, _) = interpolate_with_grad(by_neg, uv0, uv1, uv2)
+        let fd_dy_u = (uv_yp[0] - uv_yn[0]) / (2.0f32 * eps_px)
+        let fd_dy_v = (uv_yp[1] - uv_yn[1]) / (2.0f32 * eps_px)
+
+        assert bary_test_near(duv_dx[0], fd_dx_u, 1e-4f32)
+        assert bary_test_near(duv_dx[1], fd_dx_v, 1e-4f32)
+        assert bary_test_near(duv_dy[0], fd_dy_u, 1e-4f32)
+        assert bary_test_near(duv_dy[1], fd_dy_v, 1e-4f32)
+    }
+
+    // Zero-allocation verification on hot-path pack/unpack + calc_full_bary + TBN helpers.
+    let (b_hot, id_hot, _, _) = bary_hot_path_zero_alloc_check(c0, c1, c2, 0.0f32, 0.0f32, w, h)?
+    assert b_hot.valid && !id_hot.is_empty()
+}
+
+test "calc_full_bary produces zero NaNs on collinear, zero-w, zero-extent, and non-finite degenerate triangles" {
+    let cases: [([f32; 4], [f32; 4], [f32; 4], u32, u32); 5] = [
+        // Collinear triangle (zero area)
+        ([0.0f32, 0.0f32, 0.5f32, 1.0f32], [0.5f32, 0.5f32, 0.5f32, 1.0f32], [1.0f32, 1.0f32, 0.5f32, 1.0f32], 1280, 720),
+        // Zero clip W vertex
+        ([0.0f32, 0.0f32, 0.5f32, 0.0f32], [1.0f32, 0.0f32, 0.5f32, 1.0f32], [0.0f32, 1.0f32, 0.5f32, 1.0f32], 1280, 720),
+        // Zero viewport width
+        ([0.0f32, 0.0f32, 0.5f32, 1.0f32], [1.0f32, 0.0f32, 0.5f32, 1.0f32], [0.0f32, 1.0f32, 0.5f32, 1.0f32], 0, 720),
+        // NaN input vertex
+        ([std.f32.NAN, 0.0f32, 0.5f32, 1.0f32], [1.0f32, 0.0f32, 0.5f32, 1.0f32], [0.0f32, 1.0f32, 0.5f32, 1.0f32], 1280, 720),
+        // Collapsed identical vertices
+        ([0.2f32, -0.3f32, 0.5f32, 2.0f32], [0.2f32, -0.3f32, 0.5f32, 2.0f32], [0.2f32, -0.3f32, 0.5f32, 2.0f32], 640, 360),
+    ]
+    for c in cases {
+        let r = calc_full_bary(c.0, c.1, c.2, 0.1f32, 0.1f32, c.3, c.4)
+        assert !r.valid
+        for i in 0u64..3u64 {
+            assert std.f32.is_finite(r.lambda[i])
+            assert std.f32.is_finite(r.dlambda_dx[i])
+            assert std.f32.is_finite(r.dlambda_dy[i])
+        }
+    }
+}
+
+test "reconstruct_tbn handles both +1.0 and -1.0 MikkTSpace handedness and linear +Y RG normal unpacking" {
+    let n: [f32; 3] = [0.0f32, 0.6f32, 0.8f32]
+    // Slightly non-orthogonal tangent to confirm Gram-Schmidt orthogonalization.
+    let t_pos: [f32; 4] = [0.95f32, 0.25f32, 0.18f32, 1.0f32]
+    let t_neg: [f32; 4] = [0.95f32, 0.25f32, 0.18f32, -1.0f32]
+
+    let f_pos = reconstruct_tbn(n, t_pos)
+    let f_neg = reconstruct_tbn(n, t_neg)
+
+    // Both frames must be strictly orthonormal.
+    for f in [f_pos, f_neg] {
+        assert bary_test_near(bary_test_v3_dot(f.normal, f.normal), 1.0f32, 1e-5f32)
+        assert bary_test_near(bary_test_v3_dot(f.tangent, f.tangent), 1.0f32, 1e-5f32)
+        assert bary_test_near(bary_test_v3_dot(f.bitangent, f.bitangent), 1.0f32, 1e-5f32)
+        assert bary_test_near(bary_test_v3_dot(f.normal, f.tangent), 0.0f32, 1e-5f32)
+        assert bary_test_near(bary_test_v3_dot(f.normal, f.bitangent), 0.0f32, 1e-5f32)
+        assert bary_test_near(bary_test_v3_dot(f.tangent, f.bitangent), 0.0f32, 1e-5f32)
+    }
+
+    // Handedness sign: dot(cross(N, T), B) == +1.0 for w=+1, -1.0 for w=-1 (mirrored UVs).
+    let cross_pos = bary_test_v3_cross(f_pos.normal, f_pos.tangent)
+    let cross_neg = bary_test_v3_cross(f_neg.normal, f_neg.tangent)
+    assert bary_test_near(bary_test_v3_dot(cross_pos, f_pos.bitangent), 1.0f32, 1e-5f32)
+    assert bary_test_near(bary_test_v3_dot(cross_neg, f_neg.bitangent), -1.0f32, 1e-5f32)
+
+    // Mirrored bitangents must be exact opposites.
+    assert bary_test_near(f_pos.bitangent[0] + f_neg.bitangent[0], 0.0f32, 1e-5f32)
+    assert bary_test_near(f_pos.bitangent[1] + f_neg.bitangent[1], 0.0f32, 1e-5f32)
+    assert bary_test_near(f_pos.bitangent[2] + f_neg.bitangent[2], 0.0f32, 1e-5f32)
+
+    // Linear +Y RG normal map unpacking: neutral (0.5, 0.5) -> (0, 0, 1); tilted (0.8, 0.5) -> (0.6, 0, 0.8).
+    let flat_n = unpack_tangent_normal_rg([0.5f32, 0.5f32])
+    assert bary_test_near(flat_n[0], 0.0f32, 1e-5f32)
+    assert bary_test_near(flat_n[1], 0.0f32, 1e-5f32)
+    assert bary_test_near(flat_n[2], 1.0f32, 1e-5f32)
+
+    let tilted_n = unpack_tangent_normal_rg([0.8f32, 0.5f32])
+    assert bary_test_near(tilted_n[0], 0.6f32, 1e-5f32)
+    assert bary_test_near(tilted_n[1], 0.0f32, 1e-5f32)
+    assert bary_test_near(tilted_n[2], 0.8f32, 1e-5f32)
+
+    // Out-of-disk RG (1.0, 1.0) -> z=0, normalized safely with zero NaN.
+    let corner_n = unpack_tangent_normal_rg([1.0f32, 1.0f32])
+    assert bary_test_near(bary_test_v3_dot(corner_n, corner_n), 1.0f32, 1e-5f32)
+    assert bary_test_near(corner_n[2], 0.0f32, 1e-5f32)
+
+    // Tangent-space +Y tilt maps to opposite world directions under +1 vs -1 UV mirroring.
+    let bump_y = reconstruct_tangent_normal_xy([0.0f32, 0.6f32])
+    let w_pos = f_pos.to_world(bump_y)
+    let w_neg = f_neg.to_world(bump_y)
+    assert bary_test_v3_dot(w_pos, f_pos.bitangent) > 0.55f32
+    assert bary_test_v3_dot(w_neg, f_pos.bitangent) < -0.55f32
+}
+
+test "pull_vis_cluster_surface and eval_flashlight_radiance resolve textured normal-mapped VisCluster with extended VisMaterial" {
+    let cam = VisCamera.new(
+        floki_math.vec3(0.0, 0.0, 2.0),
+        floki_math.vec3(0.0, 0.0, 0.0),
+        floki_math.vec3(0.0, 1.0, 0.0),
+        1.0,
+        0.1,
+        320,
+        180,
+    )?
+    let raw_quad = vis_quad_mesh(
+        floki_assets.Vec3f.new(-1.0, -1.0, 0.0),
+        floki_assets.Vec3f.new(1.0, -1.0, 0.0),
+        floki_assets.Vec3f.new(1.0, 1.0, 0.0),
+        floki_assets.Vec3f.new(-1.0, 1.0, 0.0),
+        floki_assets.Vec3f.new(0.0, 0.0, 1.0),
+        1,
+        1,
+    )
+    let scene = VisScene.new()
+    let mat_id = scene.add_material(VisMaterial {
+        name: "textured_plaster",
+        base_color: floki_math.vec3(1.0, 1.0, 1.0),
+        albedo_tex_id: 1,
+        normal_tex_id: 2,
+        orm_tex_id: 3,
+        clearcoat: 0.25f32,
+        sheen: 0.1f32,
+        subsurface: 0.05f32,
+        ior: 1.52f32,
+    })?
+    assert scene.materials[mat_id.to_u64()].albedo_tex_id == 1
+    assert scene.materials[mat_id.to_u64()].normal_tex_id == 2
+    assert scene.materials[mat_id.to_u64()].orm_tex_id == 3
+    assert bary_test_near(scene.materials[mat_id.to_u64()].clearcoat, 0.25f32, 1e-6f32)
+    assert bary_test_near(scene.materials[mat_id.to_u64()].ior, 1.52f32, 1e-6f32)
+
+    let _ = scene.add_raw_mesh(raw_quad, mat_id)?
+    let cl: view VisCluster = scene.clusters[0]
+    let uvs = Vec.with_capacity<[f32; 2]>(cl.positions.len())
+    let tangs = Vec.with_capacity<[f32; 4]>(cl.positions.len())
+    for p in cl.positions {
+        uvs.push([((p.x + 1.0) * 0.5).to_f32(), ((p.y + 1.0) * 0.5).to_f32()])
+        tangs.push([1.0f32, 0.0f32, 0.0f32, 1.0f32])
+    }
+    let enriched = VisCluster {
+        cluster_id: cl.cluster_id,
+        material_slot: cl.material_slot,
+        header: cl.header,
+        positions: cl.positions.clone(),
+        normals: cl.normals.clone(),
+        triangles: cl.triangles.clone(),
+        uvs: move uvs,
+        tangents: move tangs,
+    }
+
+    // 1x1 constant linear textures: warm brick albedo, +X-tilted RG normal (0.8, 0.5), ORM (ao=0.9, rough=0.35, metal=0.1).
+    let textures: [VisTexture2D; 3] = [
+        VisTexture2D { width: 1, height: 1, pixels: [[0.8f32, 0.4f32, 0.2f32, 1.0f32]] },
+        VisTexture2D { width: 1, height: 1, pixels: [[0.8f32, 0.5f32, 0.0f32, 1.0f32]] },
+        VisTexture2D { width: 1, height: 1, pixels: [[0.9f32, 0.35f32, 0.1f32, 1.0f32]] },
+    ]
+    let .Some(surf) = pull_vis_cluster_surface(
+        enriched,
+        scene.materials[mat_id.to_u64()],
+        0,
+        cam.view_proj,
+        0.0f32,
+        0.0f32,
+        320,
+        180,
+        textures,
+    ) else {
+        fail floki_core.FlokiError.Invalid { field: "visbuf.pull_surface" }
+    }
+
+    assert bary_test_near(surf.albedo[0], 0.8f32, 1e-4f32)
+    assert bary_test_near(surf.albedo[1], 0.4f32, 1e-4f32)
+    assert bary_test_near(surf.albedo[2], 0.2f32, 1e-4f32)
+    assert bary_test_near(surf.ao, 0.9f32, 1e-4f32)
+    assert bary_test_near(surf.roughness, 0.35f32, 1e-4f32)
+    assert bary_test_near(surf.metallic, 0.1f32, 1e-4f32)
+    // Normal map tilted +X (0.6, 0.0, 0.8) in world space!
+    assert bary_test_near(surf.normal_world[0], 0.6f32, 1e-4f32)
+    assert bary_test_near(surf.normal_world[2], 0.8f32, 1e-4f32)
+
+    // Evaluate handheld flashlight cone: lit center vs shadowed center vs outside cone.
+    let flashlight = VisLight {
+        position: floki_math.vec3(0.0, 0.0, 2.0),
+        direction: floki_math.vec3(0.0, 0.0, -1.0),
+        color: floki_math.vec3(1.0, 0.95, 0.85),
+        intensity: 8.0,
+        is_directional: false,
+        is_spot: true,
+        inner_cos: 0.94,
+        outer_cos: 0.80,
+        casts_shadow: true,
+    }
+    let lit = eval_flashlight_radiance(floki_math.vec3(0.0, 0.0, 0.0), surf.normal_world, surf.albedo, flashlight, 1.0f32)
+    let shadowed = eval_flashlight_radiance(floki_math.vec3(0.0, 0.0, 0.0), surf.normal_world, surf.albedo, flashlight, 0.0f32)
+    let outside = eval_flashlight_radiance(floki_math.vec3(4.0, 0.0, 0.0), surf.normal_world, surf.albedo, flashlight, 1.0f32)
+    assert lit[0] > 0.3f32 && lit[0] > lit[2]
+    assert shadowed[0] == 0.0f32 && shadowed[1] == 0.0f32 && shadowed[2] == 0.0f32
+    assert outside[0] == 0.0f32 && outside[1] == 0.0f32 && outside[2] == 0.0f32
+}

@@ -1,0 +1,490 @@
+/// Unified Reverse-Z Shadow Atlas quadtree tile allocator (`4096x4096` desktop
+/// or `2048x2048` Steam Deck/mobile) supporting up to 8 simultaneous shadow casters:
+/// directional CSM cascades, perspective spot/flashlight shadows, and 6-face
+/// virtual cube point lights in 100% Pure Blood (`caps: []`).
+namespace floki_render
+
+pub const SHADOW_ATLAS_DESKTOP_RES: u32 = 4096
+pub const SHADOW_ATLAS_MOBILE_RES: u32 = 2048
+pub const SHADOW_ATLAS_MIN_TILE_RES: u32 = 64
+pub const SHADOW_ATLAS_MAX_CASTERS: u32 = 8
+pub const SHADOW_POINT_FACE_COUNT: u32 = 6
+
+/// Classification of one allocated Reverse-Z shadow atlas tile.
+@derive(Copy, Eq, std.Json)
+pub enum ShadowCasterKind {
+    DirectionalCascade,
+    SpotLight,
+    PointCubeFace,
+}
+
+/// GPU-ready Reverse-Z shadow atlas tile descriptor (`<= 64 B` Copy).
+/// `uv_rect` packs `[u0, v0, u_scale, v_scale]` in normalized atlas coordinates.
+@derive(Copy, Eq)
+pub struct ShadowAtlasEntry {
+    pub uv_rect: [f32; 4]
+    pub pixel_x: u32
+    pub pixel_y: u32
+    pub tile_size: u32
+    pub light_index: u32
+    pub sub_index: u32
+    pub depth_bias: f32
+    pub normal_offset_bias: f32
+    pub texel_world_size: f32
+    pub kind: ShadowCasterKind
+}
+
+/// Map a local tile UV in `[0, 1]^2` into clamped normalized atlas UV coordinates
+/// inset by half a texel so bilinear/PCF taps never bleed into neighboring tiles.
+pub fn ShadowAtlasEntry.atlas_uv(entry: ShadowAtlasEntry, tile_uv: [f32; 2]) -> [f32; 2] {
+    let half_tex = if entry.tile_size > 0 { 0.5f32 / entry.tile_size.to_f32() } else { 0.0f32 }
+    let lo = half_tex
+    let hi = std.f32.max(half_tex, 1.0f32 - half_tex)
+    let u = std.f32.clamp(tile_uv[0], lo, hi)
+    let v = std.f32.clamp(tile_uv[1], lo, hi)
+    [
+        entry.uv_rect[0] + u * entry.uv_rect[2],
+        entry.uv_rect[1] + v * entry.uv_rect[3],
+    ]
+}
+
+/// Contiguous slice of `ShadowAtlasPlan.entries` owned by one shadow-casting light.
+@derive(Copy, Eq, std.Json)
+pub struct ShadowLightSpan {
+    pub light_index: u32
+    pub entry_offset: u32
+    pub entry_count: u32
+    pub kind: ShadowCasterKind
+}
+
+priv const QUAD_STATE_FREE: u8 = 0
+priv const QUAD_STATE_SPLIT: u8 = 1
+priv const QUAD_STATE_OCCUPIED: u8 = 2
+
+@derive(Copy, Eq)
+priv struct ShadowQuadNode {
+    priv x: u32
+    priv y: u32
+    priv size: u32
+    priv state: u8
+    priv children: [u32; 4]
+}
+
+priv fn shadow_is_pow2(n: u32) -> bool {
+    n != 0 && (n & (n - 1u32)) == 0
+}
+
+/// Deterministic power-of-two quadtree tile allocator over one square shadow atlas.
+pub struct ShadowAtlasAllocator {
+    pub resolution: u32
+    pub allocated_texels: u64
+    priv nodes: Vec<ShadowQuadNode>
+}
+
+pub fn ShadowAtlasAllocator.new(resolution: u32) -> ShadowAtlasAllocator fails { floki_core.FlokiError } {
+    if !shadow_is_pow2(resolution) || resolution < 256 || resolution > 8192 {
+        fail .Invalid { field: "shadows.atlas.resolution" }
+    }
+    let root = ShadowQuadNode {
+        x: 0,
+        y: 0,
+        size: resolution,
+        state: QUAD_STATE_FREE,
+        children: [0u32; 4],
+    }
+    ShadowAtlasAllocator {
+        resolution,
+        allocated_texels: 0,
+        nodes: [root],
+    }
+}
+
+priv fn shadow_quad_try_alloc(
+    mut nodes: Vec<ShadowQuadNode>,
+    node_idx: u64,
+    tile_size: u32,
+    allow_split_free: bool,
+) -> Option<(u32, u32)> {
+    let node = nodes[node_idx]
+    if node.state == QUAD_STATE_OCCUPIED || node.size < tile_size {
+        return .None
+    }
+    if node.state == QUAD_STATE_FREE {
+        if node.size == tile_size {
+            nodes[node_idx].state = QUAD_STATE_OCCUPIED
+            return .Some((node.x, node.y))
+        }
+        if !allow_split_free {
+            return .None
+        }
+        let half = node.size / 2
+        let base = nodes.len().to_u32()
+        nodes.push(ShadowQuadNode { x: node.x, y: node.y, size: half, state: QUAD_STATE_FREE, children: [0u32; 4] })
+        nodes.push(ShadowQuadNode { x: node.x + half, y: node.y, size: half, state: QUAD_STATE_FREE, children: [0u32; 4] })
+        nodes.push(ShadowQuadNode { x: node.x, y: node.y + half, size: half, state: QUAD_STATE_FREE, children: [0u32; 4] })
+        nodes.push(ShadowQuadNode { x: node.x + half, y: node.y + half, size: half, state: QUAD_STATE_FREE, children: [0u32; 4] })
+        nodes[node_idx].state = QUAD_STATE_SPLIT
+        nodes[node_idx].children = [base, base + 1, base + 2, base + 3]
+        return shadow_quad_try_alloc(mut nodes, base.to_u64(), tile_size, true)
+    }
+
+    // Already split: check children deterministically (TL, TR, BL, BR).
+    let kids = node.children
+    for k in 0u64..4u64 {
+        if shadow_quad_try_alloc(mut nodes, kids[k].to_u64(), tile_size, allow_split_free) is .Some(pos) {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+/// Allocate one power-of-two square tile of edge `tile_size` pixels inside the atlas.
+/// First prefers exact-size free slots inside already-split branches before splitting
+/// a larger free quadrant, keeping fragmentation minimal across mixed tile sizes.
+pub fn ShadowAtlasAllocator.allocate(
+    mut alloc: ShadowAtlasAllocator,
+    tile_size: u32,
+) -> (u32, u32) fails { floki_core.FlokiError } {
+    if !shadow_is_pow2(tile_size) || tile_size < SHADOW_ATLAS_MIN_TILE_RES || tile_size > alloc.resolution {
+        fail .Invalid { field: "shadows.atlas.tile_size" }
+    }
+    // Pass 1: reuse exact-size free leaf inside existing split subtrees.
+    if shadow_quad_try_alloc(mut alloc.nodes, 0, tile_size, false) is .Some((px, py)) {
+        alloc.allocated_texels += tile_size.to_u64() * tile_size.to_u64()
+        return (px, py)
+    }
+    // Pass 2: split a larger free node on demand.
+    if shadow_quad_try_alloc(mut alloc.nodes, 0, tile_size, true) is .Some((px, py)) {
+        alloc.allocated_texels += tile_size.to_u64() * tile_size.to_u64()
+        return (px, py)
+    }
+    fail .OutOfRange
+}
+
+/// Compute `[u0, v0, u_scale, v_scale]` for an allocated tile `(px, py, tile_size)`.
+pub fn ShadowAtlasAllocator.uv_rect_for(
+    alloc: ShadowAtlasAllocator,
+    px: u32,
+    py: u32,
+    tile_size: u32,
+) -> [f32; 4] {
+    let inv = 1.0f32 / alloc.resolution.to_f32()
+    [
+        px.to_f32() * inv,
+        py.to_f32() * inv,
+        tile_size.to_f32() * inv,
+        tile_size.to_f32() * inv,
+    ]
+}
+
+/// Build an exact Reverse-Z (`[1.0 -> 0.0]`) perspective view-projection matrix
+/// for a spot / flashlight shadow caster with `fov = 2 * acos(outer_cos)`.
+/// Returns `(view_proj, fov_y_rad)`.
+pub fn spot_light_shadow_view_proj(
+    position: floki_math.Vec3,
+    direction: floki_math.Vec3,
+    outer_cos: f64,
+    near_m: f64,
+    far_m: f64,
+) -> (floki_math.Mat4, f64) fails { floki_core.FlokiError } {
+    if !position.is_finite() || !direction.is_finite() {
+        fail .Invalid { field: "shadows.spot.pose" }
+    }
+    if !std.f64.is_finite(outer_cos) || outer_cos <= 0.01 || outer_cos >= 0.9999 {
+        fail .Invalid { field: "shadows.spot.outer_cos" }
+    }
+    if !std.f64.is_finite(near_m) || !std.f64.is_finite(far_m) || near_m <= 0.0 || far_m <= near_m {
+        fail .Invalid { field: "shadows.spot.clip_range" }
+    }
+    let dir = direction.normalized()?
+    let ref_up = if std.f64.abs(dir.y) < 0.95 {
+        floki_math.vec3(0.0, 1.0, 0.0)
+    } else {
+        floki_math.vec3(0.0, 0.0, 1.0)
+    }
+    let fov_y = 2.0 * std.f64.acos(outer_cos)
+    let view = floki_math.look_at(position, position.add(dir), ref_up)?
+    let proj = floki_math.perspective_reversed_z(fov_y, 1.0, near_m, far_m)?
+    (proj.mul(view), fov_y)
+}
+
+/// Build the 6 Reverse-Z 90-degree perspective view-projection matrices for a
+/// virtual cube-map point light ordered `[+X, -X, +Y, -Y, +Z, -Z]`.
+pub fn point_light_cube_view_projs(
+    position: floki_math.Vec3,
+    near_m: f64,
+    range_m: f64,
+) -> [floki_math.Mat4; 6] fails { floki_core.FlokiError } {
+    if !position.is_finite() {
+        fail .Invalid { field: "shadows.point.position" }
+    }
+    if !std.f64.is_finite(near_m) || !std.f64.is_finite(range_m) || near_m <= 0.0 || range_m <= near_m {
+        fail .Invalid { field: "shadows.point.clip_range" }
+    }
+    let proj = floki_math.perspective_reversed_z(std.f64.HALF_PI, 1.0, near_m, range_m)?
+    let dirs: [floki_math.Vec3; 6] = [
+        floki_math.vec3(1.0, 0.0, 0.0),
+        floki_math.vec3(-1.0, 0.0, 0.0),
+        floki_math.vec3(0.0, 1.0, 0.0),
+        floki_math.vec3(0.0, -1.0, 0.0),
+        floki_math.vec3(0.0, 0.0, 1.0),
+        floki_math.vec3(0.0, 0.0, -1.0),
+    ]
+    let ups: [floki_math.Vec3; 6] = [
+        floki_math.vec3(0.0, 1.0, 0.0),
+        floki_math.vec3(0.0, 1.0, 0.0),
+        floki_math.vec3(0.0, 0.0, 1.0),
+        floki_math.vec3(0.0, 0.0, -1.0),
+        floki_math.vec3(0.0, 1.0, 0.0),
+        floki_math.vec3(0.0, 1.0, 0.0),
+    ]
+    let m0 = proj.mul(floki_math.look_at(position, position.add(dirs[0]), ups[0])?)
+    let m1 = proj.mul(floki_math.look_at(position, position.add(dirs[1]), ups[1])?)
+    let m2 = proj.mul(floki_math.look_at(position, position.add(dirs[2]), ups[2])?)
+    let m3 = proj.mul(floki_math.look_at(position, position.add(dirs[3]), ups[3])?)
+    let m4 = proj.mul(floki_math.look_at(position, position.add(dirs[4]), ups[4])?)
+    let m5 = proj.mul(floki_math.look_at(position, position.add(dirs[5]), ups[5])?)
+    [m0, m1, m2, m3, m4, m5]
+}
+
+/// Select the cube face index (`0..=5` for `[+X, -X, +Y, -Y, +Z, -Z]`) matching
+/// the dominant axis of `offset_from_light = world_pos - light_pos`.
+pub fn point_shadow_face_index(offset_from_light: floki_math.Vec3) -> u32 {
+    let ax = std.f64.abs(offset_from_light.x)
+    let ay = std.f64.abs(offset_from_light.y)
+    let az = std.f64.abs(offset_from_light.z)
+    if ax >= ay && ax >= az {
+        if offset_from_light.x >= 0.0 { 0u32 } else { 1u32 }
+    } else if ay >= ax && ay >= az {
+        if offset_from_light.y >= 0.0 { 2u32 } else { 3u32 }
+    } else {
+        if offset_from_light.z >= 0.0 { 4u32 } else { 5u32 }
+    }
+}
+
+/// Shadow-caster request submitted to `plan_shadow_atlas`.
+pub enum ShadowCasterRequest {
+    DirectionalCsm {
+        light_index: u32,
+        direction: floki_math.Vec3,
+        config: CsmConfig,
+        cascade_tile_sizes: Vec<u32>,
+        depth_bias: f32,
+        normal_offset_bias: f32,
+    },
+    Spot {
+        light_index: u32,
+        position: floki_math.Vec3,
+        direction: floki_math.Vec3,
+        outer_cos: f64,
+        near_m: f64,
+        far_m: f64,
+        tile_size: u32,
+        depth_bias: f32,
+        normal_offset_bias: f32,
+    },
+    Point {
+        light_index: u32,
+        position: floki_math.Vec3,
+        near_m: f64,
+        range_m: f64,
+        face_tile_size: u32,
+        depth_bias: f32,
+        normal_offset_bias: f32,
+    },
+}
+
+/// Complete planned Reverse-Z Shadow Atlas with GPU-ready `ShadowAtlasEntry`
+/// descriptors, corresponding `Mat4` light view-projection matrices, and per-light spans.
+pub struct ShadowAtlasPlan {
+    pub resolution: u32
+    pub caster_count: u32
+    pub entries: Vec<ShadowAtlasEntry>
+    pub view_projs: Vec<floki_math.Mat4>
+    pub cascade_splits: Vec<f64>
+    pub light_spans: Vec<ShadowLightSpan>
+    pub allocated_texels: u64
+}
+
+/// Look up the atlas tile span for a given `light_index`.
+pub fn ShadowAtlasPlan.find_light_span(plan: ShadowAtlasPlan, light_index: u32) -> Option<ShadowLightSpan> {
+    for span in plan.light_spans {
+        if span.light_index == light_index {
+            return .Some(span)
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv struct ShadowTileDraft {
+    priv tile_size: u32
+    priv light_index: u32
+    priv sub_index: u32
+    priv depth_bias: f32
+    priv normal_offset_bias: f32
+    priv texel_world_size: f32
+    priv kind: ShadowCasterKind
+}
+
+priv fn shadow_copy_mat4(m: floki_math.Mat4) -> floki_math.Mat4 {
+    floki_math.Mat4 { r0: m.r0, r1: m.r1, r2: m.r2, r3: m.r3 }
+}
+
+/// Plan and allocate a unified Reverse-Z Shadow Atlas for up to 8 simultaneous
+/// shadow casters (directional CSM cascades, perspective spotlights/flashlights,
+/// and 6-face virtual cube point lights).
+///
+/// Allocates tiles in descending size order inside the quadtree for optimal
+/// packing while preserving deterministic caster order in `entries` and `view_projs`.
+pub fn plan_shadow_atlas(
+    resolution: u32,
+    camera: CsmCameraFrame,
+    casters: [ShadowCasterRequest],
+) -> ShadowAtlasPlan fails { floki_core.FlokiError } {
+    if casters.len() > SHADOW_ATLAS_MAX_CASTERS.to_u64() {
+        fail .OutOfRange
+    }
+    let alloc = ShadowAtlasAllocator.new(resolution)?
+    let drafts = Vec.new<ShadowTileDraft>()
+    let view_projs = Vec.new<floki_math.Mat4>()
+    let spans = Vec.with_capacity<ShadowLightSpan>(casters.len())
+    let splits_out = Vec.new<f64>()
+
+    for caster in casters {
+        let start_idx = drafts.len().to_u32()
+        match caster {
+            .DirectionalCsm { light_index, direction, config, cascade_tile_sizes, depth_bias, normal_offset_bias } => {
+                let cascades = build_csm_cascades(camera, direction, config, cascade_tile_sizes.view_of())?
+                if splits_out.is_empty() {
+                    splits_out = compute_csm_splits(config.near_m, config.far_m, config.cascade_count, config.lambda)?
+                }
+                for casc in cascades {
+                    drafts.push(ShadowTileDraft {
+                        tile_size: casc.tile_resolution,
+                        light_index,
+                        sub_index: casc.index,
+                        depth_bias,
+                        normal_offset_bias,
+                        texel_world_size: casc.texel_world_size_m.to_f32(),
+                        kind: .DirectionalCascade,
+                    })
+                    view_projs.push(shadow_copy_mat4(casc.view_proj))
+                }
+                spans.push(ShadowLightSpan {
+                    light_index,
+                    entry_offset: start_idx,
+                    entry_count: (drafts.len().to_u32() - start_idx),
+                    kind: .DirectionalCascade,
+                })
+            },
+            .Spot { light_index, position, direction, outer_cos, near_m, far_m, tile_size, depth_bias, normal_offset_bias } => {
+                if !shadow_is_pow2(tile_size) || tile_size < SHADOW_ATLAS_MIN_TILE_RES || tile_size > resolution {
+                    fail .Invalid { field: "shadows.spot.tile_size" }
+                }
+                let (vp, fov_y) = spot_light_shadow_view_proj(position, direction, outer_cos, near_m, far_m)?
+                // Reference world texel width at midpoint distance `0.5 * (near_m + far_m)`.
+                let ref_dist = 0.5 * (near_m + far_m)
+                let texel_w = (2.0 * ref_dist * std.f64.tan(fov_y * 0.5)) / tile_size.to_f64()
+                drafts.push(ShadowTileDraft {
+                    tile_size,
+                    light_index,
+                    sub_index: 0,
+                    depth_bias,
+                    normal_offset_bias,
+                    texel_world_size: texel_w.to_f32(),
+                    kind: .SpotLight,
+                })
+                view_projs.push(vp)
+                spans.push(ShadowLightSpan {
+                    light_index,
+                    entry_offset: start_idx,
+                    entry_count: 1,
+                    kind: .SpotLight,
+                })
+            },
+            .Point { light_index, position, near_m, range_m, face_tile_size, depth_bias, normal_offset_bias } => {
+                if !shadow_is_pow2(face_tile_size) || face_tile_size < SHADOW_ATLAS_MIN_TILE_RES || face_tile_size > resolution {
+                    fail .Invalid { field: "shadows.point.face_tile_size" }
+                }
+                let face_vps = point_light_cube_view_projs(position, near_m, range_m)?
+                // For 90-deg cube face, tan(45 deg) == 1.0, so span at distance d is 2*d.
+                let ref_dist = 0.5 * (near_m + range_m)
+                let texel_w = (2.0 * ref_dist) / face_tile_size.to_f64()
+                for fi in 0u64..6u64 {
+                    let fvp: view floki_math.Mat4 = face_vps[fi]
+                    drafts.push(ShadowTileDraft {
+                        tile_size: face_tile_size,
+                        light_index,
+                        sub_index: fi.to_u32(),
+                        depth_bias,
+                        normal_offset_bias,
+                        texel_world_size: texel_w.to_f32(),
+                        kind: .PointCubeFace,
+                    })
+                    view_projs.push(shadow_copy_mat4(fvp))
+                }
+                spans.push(ShadowLightSpan {
+                    light_index,
+                    entry_offset: start_idx,
+                    entry_count: SHADOW_POINT_FACE_COUNT,
+                    kind: .PointCubeFace,
+                })
+            },
+        }
+    }
+
+    // Allocate tiles in descending tile_size order (stable tie-break by draft index) to avoid fragmentation.
+    let order = Vec.with_capacity<u64>(drafts.len())
+    for i in 0u64..drafts.len() {
+        order.push(i)
+    }
+    // Simple deterministic insertion sort on small tile count (<= 64).
+    for i in 1u64..order.len() {
+        let key = order[i]
+        let key_size = drafts[key].tile_size
+        let j = i
+        while j > 0 && drafts[order[j - 1]].tile_size < key_size {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+    }
+
+    let placed_x = Vec.filled<u32>(drafts.len(), 0)
+    let placed_y = Vec.filled<u32>(drafts.len(), 0)
+    for idx in order {
+        let (px, py) = alloc.allocate(drafts[idx].tile_size)?
+        placed_x[idx] = px
+        placed_y[idx] = py
+    }
+
+    let entries = Vec.with_capacity<ShadowAtlasEntry>(drafts.len())
+    for i in 0u64..drafts.len() {
+        let d = drafts[i]
+        let px = placed_x[i]
+        let py = placed_y[i]
+        entries.push(ShadowAtlasEntry {
+            uv_rect: alloc.uv_rect_for(px, py, d.tile_size),
+            pixel_x: px,
+            pixel_y: py,
+            tile_size: d.tile_size,
+            light_index: d.light_index,
+            sub_index: d.sub_index,
+            depth_bias: d.depth_bias,
+            normal_offset_bias: d.normal_offset_bias,
+            texel_world_size: d.texel_world_size,
+            kind: d.kind,
+        })
+    }
+
+    ShadowAtlasPlan {
+        resolution,
+        caster_count: casters.len().to_u32(),
+        entries: move entries,
+        view_projs: move view_projs,
+        cascade_splits: move splits_out,
+        light_spans: move spans,
+        allocated_texels: alloc.allocated_texels,
+    }
+}
