@@ -77,7 +77,7 @@ Pass finite positions in metres, indexed faces and solid obstacles to [`count_cr
 
 The segment and barycentric margins are dimensionless fractions of 10⁻⁹. When the geometric test misses, even if the segment crosses the plane outside the face, the proximity check can still count a gap below 1 nm. Both endpoints must lie within 1 nm of the plane and the doubled face area must be at least 10⁻¹² m². These conditions apply only to proximity.
 
-The proximity check first rejects a gap of at least 1 nm between the original axis-aligned bounds. For closer boxes it measures point-to-face and edge-to-edge distances relative to the point in the segment box nearest the origin. This keeps a distant face vertex from erasing a small diagonal gap when the boxes overlap. These binary64 distances can still lose precision near the cutoff. The [CPU controls](crossings_tests.blood) cover two strict piercings with a determinant magnitude of 2⁻⁴¹ m³, grazing edges, distant vertices and disjoint pairs with overlapping bounds.
+The proximity check first rejects a gap of at least 1 nm between the original axis-aligned bounds. For closer boxes it measures point-to-face and edge-to-edge distances relative to the point in the segment box nearest the origin. It traverses each edge from the end nearer that local origin so a long edge can retain a small gap at its tip. These binary64 distances can still lose precision near the cutoff. The [CPU controls](crossings_tests.blood) cover two strict piercings with a determinant magnitude of 2⁻⁴¹ m³, grazing edges, distant vertices and disjoint pairs with overlapping bounds.
 
 ## Check curved fabric and strands
 
