@@ -113,7 +113,7 @@ See [docs/showcase.md](docs/showcase.md) for transcripts and credits, and [docs/
 
 | Area | Guides |
 | --- | --- |
-| Games | [Titles](pkg/title/README.md), [player](pkg/player/README.md), [gameplay](pkg/game/README.md), [narrative](pkg/narrative/README.md), [HUD](pkg/hud/README.md), [2D](pkg/engine2d/README.md), [AI and nav](pkg/ai_nav/README.md), [netcode](pkg/netcode/README.md), [scripting](pkg/scripting/README.md), [Steam](pkg/steam/README.md), [XR](pkg/xr/README.md) |
+| Games | [Titles](pkg/title/README.md), [player](pkg/player/README.md), [standalone runtime](pkg/runtime/README.md), [gameplay](pkg/game/README.md), [narrative](pkg/narrative/README.md), [HUD](pkg/hud/README.md), [2D](pkg/engine2d/README.md), [AI and nav](pkg/ai_nav/README.md), [netcode](pkg/netcode/README.md), [scripting](pkg/scripting/README.md), [Steam](pkg/steam/README.md), [XR](pkg/xr/README.md) |
 | Cinema and color | [Film contract](pkg/film/README.md), [show interface](pkg/film_show/README.md), [film host](pkg/film_host/README.md), [cameras and edits](pkg/cinema/README.md), [color and LUTs](pkg/color/README.md), [denoise](pkg/denoise/README.md) |
 | Physics and worlds | [Simulation bus](pkg/sim_core/README.md), [rigid bodies](pkg/rigid/README.md), [cloth and soft bodies](pkg/deformable/README.md), [liquids and fire](pkg/continuum/README.md), [vehicles](pkg/vehicle/README.md), [terrain](pkg/terrain/README.md), [VFX](pkg/vfx/README.md), [scene graph](pkg/graph/README.md), [rigs](pkg/rig/README.md), [ink](pkg/ink/README.md) |
 | Rendering and media | [GPU backends](pkg/gpu/README.md), [render pipeline](pkg/render/README.md), [audio](pkg/audio/README.md), [interchange and containers](pkg/interop/README.md), [MOV and MP4](docs/mux.md), [multi-platform export](pkg/mobile_web/README.md) |
@@ -132,7 +132,7 @@ Hardware execution requires explicit `--enable-hardware` opt-in. See the [backen
 
 Floki is organized as a strict acyclic Blood workspace where core engine libraries stay free of host I/O and platform drivers live at the edges.
 
-- [Canonical 6-layer, 49-package architecture](ARCHITECTURE.md) (217 direct grants, machine-checked by `floki check-arch`)
+- [Canonical 6-layer, 50-package architecture](ARCHITECTURE.md) (227 direct grants, machine-checked by `floki check-arch`)
 - [Production pipeline and package map](docs/production-guide.md#workspace-dependency-graph)
 - [Source boundary and Pure Blood inventory](docs/source-boundary.md)
 - [Architecture decisions](docs/adr/0002-unified-game-cinema-companion.md) ([Companion](docs/adr/0003-live-companion-viewport.md) · [Film pipeline](docs/adr/0005-film-pipeline.md) · [Cinema core](docs/adr/0006-cinema-core-pure-blood.md) · [Game pipeline](docs/adr/0007-game-pipeline.md) · [Film show boundary](docs/adr/0008-film-runtime-show-boundary.md))
