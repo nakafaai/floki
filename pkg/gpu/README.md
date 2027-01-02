@@ -41,7 +41,7 @@ The [report checks](encode_receipt.blood) bind each completed pair to its reques
 
 `DxEncodeRequest`, `encode_windows` and `DxEncodeSource` drive the two-stream Windows NVENC path in [dx_encode.blood](dx_encode.blood) and [dx_encode_windows.blood](dx_encode_windows.blood): each request encodes two streams with independent codecs, extents, GOP, QP, rate and packed packet metadata (`DxStreamMetadata`). `encode_windows_from` accepts a synchronous callback for [on-demand RGBA8 views](../../docs/nvenc.md). It shares one temporary vector between the two callbacks for a picture. The film host validates one decoded picture for both codecs. `DxEncodeFrames` remains available for owned inputs. It validates the extent and exact pixel byte length, serves stream 0 then stream 1 for each frame in strict order (clone then move), and reports remaining callbacks. Single-codec callers set both stream codecs to the requested codec and consume stream 0; paired callers can mix codecs and consume both. `DxEncodeReport.matches` checks the completed session, packet fences and metadata against the request.
 
-The [GPU manifest](package.blood) compiles zero C or Objective-C sources (`only_blood_sources: true`), uses the Blood `abi` package to derive HLSL declarations for the scalar scene, surface and light records, and imports [`floki_visibility`](../visibility/README.md) for the Pass 1 3D per-pixel visibility ABI ([visibility bridge](visibility_bridge.blood) and [parity checks](visibility_parity_tests.blood)). The [active Pure Blood driver](driver.blood) (`GpuSession` and `GpuHost`) dispatches directly to Pure Blood D3D12/NVENC (`DxFrameRenderer` and `DxFrameEncoder`), Apple Metal/VideoToolbox (`apple_probe.Renderer` and `apple_probe.FrameEncoder`), and Vulkan 1.4 (`vk_probe.VkFrameRenderer`). The [Vulkan backend guide](vulkan/README.md) describes offline SPIR-V shader preparation and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
+The [GPU manifest](package.blood) compiles zero C or Objective-C sources (`only_blood_sources: true`), uses the Blood `abi` package to derive HLSL declarations for the scalar scene, surface and light records, and imports [`floki_visibility`](../visibility/README.md) for the Pass 1 3D per-pixel visibility ABI ([visibility bridge](visibility_bridge.blood) and [parity checks](visibility_parity_tests.blood)). The [active Pure Blood driver](driver.blood) (`GpuSession` and `GpuHost`) dispatches directly to Pure Blood D3D12/NVENC (`DxFrameRenderer` and `DxFrameEncoder`), Apple Metal/VideoToolbox (`apple_probe.Renderer` and `apple_probe.FrameEncoder`, whose methods guard `std.os.target() is .MacOs` so non-macOS native builds prune unreachable macOS FFI symbols), and Vulkan 1.4 (`vk_probe.VkFrameRenderer`). The [Vulkan backend guide](vulkan/README.md) describes offline SPIR-V shader preparation and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
 
 ## Light a surface from an environment map
 
@@ -97,8 +97,8 @@ The host selects and dispatches passes separately.
 The [integrator](integrator/shaders.blood) exposes standalone compute programs
 and CPU reference operations in `floki_gpu.integrator`. The film renderer
 does not dispatch them automatically. Run
-`blood --frozen test pkg/gpu/integrator --engine native --show-output`
-for deterministic measurements without opening an adapter.
+`blood --frozen test --release pkg/gpu/integrator --engine native`
+for deterministic release checks without opening an adapter.
 
 ### Coherent ray batches
 
