@@ -75,7 +75,9 @@ Pass finite positions in metres, indexed faces and solid obstacles to [`count_cr
 
 [`segment_triangle_intersects`](crossings.blood) includes edge, vertex and endpoint contact. It uses [adaptive orientation predicates](https://www.cs.cmu.edu/~quake/robust.html) from [Floki math](../math/geometry.blood). The two endpoint signs locate the segment relative to the face plane. Three more signs test the face edges, following the [orientation approach of Guigue and Devillers](https://doi.org/10.1080/10867651.2003.10487580). Only two zero plane signs require a 2D overlap test. A collinear target triangle or a nonfinite input returns false.
 
-The grazing margins are 10⁻⁹ of the segment or barycentric range and 10⁻⁹ m for proximity to a coplanar or nearly parallel face. The distance check requires both endpoints in that plane band and a doubled face area of at least 10⁻¹² m². This area limit applies only to proximity. The [CPU controls](crossings_tests.blood) include two strict piercings with a determinant magnitude of 2⁻⁴¹ m³, reversed windings, translations and disjoint pairs with overlapping bounds.
+The segment and barycentric margins are dimensionless fractions of 10⁻⁹. When the geometric test misses, even if the segment crosses the plane outside the face, the proximity check can still count a gap below 1 nm. Both endpoints must lie within 1 nm of the plane and the doubled face area must be at least 10⁻¹² m². These conditions apply only to proximity.
+
+The proximity check first rejects a gap of at least 1 nm between the original axis-aligned bounds. This preserves measurable clearance that could disappear when subtracting a distant vertex. Overlapping bounds alone do not establish contact. The remaining point-to-face and edge-to-edge distances use binary64 arithmetic and can lose precision near the cutoff. The [CPU controls](crossings_tests.blood) cover two strict piercings with a determinant magnitude of 2⁻⁴¹ m³, grazing edges, distant vertices and disjoint pairs with overlapping bounds.
 
 ## Check curved fabric and strands
 
