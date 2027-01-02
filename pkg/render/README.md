@@ -18,7 +18,7 @@ The [scene builder](scene_builder.blood) evaluates sine and cosine once per bran
 
 Use [shot_plan(world, part, t)](plan/world.blood) for a serialized room. Choose a zero-based part and an absolute time in that part. The plan uses the [same dressing pass](scene_builder.blood) as the renderer. It captures slab, trim, plank and prop instances before projection, including the individual pieces of each chair. Camera matrices come from the [shot camera pair](../cinema/cinema.blood). The path samples 17 instants through the last nanosecond of the shot, omitting repeated positions.
 
-The [calibration test](plan/world_tests.blood) checks the first prop against its known coordinates, then replaces it with a chair. The same logical ID now owns several solids. A second object with an identical name in the set fails admission. The inventory includes surface markings with a separate decal identity and excludes them from solid proximity checks. See [the plan guide](../../docs/scene-plan.md) for units, drawing controls and the scope of envelope checks.
+The [calibration test](plan/world_tests.blood) and [renderer suite](render_tests.blood) load the Pure Blood `floki_graph.calibration_studio()` preset directly in memory, check the first prop against its known coordinates, and replace it with a chair. The same logical ID now owns several solids. A second object with an identical name in the set fails admission. The inventory includes surface markings with a separate decal identity and excludes them from solid proximity checks. See [the plan guide](../../docs/scene-plan.md) for units, drawing controls and the scope of envelope checks.
 
 Call [SceneV2.plan()](plan/survey.blood) on an admitted exposure. Read `plan.sheet().items` for the actual world triangles, stable IDs, provider paths and world-axis bounds in metres. The motion line joins previous and current bounds centres only when every corner has history. Masked geometry stays in the inventory.
 
@@ -228,6 +228,24 @@ Call `chart.mean(pixel, samples)?` with a zero-based raster index and a positive
 ## Compare skin and wax
 
 Use [SkinWax](transport/skin_wax.blood) to trace a pair of tapered solids under the same white lights. Inspect the thin edges for transmission and the bases for warm scattering. The [walkthrough](../../docs/skin-wax.md) covers individual CPU samples, material controls and a full comparison.
+
+## Inspect macro hair on the CPU
+
+[MacroHair](transport/macro_hair.blood) frames nine crossing fibers at 24 mm focus. Their projected widths range from 66 to 82 micrometres. Each centerline becomes 20 paired ribbon spans with smooth tangents. The backlight illuminates forward transmission (TT). Two front lights resolve surface reflection (R) and a warmer internal reflection (TRT). Neighboring ribbons can block each light.
+
+```blood
+let hair = floki_render.transport.MacroHair.new(.Dxr)?
+let inputs = hair.inputs().digest()
+let pixel: u64 = 540 * 1920 + 960
+let prefix = hair.mean(pixel, 64)?
+let reference = hair.mean(pixel, 4096)?
+```
+
+The constructor plans the DXR candidate offline. Inspect `hair.request()`, `hair.scene()`, `hair.plan()` and `hair.inputs()` before approving the pin. The camera replays FilmPath's four random dimensions at absolute pixel and sample indices. The reference widens the packed geometry and coefficients, intersects the same triangles in binary64, and accumulates linear AP1 before rounding once to RGB binary32. The 64-sample prefix measures CPU convergence only.
+
+The [fiber model](transport/fiber.blood) evaluates dielectric Fresnel at the signed impact parameter. Eumelanin and pheomelanin give three optical depths per radius. The path length follows refraction through the circular cross section. A trimmed logistic describes azimuth, and a folded Gaussian in the sine of elevation includes the solid angle measure. The residual lobe sums surviving internal reflections. The model uses direct lighting with opaque visibility between fibers. It omits secondary scattering between distinct fibers.
+
+Run the [CPU controls](transport/macro_hair_tests.blood) with `blood --frozen test pkg/render/transport/macro_hair_tests.blood --engine native`. Use the [film host](../film_host/README.md#publish-a-macro-hair-cpu-reference) for a complete reference.
 
 ## Trace coated glass and dispersion on the CPU
 
