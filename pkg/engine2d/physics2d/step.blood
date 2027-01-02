@@ -1,0 +1,388 @@
+/// Conservative Advancement TOI, force integration, and deterministic sub-stepped
+/// `PhysicsWorld2D.step` pipeline.
+namespace floki_engine2d
+
+/// Conservative Advancement rotational + translational Time-of-Impact in `(0, dt_max)`.
+/// Returns `.None` ONLY when proven collision-free over `[0, dt_max]` or already in contact at `t = 0`.
+priv fn compute_pair_toi(
+    ba: RigidBody2D,
+    va: floki_math.Vec2,
+    wa: f64,
+    bb: RigidBody2D,
+    vb: floki_math.Vec2,
+    wb: f64,
+    dt_max: f64,
+) -> Option<f64> {
+    let r_a = shape_max_radius_about(ba.shape, ba.local_center)
+    let r_b = shape_max_radius_about(bb.shape, bb.local_center)
+    let rot_speed = std.f64.abs(wa) * r_a + std.f64.abs(wb) * r_b
+    let xf_a0 = body_transform_at(ba, va, wa, 0.0)
+    let xf_b0 = body_transform_at(bb, vb, wb, 0.0)
+    let (sep0, n0) = shape_separation_lower_bound(ba.shape, xf_a0, bb.shape, xf_b0)
+    let tol = 1e-4
+    if sep0 <= tol { return .None }
+
+    let t = 0.0
+    let sep = sep0
+    let n = n0
+    let rel_v = v2_sub(vb, va)
+    for _iter in 0u32..64u32 {
+        if sep <= tol { return .Some(t) }
+        let approach = std.f64.max(0.0, -v2_dot(rel_v, n))
+        let max_close = approach + rot_speed
+        if max_close <= 1e-12 { return .None }
+        let dt_step = (sep - 0.5 * tol) / max_close
+        let next_t = t + std.f64.max(dt_step, 1e-9 * dt_max)
+        if next_t >= dt_max { return .None }
+        t = next_t
+        let xfa = body_transform_at(ba, va, wa, t)
+        let xfb = body_transform_at(bb, vb, wb, t)
+        let (s_next, n_next) = shape_separation_lower_bound(ba.shape, xfa, bb.shape, xfb)
+        sep = s_next
+        n = n_next
+    }
+    .Some(t)
+}
+
+priv fn integrate_body_forces(mut b: RigidBody2D, gravity: floki_math.Vec2, h: f64) {
+    if !b.is_dynamic() || b.sleeping { return }
+    let g = v2_scale(gravity, b.gravity_scale)
+    let acc = v2_add(g, v2_scale(b.force, b.inv_mass))
+    b.vel = v2_add(b.vel, v2_scale(acc, h))
+    if !b.fixed_rotation {
+        b.angular_vel += b.torque * b.inv_inertia * h
+    } else {
+        b.angular_vel = 0.0
+    }
+    let lin_damp = 1.0 / (1.0 + h * b.linear_damping)
+    let ang_damp = 1.0 / (1.0 + h * b.angular_damping)
+    b.vel = v2_scale(b.vel, lin_damp)
+    b.angular_vel *= ang_damp
+}
+
+/// Advance the deterministic 2D physics world by `dt` seconds.
+pub fn PhysicsWorld2D.step(mut world: PhysicsWorld2D, dt: f64) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(dt) || dt <= 0.0 {
+        fail .Invalid { field: "physics2d.dt" }
+    }
+
+    let n_bodies = world.bodies.len()
+    for i in 0..n_bodies {
+        sync_body_invariants(mut world.bodies[i])
+    }
+
+    let connected = Set.new<BodyPairKey2D>()
+    for j in world.joints {
+        let (ja, jb) = j.bodies()
+        let lo = if ja < jb { ja } else { jb }
+        let hi = if ja < jb { jb } else { ja }
+        let _ = connected.insert(BodyPairKey2D { a: lo, b: hi })
+    }
+
+    let sub_steps = world.config.sub_steps
+    let h = dt / sub_steps.to_f64()
+
+    for _sub in 0u32..sub_steps {
+        let t_rem = h
+        let micro_count: u32 = 0
+        let max_micro: u32 = 64
+
+        while t_rem > 1e-12 * h && micro_count < max_micro {
+            micro_count += 1
+
+            // 1. Predict candidate velocities over t_rem (read-only) for swept broadphase and TOI.
+            let pred_vel = Vec.with_capacity<floki_math.Vec2>(n_bodies)
+            let pred_ang = Vec.with_capacity<f64>(n_bodies)
+            for i in 0..n_bodies {
+                let b = world.bodies[i]
+                if b.kind == .Static || b.sleeping {
+                    pred_vel.push(v2_zero())
+                    pred_ang.push(0.0)
+                } else if b.is_dynamic() {
+                    let g = v2_scale(world.config.gravity, b.gravity_scale)
+                    let acc = v2_add(g, v2_scale(b.force, b.inv_mass))
+                    let lin_damp = 1.0 / (1.0 + t_rem * b.linear_damping)
+                    let ang_damp = 1.0 / (1.0 + t_rem * b.angular_damping)
+                    let pv = v2_scale(v2_add(b.vel, v2_scale(acc, t_rem)), lin_damp)
+                    let pw = if b.fixed_rotation { 0.0 } else { (b.angular_vel + b.torque * b.inv_inertia * t_rem) * ang_damp }
+                    pred_vel.push(pv)
+                    pred_ang.push(pw)
+                } else {
+                    pred_vel.push(b.vel)
+                    pred_ang.push(if b.fixed_rotation { 0.0 } else { b.angular_vel })
+                }
+            }
+
+            let h_sub = t_rem
+            if micro_count < max_micro {
+                let pred_pairs = broadphase_pairs_with_vel(world, pred_vel, pred_ang, t_rem)
+                for pair in pred_pairs {
+                    let (a, b) = pair
+                    if connected.contains(BodyPairKey2D { a, b }) { continue }
+                    let ba = world.bodies[a]
+                    let bb = world.bodies[b]
+                    if ba.sleeping && bb.sleeping { continue }
+                    let r_a = shape_max_radius_about(ba.shape, ba.local_center)
+                    let r_b = shape_max_radius_about(bb.shape, bb.local_center)
+                    let ang_a = std.f64.abs(pred_ang[a]) * t_rem
+                    let ang_b = std.f64.abs(pred_ang[b]) * t_rem
+                    let arc = ang_a * r_a + ang_b * r_b
+                    let lin_travel = v2_len(v2_sub(pred_vel[b], pred_vel[a])) * t_rem
+                    let fa = shape_min_feature(ba.shape)
+                    let fb = shape_min_feature(bb.shape)
+                    let feat = if fa > 1e-6 && fb > 1e-6 {
+                        std.f64.min(fa, fb)
+                    } else if fa > 1e-6 {
+                        fa
+                    } else if fb > 1e-6 {
+                        fb
+                    } else {
+                        0.01
+                    }
+                    let fast_rot = ang_a > 0.1 || ang_b > 0.1 || arc > 0.25 * feat
+                    let fast_lin = lin_travel > 0.5 * feat
+                    if fast_rot || fast_lin {
+                        if compute_pair_toi(ba, pred_vel[a], pred_ang[a], bb, pred_vel[b], pred_ang[b], h_sub) is .Some(t_hit) {
+                            if t_hit > 1e-5 * h {
+                                h_sub = std.f64.min(h_sub, t_hit)
+                            }
+                        }
+                        if fast_rot {
+                            let (sep0, _) = shape_separation_lower_bound(ba.shape, ba.transform(), bb.shape, bb.transform())
+                            if sep0 <= 0.05 {
+                                let max_r = std.f64.max(r_a, r_b)
+                                let max_dtheta = if max_r > 1e-9 {
+                                    std.f64.clamp(0.5 * feat / max_r, 0.04, 0.15)
+                                } else {
+                                    0.15
+                                }
+                                let total_w = std.f64.abs(pred_ang[a]) + std.f64.abs(pred_ang[b])
+                                if total_w > 1e-9 {
+                                    h_sub = std.f64.min(h_sub, max_dtheta / total_w)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if h_sub > t_rem { h_sub = t_rem }
+
+            // 2. Integrate forces and gravity into currently awake dynamic bodies over h_sub.
+            let was_awake = Vec.with_capacity<bool>(n_bodies)
+            for i in 0..n_bodies {
+                let awake = world.bodies[i].is_dynamic() && !world.bodies[i].sleeping
+                was_awake.push(awake)
+                if awake {
+                    integrate_body_forces(mut world.bodies[i], world.config.gravity, h_sub)
+                }
+            }
+
+            // 3. Per-substep swept broadphase + narrowphase using post-force velocities.
+            let cur_vel = Vec.with_capacity<floki_math.Vec2>(n_bodies)
+            let cur_ang = Vec.with_capacity<f64>(n_bodies)
+            for i in 0..n_bodies {
+                let b = world.bodies[i]
+                if b.kind == .Static || b.sleeping {
+                    cur_vel.push(v2_zero())
+                    cur_ang.push(0.0)
+                } else {
+                    cur_vel.push(b.vel)
+                    cur_ang.push(if b.fixed_rotation { 0.0 } else { b.angular_vel })
+                }
+            }
+            let pairs = broadphase_pairs_with_vel(world, cur_vel, cur_ang, h_sub)
+            let manifolds: Vec<ContactManifold2D> = []
+            for pair in pairs {
+                let (a, b) = pair
+                if connected.contains(BodyPairKey2D { a, b }) { continue }
+                let ba = world.bodies[a]
+                let bb = world.bodies[b]
+                let rel_speed = if ba.sleeping && bb.sleeping {
+                    0.0
+                } else {
+                    v2_len(v2_sub(bb.vel, ba.vel)) +
+                        std.f64.abs(ba.angular_vel) * shape_max_radius_about(ba.shape, ba.local_center) +
+                        std.f64.abs(bb.angular_vel) * shape_max_radius_about(bb.shape, bb.local_center)
+                }
+                let max_spec = world.config.speculative_margin + rel_speed * h_sub
+                let .Some((normal, pts)) = collide_shapes(ba.shape, ba.transform(), bb.shape, bb.transform(), max_spec) else {
+                    continue
+                }
+                if world.config.warm_start {
+                    for pi in 0..pts.len() {
+                        let key = ContactCacheKey2D { body_a: a, body_b: b, feature_id: pts[pi].feature_id }
+                        if world.impulse_cache.lookup(key) is .Some(cached) {
+                            if pts[pi].separation <= 0.001 {
+                                pts[pi].normal_impulse = cached.normal_impulse
+                                pts[pi].tangent_impulse = cached.tangent_impulse
+                            }
+                        }
+                    }
+                }
+                let friction = std.f64.sqrt(ba.friction * bb.friction)
+                let restitution = std.f64.max(ba.restitution, bb.restitution)
+                manifolds.push(ContactManifold2D {
+                    body_a: a,
+                    body_b: b,
+                    normal,
+                    friction,
+                    restitution,
+                    color_id: 0,
+                    points: move pts,
+                })
+            }
+            world.contacts = move manifolds
+
+            // 4. Build islands (waking dynamic islands BEFORE solving closing kinematic contacts
+            //    or active joints) and assign conflict-free graph colors.
+            rebuild_islands_and_colors(mut world, h_sub)
+
+            // Newly woken dynamic bodies also integrate forces/gravity for this same micro-step.
+            for i in 0..n_bodies {
+                if !was_awake[i] && world.bodies[i].is_dynamic() && !world.bodies[i].sleeping {
+                    integrate_body_forces(mut world.bodies[i], world.config.gravity, h_sub)
+                }
+            }
+
+            let contact_soft = Softness2D.new(world.config.contact_hertz, world.config.contact_zeta, h_sub)
+            let batch_count = world.color_batches.len()
+
+            // 5a. Prepare effective masses and initial relative velocities.
+            prepare_contacts_for_substep(mut world)
+
+            // 5b. Warm-start constraints by graph color, OR zero ALL accumulators when disabled.
+            if world.config.warm_start {
+                for bi in 0..batch_count {
+                    let c_ids = world.color_batches[bi].contact_indices.clone()
+                    for ci in c_ids { warm_start_contact(mut world, ci) }
+                    let j_ids = world.color_batches[bi].joint_indices.clone()
+                    for ji in j_ids { warm_start_joint(mut world, ji, h_sub) }
+                }
+            } else {
+                for ci in 0..world.contacts.len() {
+                    for pi in 0..world.contacts[ci].points.len() {
+                        world.contacts[ci].points[pi].normal_impulse = 0.0
+                        world.contacts[ci].points[pi].tangent_impulse = 0.0
+                    }
+                }
+                for ji in 0..world.joints.len() {
+                    let jcopy = world.joints[ji].clone()
+                    zero_joint_impulses(mut jcopy)
+                    world.joints[ji] = jcopy
+                }
+            }
+
+            // 5c. Soft Step velocity iterations (color by color).
+            for _iter in 0u32..world.config.velocity_iterations {
+                for bi in 0..batch_count {
+                    let j_ids = world.color_batches[bi].joint_indices.clone()
+                    for ji in j_ids { solve_joint_velocity(mut world, ji, h_sub, true) }
+                    let c_ids = world.color_batches[bi].contact_indices.clone()
+                    for ci in c_ids { solve_contact_velocity(mut world, ci, h_sub, contact_soft, true) }
+                }
+            }
+
+            // 5d. Integrate world center of mass & orientation (enforcing rotation lock),
+            //     reconstruct local-origin pose, and update contact separations from exact
+            //     finite rotation differences.
+            let prev_xf = Vec.with_capacity<Transform2D>(n_bodies)
+            for i in 0..n_bodies {
+                prev_xf.push(world.bodies[i].transform())
+                if world.bodies[i].kind == .Static || world.bodies[i].sleeping { continue }
+                world.bodies[i].world_center = v2_add(world.bodies[i].world_center, v2_scale(world.bodies[i].vel, h_sub))
+                if !world.bodies[i].fixed_rotation {
+                    world.bodies[i].angle += world.bodies[i].angular_vel * h_sub
+                } else {
+                    world.bodies[i].angular_vel = 0.0
+                }
+                let rot_new = Rot2.from_angle(world.bodies[i].angle)
+                world.bodies[i].pos = v2_sub(world.bodies[i].world_center, rot_new.rotate(world.bodies[i].local_center))
+            }
+
+            for ci in 0..world.contacts.len() {
+                let a = world.contacts[ci].body_a
+                let b = world.contacts[ci].body_b
+                let n = world.contacts[ci].normal
+                let curr_xf_a = world.bodies[a].transform()
+                let curr_xf_b = world.bodies[b].transform()
+                for pi in 0..world.contacts[ci].points.len() {
+                    let la = world.contacts[ci].points[pi].local_anchor_a
+                    let lb = world.contacts[ci].points[pi].local_anchor_b
+                    let move_a = v2_sub(curr_xf_a.apply_point(la), prev_xf[a].apply_point(la))
+                    let move_b = v2_sub(curr_xf_b.apply_point(lb), prev_xf[b].apply_point(lb))
+                    let dsep = v2_dot(v2_sub(move_b, move_a), n)
+                    world.contacts[ci].points[pi].separation += dsep
+                }
+            }
+
+            // 5e. Post-position velocity relaxation pass (eliminates soft-bias bounce).
+            let rigid_soft = Softness2D.rigid()
+            for _iter in 0u32..world.config.relax_iterations {
+                for bi in 0..batch_count {
+                    let j_ids = world.color_batches[bi].joint_indices.clone()
+                    for ji in j_ids { solve_joint_velocity(mut world, ji, h_sub, false) }
+                    let c_ids = world.color_batches[bi].contact_indices.clone()
+                    for ci in c_ids { solve_contact_velocity(mut world, ci, h_sub, rigid_soft, false) }
+                }
+            }
+
+            // 5f. Restitution pass for verified impacts above threshold.
+            for ci in 0..world.contacts.len() {
+                apply_contact_restitution(mut world, ci)
+            }
+
+            // 5g. Refresh contact impulse cache after each micro-step.
+            let next_cache = Map.new<ContactCacheKey2D, CachedImpulse2D>()
+            for c in world.contacts {
+                for cp in c.points {
+                    let key = ContactCacheKey2D { body_a: c.body_a, body_b: c.body_b, feature_id: cp.feature_id }
+                    next_cache.insert(key, CachedImpulse2D {
+                        normal_impulse: cp.normal_impulse,
+                        tangent_impulse: cp.tangent_impulse,
+                    })
+                }
+            }
+            world.impulse_cache = move next_cache
+
+            t_rem -= h_sub
+        }
+    }
+
+    // 6. Clear external forces after step completes.
+    for i in 0..n_bodies {
+        world.bodies[i].force = v2_zero()
+        world.bodies[i].torque = 0.0
+    }
+
+    // 5. Island sleep update.
+    if world.config.enable_sleep {
+        let lin_tol_sq = world.config.linear_sleep_tolerance * world.config.linear_sleep_tolerance
+        let ang_tol = world.config.angular_sleep_tolerance
+        for isl_idx in 0..world.islands.len() {
+            let min_sleep_time: f64 = 1e30
+            for bid in world.islands[isl_idx].body_ids {
+                if v2_len_sq(world.bodies[bid].vel) > lin_tol_sq ||
+                    std.f64.abs(world.bodies[bid].angular_vel) > ang_tol {
+                    world.bodies[bid].sleep_time = 0.0
+                    world.bodies[bid].sleeping = false
+                    min_sleep_time = 0.0
+                } else {
+                    world.bodies[bid].sleep_time += dt
+                    if world.bodies[bid].sleep_time < min_sleep_time {
+                        min_sleep_time = world.bodies[bid].sleep_time
+                    }
+                }
+            }
+            if min_sleep_time >= world.config.time_to_sleep_s {
+                world.islands[isl_idx].sleeping = true
+                for bid in world.islands[isl_idx].body_ids {
+                    world.bodies[bid].sleeping = true
+                    world.bodies[bid].vel = v2_zero()
+                    world.bodies[bid].angular_vel = 0.0
+                }
+            }
+        }
+    }
+
+    world.tick += 1
+}
