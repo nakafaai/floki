@@ -1,5 +1,7 @@
 # ADR 0001: Coupled Pure Blood Cinema Architecture
 
+**Status:** Implemented (all four phases shipped from the `f0e66b1` baseline). Extended by [ADR 0002](0002-unified-game-cinema-companion.md) through [ADR 0008](0008-film-runtime-show-boundary.md); for the live 49-package, 6-layer workspace topology and capability matrix, see [ARCHITECTURE.md](../../ARCHITECTURE.md).
+
 Floki will evolve from its 15-package `f0e66b1` baseline (which retains a 101-file `pkg/physics` monolith and 12 native C/Objective-C/shader boundary files) into a decoupled, four-phase, 100% Pure Blood, GPU-first cinema simulation and rendering architecture built around a shared 240 Hz multi-physics bus (`pkg/sim_core`) and a content-addressed `.ftake` simulation container (`pkg/cache`). We make this architectural cut now because solver boundaries, binary container formats, and cross-repository `package.lock` contracts are expensive to change after downstream production scenes depend on them.
 
 ## Context: Live Baseline at `f0e66b1`
@@ -10,7 +12,7 @@ The verified repository state on `origin/main` at commit `f0e66b1` (Blood `0.0.2
 | --- | --- | --- |
 | Workspace packages | 15 strict DAG members | [workspace.blood](../../workspace.blood), [dag.blood](../../pkg/cli/dag.blood) |
 | Zero-capability libraries (`caps: []`) | 13 of 15 packages | [dag_manifest.blood](../../pkg/cli/dag_manifest.blood) |
-| Host entry packages (`Fs`, `Stdio`, `Env`) | 2 (`pkg/cli`, `pkg/desktop`) | [dag_manifest.blood](../../pkg/cli/dag_manifest.blood) |
+| Host entry packages (`Fs`, `Stdio`, `Env`) | 2 (`pkg/cli`, `pkg/desktop`; `pkg/desktop` since retired in favor of `pkg/host` and `pkg/player`) | [dag_manifest.blood](../../pkg/cli/dag_manifest.blood) |
 | External locked dependencies | 4 (`abi`, `timeline`, `color`, test-only `verify`) | [package.lock](../../package.lock) |
 | Total `.blood` source files | 1,293 | `git ls-tree -r --full-tree HEAD` |
 | Monolithic `pkg/physics` `.blood` files | 101 | [pkg/physics](../../pkg/physics/README.md) |
@@ -25,7 +27,7 @@ Three structural pressures motivate a clean four-phase decomposition:
 
 ## Decision: Permanent Four-Phase Pure Blood Cinema Architecture
 
-Floki adopts a strict four-phase roadmap that preserves the single deterministic timeline (240 Hz simulation clock, exact rational frame rates, 48 kHz stereo audio) and keeps host I/O confined to `pkg/cli` and `pkg/desktop`.
+Floki adopts a strict four-phase roadmap that preserves the single deterministic timeline (240 Hz simulation clock, exact rational frame rates, 48 kHz stereo audio) and kept host I/O confined to `pkg/cli` and `pkg/desktop` (`pkg/desktop` was subsequently retired in favor of the Layer 5 hosts in [ARCHITECTURE.md](../../ARCHITECTURE.md)).
 
 ### Phase 1: Pure Blood Core Completion and Agent/Director DX (Shipped: Agent DX + 100% Pure Blood Source Boundary)
 
@@ -72,7 +74,7 @@ Floki adopts a strict four-phase roadmap that preserves the single deterministic
 | Phase 1 (Boundary) | Retire 12 native adapter/shader boundary files (`only_blood_sources: true`) | Shipped (0 native files) | 107/107 parity verified (Vulkan 41, D3D12 33, Metal 33); `audit-source` enforces `only_blood_sources: true` |
 | Phase 2 | `pkg/sim_core` (240 Hz bus, IPC barrier, CouplingLedger) and `pkg/cache` (`.ftake` BLAKE3 container) | Shipped (PR #81) | `caps: []`, full CPU torture suite + offline shader builds |
 | Phase 3 | `pkg/deformable` (Barrier-IPC cloth/tearing, Tet FEM, Cosserat hair) and `pkg/rigid` (islands, joints, fracture, debris) | Shipped (PRs #82, #83) | `caps: []`, full CPU torture suites + offline shader builds |
-| Phase 4 | `pkg/continuum` (sparse APIC/FLIP, MLS-MPM, Pyro) + `pkg/graph` (zero-copy BLAS/TLAS refit, 10M-instance LOD) | Shipped | `caps: []`, 20 workspace members, 26 grants, 12 native files, full CPU torture suites + offline C11/HLSL builds |
+| Phase 4 | `pkg/continuum` (sparse APIC/FLIP, MLS-MPM, Pyro) + `pkg/graph` (zero-copy BLAS/TLAS refit, 10M-instance LOD) | Shipped | `caps: []`, 20 workspace members, 26 source-audit pins, 0 native files (`only_blood_sources: true`), full CPU torture suites + offline C11/HLSL builds |
 
 ## Architecture Diagrams: Before vs After
 
@@ -153,7 +155,7 @@ flowchart TD
 
   subgraph hosts["Host Edge and Downstream Consumers"]
     t_cli["cli: commands, floki help, JSON fix hints, stdio MCP, farm sharding"]
-    t_desk["desktop: interactive player"]
+    t_desk["desktop: interactive player (retired; replaced by host/player)"]
     t_neneksukahati["nakafaai/neneksukahati (external via package.lock)"]
   end
 

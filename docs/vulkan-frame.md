@@ -151,7 +151,25 @@ floki vk-frame inputs barriers barriers.vfi
 floki vk-frame decode barriers barriers.vfi reference-raw decoded
 ```
 
-The [file writer](../pkg/cli/vk/frame/output.blood) preserves the actual little-endian v1 arguments before any host normalization. The four-byte signature is ASCII `VFI1`. Each subsequent record starts with four u32 words giving the record length including this header, method (0 default, 1 scene, 2 lit), object count and explicit lamp count. Then come the 32-byte packet and all 32-byte objects. Methods 1 and 2 add one 176-byte camera and one 96-byte surface per object. Method 2 also appends its 48-byte lamps. No padding or trailing data is permitted. Frame order is file order. The [case manifest](vulkan-frame-cases.md) lists the expected digests.
+The [file writer](../pkg/cli/vk/frame/output.blood) preserves the actual little-endian v1 arguments before any host normalization. The four-byte signature is ASCII `VFI1`. Each subsequent record starts with four u32 words giving the record length including this header, method (0 default, 1 scene, 2 lit), object count and explicit lamp count. Then come the 32-byte packet and all 32-byte objects. Methods 1 and 2 add one 176-byte camera and one 96-byte surface per object. Method 2 also appends its 48-byte lamps. No padding or trailing data is permitted. Frame order is file order.
+
+The following `.vfi` digests bind all 85 calibration frame inputs across the 13 profiles (preserving `NAME SPACE SHA256 LF` in row order produces ASCII index SHA-256 `b24e793a6549e312a863f79d0e136a70494feefe54aac13a7af3552d9fb66e15`):
+
+| Profile | Frames | Bytes | SHA-256 |
+| --- | ---: | ---: | --- |
+| `submits` | 5 | 1252 | `bd0a6ca445be8dca5e469b75bbc02491568d2c7ea3f4e3280cfcf015354fdf28` |
+| `barriers` | 3 | 1012 | `f4b2fd433c067243f470bef64af9d8e3e2bb69eadc349b2326cf85c888400a4f` |
+| `shadow` | 6 | 2756 | `40e3e6a4a61dd5d348f534541b93c36ec3553296759da0f9872e7924d1de524e` |
+| `glass` | 9 | 4324 | `2f5543010a26c86029f6c5e07645bef8ee212256d36ab224501d049fb1eb9adc` |
+| `motion` | 6 | 3140 | `b942d3d3aa2ef08f2754255e6223c2dbebe0cd6e7c6c6ab0250bbf36125162d6` |
+| `ambient` | 8 | 3332 | `6d97291797c97c2a7d830af990b7da08ac955212d6186893cd0a1a5a4fbcc175` |
+| `ink` | 8 | 3844 | `7f4847328fc2ba1709010d968d1a3250d0f7e67d0ff8dcc67d89cbc59ef25248` |
+| `clock` | 4 | 1412 | `fad3c09f2fc040c6bddfc464a2d3cd81c68ce532128d4676e30dcd36d3014a22` |
+| `meshes` | 17 | 6516 | `2fa27b65254008563613d3b1e3c7afc7ba216fdc5ead3ebc6fa56b0fa0895f33` |
+| `falloff` | 6 | 2404 | `6d4d57d7cfe4dbff57a4c46c80f406d79333488a7b030a9dec768299db12e159` |
+| `capacity` | 7 | 16779172 | `2d28a187cabacb8d9d248b5976968e57d2002fbe82750039d70e374a7f9d4fb2` |
+| `wide` | 3 | 1444 | `f9b04beb8741459d62d8ed90d12c6c77e8d1913df451068adf50ec7e91c62448` |
+| `portrait` | 3 | 1444 | `eab4c35d99545448a12877d7e11b1258a9cb2f053f344b6c569c5dd4c925ceab` |
 
 ### Run a device calibration
 
@@ -173,7 +191,7 @@ floki vk-frame stream barriers barriers.vfi shaders stream-result --enable-hardw
 
 The stream records the initial heap, then the pending and completed states and all seven allocations for each frame. It finishes, validates and writes each image before submitting the next. The `capacity` profile exercises repeated changes between 32,768 and one object. Compare the allocated bytes after the first and last large frames on the same renderer.
 
-All output paths reopen each PNG and compare the decoded pixels with every input byte. `decode` consumes raw captures and writes `decoded.json`. `render` and `stream` write `report.json` only after completion and teardown. A failed stream can leave partial image files. Reject any nonzero exit status or missing report. Check raw pixels and centre records against the independent reference, then use a second decoder as described in the manifest.
+All output paths reopen each PNG and compare the decoded pixels with every input byte. `decode` consumes raw captures and writes `decoded.json`. `render` and `stream` write `report.json` only after completion and teardown. A failed stream can leave partial image files. Reject any nonzero exit status or missing report. Check raw pixels and centre records against the independent reference, then verify decoded RGBA bytes with an independent decoder.
 
 ## Compare two saved captures offline
 
@@ -191,4 +209,5 @@ The [comparison](../pkg/cli/vk/frame/compare.blood) regenerates the input record
 
 ## Archived comparison protocol (pre-retirement parity sign-off)
 
-The [versioned Vulkan case manifest](vulkan-frame-cases.md) archives the pre-retirement 41-case Vulkan comparison specification (original DLL reference, strict compiler controls, fixed inputs, independent image decode and normalization rules; manifest SHA-256 `a885ffe38e1d41ddef98ba34e4b6dd9e50fe88d52d13bdb90cd4ad6815a71a87`). All 41 Vulkan cases (part of the 107-case Vulkan/D3D12/Metal matrix) completed parity verification before retiring the 12 historical native files; active `main` trees ship with `only_blood_sources: true` and `native_source_files: []`.
+The historical 41-case Vulkan C parity specification (part of the 107-case Vulkan/D3D12/Metal matrix) completed sign-off on Blood `0.0.25` prior to retiring all 12 native boundary files and is preserved in Git history at commit `82871d10bdce25ee7d111f458472677a7d85aed0`.
+Active `main` trees ship with `only_blood_sources: true` and `native_source_files: []` (see [source-boundary.md](source-boundary.md)).
