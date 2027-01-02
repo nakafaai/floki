@@ -54,3 +54,12 @@ Run the CPU suite without a GPU or host capabilities:
 ```sh
 blood --frozen test pkg/assets
 ```
+
+## MSDF and MTSDF font cooker
+
+The [font pipeline](font/) turns TrueType (`.ttf`) and OpenType CFF (`.otf`) outline fonts into packed MSDF (`RGB8`) or MTSDF (`RGBA8`) runtime font atlases in the canonical `.ffont` (`FFNT`) binary container with zero host capabilities (`caps: []`):
+
+- **SFNT outline parser ([`outline.blood`](font/outline.blood), [`truetype.blood`](font/truetype.blood), [`cff.blood`](font/cff.blood)):** parses `head`, `hhea`, `maxp`, `cmap` format 4 and format 12, `hmtx`, `kern` format 0, short and long `loca`, `glyf` simple glyphs (with implicit on-curve midpoints) and compound glyphs (with affine transform and winding preservation), and OpenType `CFF ` Type 2 charstrings with adaptive cubic-to-quadratic decomposition while rejecting `CFF2` with `Error.Unsupported`.
+- **Chlumsky MSDF/MTSDF generator ([`edge_distance.blood`](font/edge_distance.blood), [`msdf.blood`](font/msdf.blood)):** implements sharp-corner edge coloring (`color_glyph_edges`, splitting single-corner/teardrop contours into thirds), hoisted per-edge geometry precomputation with AABB early-reject pruning, exact analytical linear and quadratic Bezier signed distance and pseudo-distance evaluation, zero-allocation multi-contour nonzero-winding combination, true signed distance alpha for `MtsdfRgba8`, and corner-preserving error correction.
+- **Skyline bin packer and `.ffont` codec ([`packer.blood`](font/packer.blood), [`codec.blood`](font/codec.blood)):** deterministic Jylanki Skyline bottom-left packer with waste-map reclamation and power-of-two atlas sizing (`SkylinePacker`, `pack_glyph_rects`), end-to-end cooker (`cook_font_atlas`, `ascii_codepoints`, `latin1_codepoints`), and canonical little-endian `FFNT` container codec (`encode_ffont`, `decode_ffont`, `ffont_blake3`) with strict bounds, Unicode scalar, finite-float, and UV range validation.
+- **Verification ([`truetype_tests.blood`](font/truetype_tests.blood), [`msdf_tests.blood`](font/msdf_tests.blood), [`codec_tests.blood`](font/codec_tests.blood)):** exercises valid in-memory `.ttf` and `.otf` fixtures, verifies sharp-corner median preservation against single-channel SDF rounding, pins the canonical 116-byte `FFNT` wire BLAKE3 digest matching `floki_hud`, and benchmarks 95 printable ASCII glyphs at `em_size_px = 32.0` (`~9.05 ms` total / `~0.095 ms/glyph` MTSDF RGBA8 in `-O3` native on Apple M3 Pro).

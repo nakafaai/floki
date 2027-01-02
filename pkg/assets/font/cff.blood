@@ -1,0 +1,549 @@
+/// OpenType CFF (Compact Font Format) Type 2 charstring outline parser.
+///
+/// Decodes CFF v1 `Name`, `Top DICT`, `Global Subr`, `Private`, `Local Subr`, and
+/// `CharStrings` INDEX tables into canonical Y-up CCW-outer `OutlineContour` lists
+/// via cubic-to-quadratic decomposition. Rejects unsupported CFF2 tables explicitly.
+namespace floki_assets
+
+priv const CFF_MAX_SUBR_DEPTH: u32 = 10
+priv const CFF_MAX_STACK: u64 = 64
+
+priv struct CffIndex {
+    priv offsets: Vec<u64>
+    priv data_start: u64
+    priv end_pos: u64
+}
+
+priv fn cff_read_offset(bytes: [u8], pos: u64, off_size: u8) -> u64 fails { Error } {
+    let n = off_size.to_u64()
+    if n < 1 || n > 4 || pos + n > bytes.len() {
+        fail .Truncated { field: "cff.index.offset" }
+    }
+    let val = 0u64
+    for i in 0u64..n {
+        val = (val << 8u64) | bytes[pos + i].to_u64()
+    }
+    val
+}
+
+priv fn cff_parse_index(bytes: [u8], start: u64) -> CffIndex fails { Error } {
+    if start + 2 > bytes.len() { fail .Truncated { field: "cff.index.count" } }
+    let count = ((bytes[start].to_u64() << 8u64) | bytes[start + 1].to_u64())
+    if count == 0 {
+        return CffIndex { offsets: [], data_start: start + 2, end_pos: start + 2 }
+    }
+    if start + 3 > bytes.len() { fail .Truncated { field: "cff.index.off_size" } }
+    let off_size = bytes[start + 2]
+    if off_size < 1 || off_size > 4 { fail .CorruptStream { detail: "cff.index.off_size" } }
+    let off_bytes = (count + 1) * off_size.to_u64()
+    let off_table_start = start + 3
+    if off_table_start + off_bytes > bytes.len() {
+        fail .Truncated { field: "cff.index.offsets" }
+    }
+    let data_start = off_table_start + off_bytes
+    let offsets = Vec.with_capacity<u64>(count + 1)
+    let prev = 0u64
+    for i in 0u64..(count + 1) {
+        let raw = cff_read_offset(bytes, off_table_start + i * off_size.to_u64(), off_size)?
+        if raw < 1 || raw < prev { fail .CorruptStream { detail: "cff.index.monotonic" } }
+        let rel = raw - 1
+        if data_start + rel > bytes.len() { fail .Truncated { field: "cff.index.data" } }
+        offsets.push(rel)
+        prev = raw
+    }
+    let end_pos = data_start + offsets[count]
+    CffIndex { offsets: move offsets, data_start, end_pos }
+}
+
+priv fn cff_index_count(idx: CffIndex) -> u64 {
+    if idx.offsets.len() <= 1 { 0 } else { idx.offsets.len() - 1 }
+}
+
+priv fn cff_index_slice(bytes: [u8], idx: CffIndex, item: u64) -> (u64, u64) fails { Error } {
+    let n = cff_index_count(idx)
+    if item >= n { fail .CorruptStream { detail: "cff.index.bounds" } }
+    let s = idx.data_start + idx.offsets[item]
+    let e = idx.data_start + idx.offsets[item + 1]
+    if e > bytes.len() || s > e { fail .Truncated { field: "cff.index.item" } }
+    (s, e)
+}
+
+@derive(Copy)
+priv struct CffTopDict {
+    priv charstrings_offset: Option<u64> = .None
+    priv private_size: u64 = 0
+    priv private_offset: Option<u64> = .None
+}
+
+priv fn cff_skip_real(bytes: [u8], mut pos: u64) -> () fails { Error } {
+    while pos < bytes.len() {
+        let b = bytes[pos]
+        pos += 1
+        if (b >> 4u8) == 0x0f || (b & 0x0fu8) == 0x0f { return }
+    }
+    fail .Truncated { field: "cff.dict.real" }
+}
+
+priv fn cff_decode_dict_int(bytes: [u8], b0: u8, mut pos: u64) -> i64 fails { Error } {
+    if b0 >= 32 && b0 <= 246 {
+        return b0.to_i64() - 139
+    }
+    if b0 >= 247 && b0 <= 250 {
+        if pos >= bytes.len() { fail .Truncated { field: "cff.dict.int" } }
+        let b1 = bytes[pos].to_i64()
+        pos += 1
+        return (b0.to_i64() - 247) * 256 + b1 + 108
+    }
+    if b0 >= 251 && b0 <= 254 {
+        if pos >= bytes.len() { fail .Truncated { field: "cff.dict.int" } }
+        let b1 = bytes[pos].to_i64()
+        pos += 1
+        return -(b0.to_i64() - 251) * 256 - b1 - 108
+    }
+    if b0 == 28 {
+        if pos + 2 > bytes.len() { fail .Truncated { field: "cff.dict.i16" } }
+        let raw = ((bytes[pos].to_i64() << 8i64) | bytes[pos + 1].to_i64())
+        pos += 2
+        return if raw >= 32768 { raw - 65536 } else { raw }
+    }
+    if b0 == 29 {
+        if pos + 4 > bytes.len() { fail .Truncated { field: "cff.dict.i32" } }
+        let raw = (bytes[pos].to_i64() << 24i64) |
+            (bytes[pos + 1].to_i64() << 16i64) |
+            (bytes[pos + 2].to_i64() << 8i64) |
+            bytes[pos + 3].to_i64()
+        pos += 4
+        return if raw >= 2147483648 { raw - 4294967296 } else { raw }
+    }
+    fail .CorruptStream { detail: "cff.dict.operand" }
+}
+
+priv fn cff_parse_top_dict(bytes: [u8]) -> CffTopDict fails { Error } {
+    let out = CffTopDict {}
+    let stack = Vec.new<i64>()
+    let pos = 0u64
+    while pos < bytes.len() {
+        let b0 = bytes[pos]
+        pos += 1
+        if b0 == 30 {
+            cff_skip_real(bytes, mut pos)?
+            stack.push(0)
+        } else if b0 >= 28 {
+            let v = cff_decode_dict_int(bytes, b0, mut pos)?
+            stack.push(v)
+        } else if b0 == 12 {
+            if pos >= bytes.len() { fail .Truncated { field: "cff.dict.esc_op" } }
+            let _op2 = bytes[pos]
+            pos += 1
+            stack.clear()
+        } else {
+            if b0 == 17 && !stack.is_empty() {
+                let off = stack[stack.len() - 1]
+                if off < 0 { fail .CorruptStream { detail: "cff.charstrings_offset" } }
+                out.charstrings_offset = .Some(off.to_u64())
+            } else if b0 == 18 && stack.len() >= 2 {
+                let sz = stack[stack.len() - 2]
+                let off = stack[stack.len() - 1]
+                if sz < 0 || off < 0 { fail .CorruptStream { detail: "cff.private_offset" } }
+                out.private_size = sz.to_u64()
+                out.private_offset = .Some(off.to_u64())
+            }
+            stack.clear()
+        }
+    }
+    out
+}
+
+priv fn cff_parse_private_subrs_offset(bytes: [u8]) -> Option<u64> fails { Error } {
+    let stack = Vec.new<i64>()
+    let pos = 0u64
+    while pos < bytes.len() {
+        let b0 = bytes[pos]
+        pos += 1
+        if b0 == 30 {
+            cff_skip_real(bytes, mut pos)?
+            stack.push(0)
+        } else if b0 >= 28 {
+            let v = cff_decode_dict_int(bytes, b0, mut pos)?
+            stack.push(v)
+        } else if b0 == 12 {
+            if pos >= bytes.len() { fail .Truncated { field: "cff.priv.esc_op" } }
+            pos += 1
+            stack.clear()
+        } else {
+            if b0 == 19 && !stack.is_empty() {
+                let rel = stack[stack.len() - 1]
+                if rel < 0 { fail .CorruptStream { detail: "cff.local_subrs" } }
+                return .Some(rel.to_u64())
+            }
+            stack.clear()
+        }
+    }
+    .None
+}
+
+priv struct CffPathState {
+    priv cur: Point2
+    priv start: Point2
+    priv open: bool = false
+    priv edges: Vec<OutlineEdge> = []
+    priv contours: Vec<OutlineContour> = []
+    priv stack: Vec<f64> = []
+    priv stem_count: u64 = 0
+    priv has_width: bool = false
+    priv done: bool = false
+}
+
+priv fn cff_close_contour(mut st: CffPathState) -> () {
+    if !st.open { return }
+    if st.cur.sub(st.start).length_sq() > 1.0e-12 {
+        st.edges.push(OutlineEdge.line(st.cur, st.start))
+    }
+    if !st.edges.is_empty() {
+        let closed = std.mem.take(mut st.edges)
+        st.contours.push(OutlineContour { edges: move closed })
+    }
+    st.open = false
+}
+
+priv fn cff_move_to(mut st: CffPathState, dx: f64, dy: f64) -> () {
+    cff_close_contour(mut st)
+    st.cur = Point2 { x: st.cur.x + dx, y: st.cur.y + dy }
+    st.start = st.cur
+    st.open = true
+}
+
+priv fn cff_line_to(mut st: CffPathState, dx: f64, dy: f64) -> () {
+    let next = Point2 { x: st.cur.x + dx, y: st.cur.y + dy }
+    if next.sub(st.cur).length_sq() > 1.0e-12 {
+        st.edges.push(OutlineEdge.line(st.cur, next))
+    }
+    st.cur = next
+}
+
+priv fn cff_curve_to(
+    mut st: CffPathState,
+    dx1: f64, dy1: f64,
+    dx2: f64, dy2: f64,
+    dx3: f64, dy3: f64,
+    tol: f64,
+) -> () {
+    let c1 = Point2 { x: st.cur.x + dx1, y: st.cur.y + dy1 }
+    let c2 = Point2 { x: c1.x + dx2, y: c1.y + dy2 }
+    let p3 = Point2 { x: c2.x + dx3, y: c2.y + dy3 }
+    decompose_cubic_to_quadratics(st.cur, c1, c2, p3, tol, mut st.edges)
+    st.cur = p3
+}
+
+priv fn cff_subr_bias(count: u64) -> i64 {
+    if count < 1240 {
+        107
+    } else if count < 33900 {
+        1131
+    } else {
+        32768
+    }
+}
+
+priv fn cff_exec_charstring(
+    cff: [u8],
+    cs_start: u64,
+    cs_end: u64,
+    gsubrs: CffIndex,
+    lsubrs: CffIndex,
+    tol: f64,
+    depth: u32,
+    mut st: CffPathState,
+) -> () fails { Error } {
+    if depth > CFF_MAX_SUBR_DEPTH {
+        fail .CorruptStream { detail: "cff.subr_depth" }
+    }
+    let pos = cs_start
+    while pos < cs_end && !st.done {
+        let b0 = cff[pos]
+        pos += 1
+        if b0 >= 32 {
+            let val: f64 = if b0 <= 246 {
+                (b0.to_i64() - 139).to_f64()
+            } else if b0 <= 250 {
+                if pos >= cs_end { fail .Truncated { field: "cff.cs.num" } }
+                let b1 = cff[pos].to_i64()
+                pos += 1
+                ((b0.to_i64() - 247) * 256 + b1 + 108).to_f64()
+            } else if b0 <= 254 {
+                if pos >= cs_end { fail .Truncated { field: "cff.cs.num" } }
+                let b1 = cff[pos].to_i64()
+                pos += 1
+                (-(b0.to_i64() - 251) * 256 - b1 - 108).to_f64()
+            } else {
+                // 16.16 fixed-point number (b0 == 255).
+                if pos + 4 > cs_end { fail .Truncated { field: "cff.cs.fixed" } }
+                let raw = (cff[pos].to_i64() << 24i64) |
+                    (cff[pos + 1].to_i64() << 16i64) |
+                    (cff[pos + 2].to_i64() << 8i64) |
+                    cff[pos + 3].to_i64()
+                pos += 4
+                let signed = if raw >= 2147483648 { raw - 4294967296 } else { raw }
+                signed.to_f64() / 65536.0
+            }
+            if st.stack.len() >= CFF_MAX_STACK { fail .CorruptStream { detail: "cff.cs.stack" } }
+            st.stack.push(val)
+            continue
+        }
+        if b0 == 28 {
+            if pos + 2 > cs_end { fail .Truncated { field: "cff.cs.i16" } }
+            let raw = (cff[pos].to_i64() << 8i64) | cff[pos + 1].to_i64()
+            pos += 2
+            let signed = if raw >= 32768 { raw - 65536 } else { raw }
+            if st.stack.len() >= CFF_MAX_STACK { fail .CorruptStream { detail: "cff.cs.stack" } }
+            st.stack.push(signed.to_f64())
+            continue
+        }
+        if b0 == 12 {
+            if pos >= cs_end { fail .Truncated { field: "cff.cs.esc" } }
+            let _esc = cff[pos]
+            pos += 1
+            st.stack.clear()
+            continue
+        }
+        let n = st.stack.len()
+        if b0 == 1 || b0 == 3 || b0 == 18 || b0 == 23 {
+            // hstem, vstem, hstemhm, vstemhm
+            if !st.has_width && (n & 1u64) == 1 { st.has_width = true }
+            st.stem_count += n / 2
+            st.stack.clear()
+        } else if b0 == 19 || b0 == 20 {
+            // hintmask, cntrmask
+            if !st.has_width && (n & 1u64) == 1 { st.has_width = true }
+            st.stem_count += n / 2
+            st.stack.clear()
+            let mask_bytes = (st.stem_count + 7) / 8
+            if pos + mask_bytes > cs_end { fail .Truncated { field: "cff.cs.hintmask" } }
+            pos += mask_bytes
+        } else if b0 == 21 {
+            // rmoveto
+            let base = if !st.has_width && n > 2 {
+                st.has_width = true
+                1u64
+            } else {
+                0u64
+            }
+            if n < base + 2 { fail .CorruptStream { detail: "cff.rmoveto" } }
+            cff_move_to(mut st, st.stack[base], st.stack[base + 1])
+            st.stack.clear()
+        } else if b0 == 22 {
+            // hmoveto
+            let base = if !st.has_width && n > 1 {
+                st.has_width = true
+                1u64
+            } else {
+                0u64
+            }
+            if n < base + 1 { fail .CorruptStream { detail: "cff.hmoveto" } }
+            cff_move_to(mut st, st.stack[base], 0.0)
+            st.stack.clear()
+        } else if b0 == 4 {
+            // vmoveto
+            let base = if !st.has_width && n > 1 {
+                st.has_width = true
+                1u64
+            } else {
+                0u64
+            }
+            if n < base + 1 { fail .CorruptStream { detail: "cff.vmoveto" } }
+            cff_move_to(mut st, 0.0, st.stack[base])
+            st.stack.clear()
+        } else if b0 == 5 {
+            // rlineto
+            let i = 0u64
+            while i + 1 < n {
+                cff_line_to(mut st, st.stack[i], st.stack[i + 1])
+                i += 2
+            }
+            st.stack.clear()
+        } else if b0 == 6 || b0 == 7 {
+            // hlineto (6) / vlineto (7)
+            let horiz = b0 == 6
+            for i in 0u64..n {
+                if horiz {
+                    cff_line_to(mut st, st.stack[i], 0.0)
+                } else {
+                    cff_line_to(mut st, 0.0, st.stack[i])
+                }
+                horiz = !horiz
+            }
+            st.stack.clear()
+        } else if b0 == 8 {
+            // rrcurveto
+            let i = 0u64
+            while i + 5 < n {
+                cff_curve_to(
+                    mut st,
+                    st.stack[i], st.stack[i + 1],
+                    st.stack[i + 2], st.stack[i + 3],
+                    st.stack[i + 4], st.stack[i + 5],
+                    tol,
+                )
+                i += 6
+            }
+            st.stack.clear()
+        } else if b0 == 24 {
+            // rcurveline
+            let i = 0u64
+            while i + 7 < n {
+                cff_curve_to(
+                    mut st,
+                    st.stack[i], st.stack[i + 1],
+                    st.stack[i + 2], st.stack[i + 3],
+                    st.stack[i + 4], st.stack[i + 5],
+                    tol,
+                )
+                i += 6
+            }
+            if i + 1 < n { cff_line_to(mut st, st.stack[i], st.stack[i + 1]) }
+            st.stack.clear()
+        } else if b0 == 25 {
+            // rlinecurve
+            let i = 0u64
+            while i + 7 < n {
+                cff_line_to(mut st, st.stack[i], st.stack[i + 1])
+                i += 2
+            }
+            if i + 5 < n {
+                cff_curve_to(
+                    mut st,
+                    st.stack[i], st.stack[i + 1],
+                    st.stack[i + 2], st.stack[i + 3],
+                    st.stack[i + 4], st.stack[i + 5],
+                    tol,
+                )
+            }
+            st.stack.clear()
+        } else if b0 == 26 || b0 == 27 {
+            // vvcurveto (26) / hhcurveto (27)
+            let i = 0u64
+            let dx1_init = 0.0
+            let dy1_init = 0.0
+            if (n % 4) == 1 && n >= 5 {
+                if b0 == 26 { dx1_init = st.stack[0] } else { dy1_init = st.stack[0] }
+                i = 1
+            }
+            let first = true
+            while i + 3 < n {
+                if b0 == 26 {
+                    let dx1 = if first { dx1_init } else { 0.0 }
+                    cff_curve_to(mut st, dx1, st.stack[i], st.stack[i + 1], st.stack[i + 2], 0.0, st.stack[i + 3], tol)
+                } else {
+                    let dy1 = if first { dy1_init } else { 0.0 }
+                    cff_curve_to(mut st, st.stack[i], dy1, st.stack[i + 1], st.stack[i + 2], st.stack[i + 3], 0.0, tol)
+                }
+                first = false
+                i += 4
+            }
+            st.stack.clear()
+        } else if b0 == 30 || b0 == 31 {
+            // vhcurveto (30) / hvcurveto (31)
+            let horiz = b0 == 31
+            let i = 0u64
+            while i + 3 < n {
+                let extra = if i + 5 == n { st.stack[i + 4] } else { 0.0 }
+                if horiz {
+                    cff_curve_to(mut st, st.stack[i], 0.0, st.stack[i + 1], st.stack[i + 2], extra, st.stack[i + 3], tol)
+                } else {
+                    cff_curve_to(mut st, 0.0, st.stack[i], st.stack[i + 1], st.stack[i + 2], st.stack[i + 3], extra, tol)
+                }
+                horiz = !horiz
+                i += if i + 5 == n { 5 } else { 4 }
+            }
+            st.stack.clear()
+        } else if b0 == 10 || b0 == 29 {
+            // callsubr (10) / callgsubr (29)
+            if n == 0 { fail .CorruptStream { detail: "cff.subr_arg" } }
+            let arg = st.stack.pop() catch { _ => fail .CorruptStream { detail: "cff.subr_pop" } }
+            let subr_idx = if b0 == 10 { lsubrs } else { gsubrs }
+            let count = cff_index_count(subr_idx)
+            let target = arg.to_i64() + cff_subr_bias(count)
+            if target < 0 || target.to_u64() >= count {
+                fail .CorruptStream { detail: "cff.subr_index" }
+            }
+            let (ss, se) = cff_index_slice(cff, subr_idx, target.to_u64())?
+            cff_exec_charstring(cff, ss, se, gsubrs, lsubrs, tol, depth + 1, mut st)?
+        } else if b0 == 11 {
+            // return
+            return
+        } else if b0 == 14 {
+            // endchar
+            cff_close_contour(mut st)
+            st.done = true
+            st.stack.clear()
+        } else {
+            st.stack.clear()
+        }
+    }
+}
+
+/// Parse all glyph outlines from an OpenType CFF v1 (`CFF `) table scaled into em units.
+priv fn parse_cff_outlines(
+    cff: [u8],
+    num_glyphs: u16,
+    units_per_em: u16,
+) -> Vec<Vec<OutlineContour>> fails { Error } {
+    if cff.len() < 4 { fail .Truncated { field: "cff.header" } }
+    let major = cff[0]
+    let hdr_size = cff[2].to_u64()
+    if major != 1 { fail .Unsupported { detail: "font.cff_version" } }
+    if hdr_size < 4 || hdr_size > cff.len() { fail .CorruptStream { detail: "cff.hdr_size" } }
+
+    let name_idx = cff_parse_index(cff, hdr_size)?
+    let top_idx = cff_parse_index(cff, name_idx.end_pos)?
+    if cff_index_count(top_idx) == 0 { fail .CorruptStream { detail: "cff.top_dict" } }
+    let (ts, te) = cff_index_slice(cff, top_idx, 0)?
+    let top = cff_parse_top_dict(cff[ts..te])?
+    let str_idx = cff_parse_index(cff, top_idx.end_pos)?
+    let gsubr_idx = cff_parse_index(cff, str_idx.end_pos)?
+
+    let lsubr_idx = CffIndex { offsets: [], data_start: 0, end_pos: 0 }
+    if top.private_offset is .Some(poff) && top.private_size > 0 {
+        if poff + top.private_size > cff.len() {
+            fail .Truncated { field: "cff.private_dict" }
+        }
+        if cff_parse_private_subrs_offset(cff[poff..(poff + top.private_size)])? is .Some(rel) {
+            if poff + rel > cff.len() { fail .Truncated { field: "cff.local_subrs" } }
+            lsubr_idx = cff_parse_index(cff, poff + rel)?
+        }
+    }
+
+    let .Some(cs_off) = top.charstrings_offset else {
+        fail .CorruptStream { detail: "cff.missing_charstrings" }
+    }
+    let cs_idx = cff_parse_index(cff, cs_off)?
+    let cs_count = cff_index_count(cs_idx)
+    if cs_count < num_glyphs.to_u64() {
+        fail .CorruptStream { detail: "cff.charstrings_count" }
+    }
+
+    let inv_em = 1.0 / units_per_em.to_f64()
+    let tol_fu = units_per_em.to_f64() * 0.002
+    let out = Vec.with_capacity<Vec<OutlineContour>>(num_glyphs.to_u64())
+    for gid in 0u64..num_glyphs.to_u64() {
+        let (s, e) = cff_index_slice(cff, cs_idx, gid)?
+        let st = CffPathState { cur: Point2.zero(), start: Point2.zero() }
+        cff_exec_charstring(cff, s, e, gsubr_idx, lsubr_idx, tol_fu, 0, mut st)?
+        cff_close_contour(mut st)
+        // Scale font units into em units; CFF outer contours are already CCW in Y-up.
+        for ci in 0u64..st.contours.len() {
+            for ei in 0u64..st.contours[ci].edges.len() {
+                let ed = st.contours[ci].edges[ei]
+                st.contours[ci].edges[ei] = OutlineEdge {
+                    p0: ed.p0.scale(inv_em),
+                    p1: ed.p1.scale(inv_em),
+                    p2: ed.p2.scale(inv_em),
+                    kind: ed.kind,
+                    color: ed.color,
+                }
+            }
+        }
+        out.push(move st.contours)
+    }
+    out
+}

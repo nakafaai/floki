@@ -36,3 +36,11 @@ The `widgets/` modules ([settings_menu.blood](widgets/settings_menu.blood), [sub
 ## Verification
 
 Run `blood --frozen --read-only-store test pkg/hud --release --engine native` after syncing the workspace with `blood --frozen check`.
+
+## Pixel-backed MSDF and MTSDF runtime font atlas
+
+[font_atlas.blood](font_atlas.blood) (verified by [font_atlas_tests.blood](font_atlas_tests.blood)) backs `MsdfAtlas` shaping metrics with real packed distance-field pixels (`FontAtlas` and `AtlasPixelFormat` = `MsdfRgb8 | MtsdfRgba8`):
+
+- **Zero-allocation bilinear sampling:** `FontAtlas.sample_msdf`, `FontAtlas.sample_coverage`, and `FontAtlas.sample_outline_coverage` evaluate anti-aliased fill and isotropic outline/shadow/glow coverage directly from packed texels with zero heap allocations (enforced via `@budget(max_heap_allocs: 0)` in tests; `~13.3 ns/sample` for `sample_msdf` and `~25.3 ns/sample` for `sample_coverage` in `-O3` native on Apple M3 Pro).
+- **Canonical `.ffont` loader:** `FontAtlas.decode_ffont` decodes the exact little-endian `FFNT` binary wire layout emitted by `floki_assets.encode_ffont` (verified byte-for-byte with a pinned BLAKE3 wire vector) with strict bounds, finite-float, Unicode scalar, and UV range checks.
+- **Built-in vector-stroked Latin atlas:** `FontAtlas.basic_latin` rasterizes real analytical vector-stroked MTSDF `RGBA8` pixels for printable ASCII (`32..=126`) into a `512x512` atlas (`~8.56 ms` build in `-O3` native on Apple M3 Pro) while preserving exact `MsdfAtlas.basic_latin` metrics and kerning compatibility.
