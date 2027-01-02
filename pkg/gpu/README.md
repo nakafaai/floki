@@ -4,38 +4,40 @@
 
 Open `with_canvas_desktop(.Local, ...)` for a native player window or
 `with_canvas_readback(true, extent, ...)` for an explicitly authorized offscreen
-inspection. Both use the same [D3D11 pipeline](desktop/canvas/pipeline.blood).
-Call `display_canvas` for a flip or `render_canvas` for tightly packed RGBA8 rows.
+inspection. Both run on the single canonical Direct3D 12
+[`DxWorldPresenter`](dx/present/presenter.blood) pipeline (`DesktopGpuHost`),
+supporting dynamic resize, one-time resident catalog uploads via
+`sync_world_catalog`, `display_canvas` for a non-blocking Flip-Model present,
+and `render_canvas` for tightly packed RGBA8 rows.
 
-When `DesktopCanvas.scene` is present the [3D pass](desktop/draw.blood)
-draws to the cleared canvas before rectangles and text. It allocates a
-D32_FLOAT camera depth target and a 2,048-square directional depth map on
-the first 3D frame. The [upload](desktop/scene3d/upload.blood) keeps typed
-vertex, corner, instance, joint, material and light buffers across draws.
-The [SM5 stages](desktop/scene3d/shader.blood) share posed positions between
-the light and eye passes. The eye pass compares the nearest shadow texel,
-shades opaque surfaces with Lambert diffuse and GGX specular, and clamps
-linear RGB to the RGBA8 target. A film tone transform is outside this path.
+When `DesktopCanvas.world` is present (`has_3d_scene: true`), `DxWorldPresenter`
+executes the full canonical [`GpuWorld`](world/hlsl.blood) Visibility Buffer
+pipeline (Shadow Atlas, 25+7 Visibility Buffer, XeGTAO, `CalcFullBary` +
+`SampleGrad` compute resolve, Karis Bloom, and AgX/RetroVhs post-present)
+before compositing 2D/HUD quads. When `DesktopCanvas.world` is `.None`
+(2D-only frames), it clears the RGBA8 target directly to `canvas.clear` and
+composites straight-alpha rectangles and HUD labels through canonical
+[`vsHud` and `psHud`](world/post_hlsl.blood) with zero duplicate shaders.
 
-Run `blood --frozen test pkg/gpu/desktop/canvas_tests.blood pkg/gpu/desktop/scene3d --engine native --skip-tag hardware`
-on Windows to check shader compilation with D3DCompile offline. Use the
+Run `blood --frozen test pkg/gpu/desktop/canvas_tests.blood pkg/gpu/dx/present --engine native --skip-tag hardware`
+on Windows to compile the canonical `GpuWorld` HLSL shader stages offline via
+`DxShaderCache` without creating a device. Use the
 [room probe](../cli/game/presentation/parity_tests.blood) on a reserved
-adapter to check pixels. The desktop device's base shader digests identify
-the canvas stages. The scene digest identifies the title packet.
-
-The compiler takes both entry points (`canvasVertex` and `canvasPixel`) from
-the canvas shader source. The Windows CPU test compiles both canvas stages and
-rejects invalid shader sources cleanly.
+adapter to verify live D3D12 readback. `DesktopDevice` records adapter IDs,
+D3D12 feature level `0xc000`, and SHA-256 digests of the canonical HLSL source
+and compiled vertex/resolve stages.
 
 `DesktopCanvas` clears the target and composites normalized top-left rectangles
-in order using straight 0xRRGGBBAA colors. The optional [label](desktop/canvas/label.blood)
+in order using straight 0xRRGGBBAA colors (streaming large batches up to 65,536
+quads through a per-ring-slot upload buffer). The optional [label](desktop/canvas/label.blood)
 adds a single line of white small capitals for printable ASCII. Unsupported
 characters and oversized lines fail before any glyph is appended.
 
 Run the [canvas tests](desktop/canvas_tests.blood) on Windows with
 `blood --frozen test pkg/gpu/desktop/canvas_tests.blood --engine native --skip-tag hardware`.
 On a reserved adapter, replace `--skip-tag hardware` with `--tag hardware` to
-check an ordered batch boundary, compositing, label coverage and a fresh clear.
+check an ordered batch boundary, straight-alpha compositing, label coverage,
+and a fresh clear on Direct3D 12.
 
 The [report checks](dx/encode/receipt.blood) bind each completed pair to its request before [MOV packaging](../../docs/mux.md#consume-a-paired-encoder-report). Preserve the diagnostic metadata separately from the compressed payload.
 
@@ -247,7 +249,7 @@ On Windows, `DesktopAudio.pending_windows()` returns the sum of the host queue a
 
 `DesktopAudio.clock_windows()` separates submitted, committed, queued, leading and pending stereo frames since the last reset. A failed driver transfer invalidates the counters until reset. For silent diagnostics, call `silence_windows_stream()` before submitting samples. It sets and verifies both channel gains through [IAudioStreamVolume](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nn-audioclient-iaudiostreamvolume) on this stream alone.
 
-`with_hidden_canvas` creates a fixed-size D3D11 swap chain without activating or showing its window. `HiddenCanvas.present` reads buffer zero before [Present](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-present) and reports the submission status. The hidden host exposes no input capture or display statistics. Use `with_canvas_desktop` for interactive playback.
+`with_hidden_canvas` creates a fixed-size D3D12 Flip-Model swapchain through `DxWorldPresenter` without activating or showing its window. `HiddenCanvas.present` renders once, copies to both the readback buffer and backbuffer before [Present](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-present) (`DXGI_PRESENT_DO_NOT_WAIT`), and reports the submission status. The hidden host exposes no input capture or display statistics. Use `with_canvas_desktop` for interactive playback.
 
 The [queue](desktop/sound/audio_queue.blood) holds at most 9,600 stereo pairs. Each pump submits up to 4,800 pairs, limited by [current padding](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getcurrentpadding). When the endpoint buffer is empty, the player uses spare packet space for up to 1,600 leading zero pairs. A full batch always takes priority. The application writes into the buffer returned by [GetBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-getbuffer) and calls [ReleaseBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-releasebuffer) on the same thread. A refused mapping releases zero frames. Consume queued data only after a successful release.
 
@@ -267,11 +269,11 @@ Run `blood --frozen test pkg/gpu/desktop/input_tests.blood pkg/gpu/desktop/raw_i
 
 ## Present a desktop frame
 
-For offscreen canvas inspection, `with_canvas_readback` uses the same hardware pipeline with a single-sample RGBA8 target. The [staging path](desktop/readback.blood) ends the event query after the texture copy. Row pitch is measured in bytes and may exceed the active row width. This path has no swap chain or presentation counters.
+For offscreen canvas inspection, `with_canvas_readback` uses the same D3D12 `DxWorldPresenter` pipeline with a single-sample RGBA8 target. The [readback host](desktop/readback.blood) signals and waits on the presenter's `ID3D12Fence` before stripping 256-byte aligned staging row pitches into tightly packed RGBA8 rows. This path has no swap chain or presentation counters.
 
 The [layout and input tests](desktop/input_tests.blood) and [padded row checks](desktop/readback_tests.blood) run without a graphics device. Tests that link the Windows loader run only on Windows, including refusals that return before loading a library.
 
-The [session entry](desktop/session.blood) and each direct [loader call](desktop/window.blood) guard the Windows target. The [hardware pipeline](desktop/device.blood) selects a DXGI hardware adapter, compiles the canvas and posed 3D raster SM5 stages, and submits commands via [draw.blood](desktop/draw.blood). A GPU event query gates readiness. [Frame statistics](desktop/present.blood) confirm the submitted ID and identify whether the display time was sampled at that refresh. Device use is explicit. The offline entries never construct this session.
+The [session entry](desktop/session.blood) and each direct [loader call](desktop/window.blood) guard the Windows target. `DxWorldPresenter` ([presenter.blood](dx/present/presenter.blood)) selects a hardware DXGI adapter (rejecting software adapters), compiles the canonical `GpuWorld` HLSL suite, and drives Flip-Model presentation through a non-blocking 3-frame `ID3D12Fence` ring. [Frame statistics](desktop/present.blood) confirm the submitted ID and identify whether the display time was sampled at that refresh. Device use is explicit. The offline entries never construct this session.
 
 ## Compile a typed shader graph
 

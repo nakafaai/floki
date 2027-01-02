@@ -1,0 +1,267 @@
+/// Per-frame offscreen RGBA8 readback, Flip-Model HWND presentation, and
+/// hidden-window readback+present submission for `DxWorldPresenter`.
+namespace floki_gpu
+
+priv fn dx_put_swapchain(mut p: DxWorldPresenter, move sc: DxFlipSwapchain)
+    needs { std.Unsafe, DxComCalls, DxQueryCalls } {
+    let old = std.mem.replace(mut p.swapchain, .Some(move sc))
+    match move old {
+        .Some(prev) => DxFlipSwapchain.close(move prev, p.device, p.queue),
+        .None => {},
+    }
+}
+
+priv fn dx_ensure_swapchain(mut p: DxWorldPresenter, hwnd: u64)
+    -> DxFlipSwapchain needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxPresentCalls } fails { DxPresentFault } {
+    let existing = std.mem.replace(mut p.swapchain, .None)
+    match move existing {
+        .Some(prev) => {
+            if p.bound_hwnd != hwnd {
+                DxFlipSwapchain.close(move prev, p.device, p.queue)
+                p.bound_hwnd = hwnd
+                DxFlipSwapchain.create(p.factory, p.device, p.queue, hwnd, p.config.swapchain, p.kernel32)?
+            } else { move prev }
+        },
+        .None => {
+            p.bound_hwnd = hwnd
+            DxFlipSwapchain.create(p.factory, p.device, p.queue, hwnd, p.config.swapchain, p.kernel32)?
+        },
+    }
+}
+
+priv fn dx_readback_map_copy(p: DxWorldPresenter, mut dst_rgba: [u8])
+    needs { std.Unsafe, DxQueryCalls } fails { DxPresentFault } {
+    let rb_ptr: u64 = 0
+    let rb_total = p.readback_row_pitch.to_u64() * p.config.height.to_u64()
+    dx_present_hr(.Readback, DxQueryCalls.map(
+        dx_present_slot(p.readback_buf, .Readback, 8)?, p.readback_buf, 0,
+        DxQueryRange { begin: 0, end: rb_total }, mut rb_ptr,
+    ))?
+    let row_bytes = p.config.width.to_u64() * 4
+    let src_bytes = std.ffi.Ptr.from_raw<u8>(rb_ptr)
+    for y in 0..p.config.height.to_u64() {
+        let src_row = y * p.readback_row_pitch.to_u64()
+        let dst_row = y * row_bytes
+        for x in 0..row_bytes { dst_rgba[dst_row + x] = src_bytes.read_at(src_row + x) }
+    }
+    DxQueryCalls.unmap(dx_present_slot(p.readback_buf, .Readback, 9)?, p.readback_buf, 0, DxQueryRange {})
+}
+
+/// Query the last DXGI present count from the attached Flip-Model swapchain.
+pub fn DxWorldPresenter.swapchain_last_present(p: DxWorldPresenter)
+    -> u32 needs { std.Unsafe, DxPresentCalls } fails { DxPresentFault } {
+    let .Some(sc) = p.swapchain else { fail .BadComObject { step: .Swapchain } }
+    sc.last_present_count()?
+}
+
+/// Query `IDXGISwapChain::GetFrameStatistics` from the attached Flip-Model swapchain.
+pub fn DxWorldPresenter.swapchain_frame_stats(p: DxWorldPresenter)
+    -> (i32, DxFrameStatistics) needs { std.Unsafe, DxPresentCalls } fails { DxPresentFault } {
+    let .Some(sc) = p.swapchain else { fail .BadComObject { step: .Swapchain } }
+    sc.frame_statistics()?
+}
+
+/// Render one interactive frame into an offscreen RGBA8 buffer with GPU timestamp telemetry.
+pub fn DxWorldPresenter.render_offscreen_rgba8(
+    mut p: DxWorldPresenter, frame: DxWorldFrameInput, mut dst_rgba: [u8],
+) -> DxPresentTelemetry
+    needs { std.Unsafe, DxComCalls, DxQueryCalls, DxComputeCalls, DxFrameCalls, DxPresentCalls }
+    fails { DxPresentFault } {
+    let required = p.config.width.to_u64() * p.config.height.to_u64() * 4
+    if dst_rgba.len() < required { fail .ShortBuffer { available: dst_rgba.len(), required } }
+    if frame.has_3d_scene && frame.catalog_rev != p.upload_ring.state.resident_catalog_rev {
+        fail .CatalogMismatch { expected: p.upload_ring.state.resident_catalog_rev, actual: frame.catalog_rev }
+    }
+
+    let static_bytes = p.upload_ring.state.last_frame_static_bytes
+    let ring_slot = (frame.frame_index % DX_UPLOAD_RING_SLOTS.to_u64()).to_u32()
+    let _ = dx_upload_ring_begin_frame(mut p.upload_ring.state, ring_slot, frame.catalog_rev)
+    let bindings = dx_pack_frame_dynamic(mut p, frame, ring_slot)?
+    let shadow_lights = bindings.shadow_tiles.len().to_u32()
+
+    dx_present_hr(.Allocator, DxFrameCalls.reset_allocator(dx_present_slot(p.offscreen_alloc, .Allocator, 8)?, p.offscreen_alloc))?
+    dx_present_hr(.Commands, DxFrameCalls.reset_list(dx_present_slot(p.cmd_list, .Commands, DX_SLOT_CMD_RESET)?, p.cmd_list, p.offscreen_alloc, 0))?
+    let draw_count = dx_record_world_passes(p, bindings)?
+
+    let out_res = p.placed_pool.resource_by_id(10)
+    let bar_fp = dx_present_slot(p.cmd_list, .Commands, DX_SLOT_CMD_BARRIER)?
+    DxQueryCalls.barrier(bar_fp, p.cmd_list, 1, dx_transition_barrier(out_res, DX_STATE_RENDER_TARGET, DX_STATE_COPY_SOURCE))
+    let src_loc = DxTexCopyLoc { resource: out_res, kind: 0 }
+    let dst_loc = DxTexCopyLoc {
+        resource: p.readback_buf, kind: 1, format: DX_FMT_RGBA8_UNORM,
+        width: p.config.width, height: p.config.height, depth: 1, row_pitch: p.readback_row_pitch,
+    }
+    DxPresentCalls.cmd_copy_texture(dx_present_slot(p.cmd_list, .Commands, DX_SLOT_CMD_COPY_TEXTURE)?, p.cmd_list, dst_loc, 0, 0, 0, src_loc, 0)
+    DxQueryCalls.barrier(bar_fp, p.cmd_list, 1, dx_transition_barrier(out_res, DX_STATE_COPY_SOURCE, DX_STATE_RENDER_TARGET))
+    dx_restore_frame_states(p, DxRestoreOptions { has_3d_scene: bindings.has_3d_scene, resolve_timestamps: true })?
+    dx_present_hr(.Commands, DxQueryCalls.close(dx_present_slot(p.cmd_list, .Commands, DX_SLOT_CMD_CLOSE)?, p.cmd_list))?
+
+    let lists = [p.cmd_list]
+    DxQueryCalls.execute(dx_present_slot(p.queue, .Queue, DX_SLOT_QUEUE_EXECUTE)?, p.queue, 1, lists)
+    p.offscreen_serial += 1
+    dx_present_hr(.Queue, DxQueryCalls.signal(dx_present_slot(p.queue, .Queue, DX_SLOT_QUEUE_SIGNAL)?, p.queue, p.offscreen_fence, p.offscreen_serial))?
+    let _ = dx_wait_fence_value(p.device, p.offscreen_fence, p.offscreen_event, p.offscreen_serial, p.wait_one_fp, 5000)?
+
+    dx_readback_map_copy(p, mut dst_rgba)?
+    let gpu_us = dx_read_gpu_timestamp_us(p)?
+    p.upload_ring.state.last_frame_static_bytes = 0
+    DxPresentTelemetry {
+        frame_index: frame.frame_index, catalog_rev: frame.catalog_rev, gpu_frame_us: gpu_us,
+        static_upload_bytes: static_bytes, dynamic_upload_bytes: p.upload_ring.state.last_frame_dynamic_bytes,
+        aliased_vram_kib: (p.placed_pool.plan.aliased_heap_bytes / 1024).to_u32(),
+        unaliased_vram_kib: (p.placed_pool.plan.unaliased_bytes / 1024).to_u32(),
+        draw_count, shadow_light_count: shadow_lights,
+    }
+}
+
+/// Present one interactive frame to a Win32 HWND Flip-Model swapchain and
+/// report both GPU telemetry and DXGI acceptance/occlusion status.
+pub fn DxWorldPresenter.present_to_hwnd_status(
+    mut p: DxWorldPresenter, hwnd: u64, frame: DxWorldFrameInput, sync_interval: u32,
+) -> (DxPresentTelemetry, PresentStatus)
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxComputeCalls, DxFrameCalls, DxPresentCalls }
+    fails { DxPresentFault } {
+    if hwnd == 0 { fail .InvalidConfig { field: "presenter.hwnd" } }
+    if frame.has_3d_scene && frame.catalog_rev != p.upload_ring.state.resident_catalog_rev {
+        fail .CatalogMismatch { expected: p.upload_ring.state.resident_catalog_rev, actual: frame.catalog_rev }
+    }
+    let sc = dx_ensure_swapchain(mut p, hwnd)?
+    let static_bytes = p.upload_ring.state.last_frame_static_bytes
+    let acq = try sc.acquire_frame(p.device)
+    let sw_frame = match acq {
+        .Ok(f) => f,
+        .Err(err) => {
+            dx_put_swapchain(mut p, move sc)
+            if err is .DeviceRemoved { dx_upload_ring_invalidate_resident(mut p.upload_ring.state) }
+            fail err
+        },
+    }
+
+    let _ = dx_upload_ring_begin_frame(mut p.upload_ring.state, sw_frame.slot_index, frame.catalog_rev)
+    let bindings = dx_pack_frame_dynamic(mut p, frame, sw_frame.slot_index) catch {
+        err => { dx_put_swapchain(mut p, move sc); fail err },
+    }
+    let shadow_lights = bindings.shadow_tiles.len().to_u32()
+    let rec: Result<(u32, PresentStatus), DxPresentFault> = try {
+        dx_present_hr(.Commands, DxFrameCalls.reset_list(dx_present_slot(p.cmd_list, .Commands, DX_SLOT_CMD_RESET)?, p.cmd_list, sw_frame.allocator, 0))?
+        let draws = dx_record_world_passes(p, bindings)?
+        let out_res = p.placed_pool.resource_by_id(10)
+        let bar_fp = dx_present_slot(p.cmd_list, .Commands, DX_SLOT_CMD_BARRIER)?
+        DxQueryCalls.barrier(bar_fp, p.cmd_list, 1, dx_transition_barrier(out_res, DX_STATE_RENDER_TARGET, DX_STATE_COPY_SOURCE))
+        DxQueryCalls.barrier(bar_fp, p.cmd_list, 1, dx_transition_barrier(sw_frame.backbuffer, DX_STATE_PRESENT, DX_STATE_COPY_DEST))
+        DxPresentCalls.cmd_copy_resource(dx_present_slot(p.cmd_list, .Commands, DX_SLOT_CMD_COPY_RESOURCE)?, p.cmd_list, sw_frame.backbuffer, out_res)
+        DxQueryCalls.barrier(bar_fp, p.cmd_list, 1, dx_transition_barrier(sw_frame.backbuffer, DX_STATE_COPY_DEST, DX_STATE_PRESENT))
+        DxQueryCalls.barrier(bar_fp, p.cmd_list, 1, dx_transition_barrier(out_res, DX_STATE_COPY_SOURCE, DX_STATE_RENDER_TARGET))
+        dx_restore_frame_states(p, DxRestoreOptions { has_3d_scene: bindings.has_3d_scene, resolve_timestamps: false })?
+        dx_present_hr(.Commands, DxQueryCalls.close(dx_present_slot(p.cmd_list, .Commands, DX_SLOT_CMD_CLOSE)?, p.cmd_list))?
+        let lists = [p.cmd_list]
+        DxQueryCalls.execute(dx_present_slot(p.queue, .Queue, DX_SLOT_QUEUE_EXECUTE)?, p.queue, 1, lists)
+        let (_, status) = sc.present_with_status(p.device, p.queue, sync_interval)?
+        (draws, status)
+    }
+    dx_put_swapchain(mut p, move sc)
+    let (draw_count, status) = match rec {
+        .Ok(res) => res,
+        .Err(err) => {
+            if err is .DeviceRemoved { dx_upload_ring_invalidate_resident(mut p.upload_ring.state) }
+            fail err
+        },
+    }
+    p.upload_ring.state.last_frame_static_bytes = 0
+    (DxPresentTelemetry {
+        frame_index: frame.frame_index, catalog_rev: frame.catalog_rev, gpu_frame_us: 0,
+        static_upload_bytes: static_bytes, dynamic_upload_bytes: p.upload_ring.state.last_frame_dynamic_bytes,
+        aliased_vram_kib: (p.placed_pool.plan.aliased_heap_bytes / 1024).to_u32(),
+        unaliased_vram_kib: (p.placed_pool.plan.unaliased_bytes / 1024).to_u32(),
+        draw_count, shadow_light_count: shadow_lights,
+    }, status)
+}
+
+/// Present one interactive frame directly to a Win32 HWND Flip-Model swapchain
+/// using the non-blocking 3-frame fence & command-allocator ring (zero per-frame stall).
+pub fn DxWorldPresenter.present_to_hwnd(
+    mut p: DxWorldPresenter, hwnd: u64, frame: DxWorldFrameInput, sync_interval: u32,
+) -> DxPresentTelemetry
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxComputeCalls, DxFrameCalls, DxPresentCalls }
+    fails { DxPresentFault } {
+    let (telemetry, _) = p.present_to_hwnd_status(hwnd, frame, sync_interval)?
+    telemetry
+}
+
+/// Render once to `out_res`, copy to both `readback_buf` and the hidden HWND
+/// swapchain backbuffer, read tightly packed RGBA8 rows, then submit with
+/// `DXGI_PRESENT_DO_NOT_WAIT` returning `(telemetry, PresentStatus)`.
+pub fn DxWorldPresenter.present_to_hwnd_with_readback(
+    mut p: DxWorldPresenter, hwnd: u64, frame: DxWorldFrameInput, mut dst_rgba: [u8],
+) -> (DxPresentTelemetry, PresentStatus)
+    needs { std.Unsafe, DxProbeWindows, DxComCalls, DxQueryCalls, DxComputeCalls, DxFrameCalls, DxPresentCalls }
+    fails { DxPresentFault } {
+    let required = p.config.width.to_u64() * p.config.height.to_u64() * 4
+    if dst_rgba.len() < required { fail .ShortBuffer { available: dst_rgba.len(), required } }
+    if hwnd == 0 { fail .InvalidConfig { field: "presenter.hwnd" } }
+    if frame.has_3d_scene && frame.catalog_rev != p.upload_ring.state.resident_catalog_rev {
+        fail .CatalogMismatch { expected: p.upload_ring.state.resident_catalog_rev, actual: frame.catalog_rev }
+    }
+    let sc = dx_ensure_swapchain(mut p, hwnd)?
+    let static_bytes = p.upload_ring.state.last_frame_static_bytes
+    let acq = try sc.acquire_frame(p.device)
+    let sw_frame = match acq {
+        .Ok(f) => f,
+        .Err(err) => {
+            dx_put_swapchain(mut p, move sc)
+            if err is .DeviceRemoved { dx_upload_ring_invalidate_resident(mut p.upload_ring.state) }
+            fail err
+        },
+    }
+
+    let _ = dx_upload_ring_begin_frame(mut p.upload_ring.state, sw_frame.slot_index, frame.catalog_rev)
+    let bindings = dx_pack_frame_dynamic(mut p, frame, sw_frame.slot_index) catch {
+        err => { dx_put_swapchain(mut p, move sc); fail err },
+    }
+    let shadow_lights = bindings.shadow_tiles.len().to_u32()
+    let rec: Result<(u32, u64, PresentStatus), DxPresentFault> = try {
+        dx_present_hr(.Commands, DxFrameCalls.reset_list(dx_present_slot(p.cmd_list, .Commands, DX_SLOT_CMD_RESET)?, p.cmd_list, sw_frame.allocator, 0))?
+        let draws = dx_record_world_passes(p, bindings)?
+        let out_res = p.placed_pool.resource_by_id(10)
+        let bar_fp = dx_present_slot(p.cmd_list, .Commands, DX_SLOT_CMD_BARRIER)?
+        DxQueryCalls.barrier(bar_fp, p.cmd_list, 1, dx_transition_barrier(out_res, DX_STATE_RENDER_TARGET, DX_STATE_COPY_SOURCE))
+        let src_loc = DxTexCopyLoc { resource: out_res, kind: 0 }
+        let dst_loc = DxTexCopyLoc {
+            resource: p.readback_buf, kind: 1, format: DX_FMT_RGBA8_UNORM,
+            width: p.config.width, height: p.config.height, depth: 1, row_pitch: p.readback_row_pitch,
+        }
+        DxPresentCalls.cmd_copy_texture(dx_present_slot(p.cmd_list, .Commands, DX_SLOT_CMD_COPY_TEXTURE)?, p.cmd_list, dst_loc, 0, 0, 0, src_loc, 0)
+        DxQueryCalls.barrier(bar_fp, p.cmd_list, 1, dx_transition_barrier(sw_frame.backbuffer, DX_STATE_PRESENT, DX_STATE_COPY_DEST))
+        DxPresentCalls.cmd_copy_resource(dx_present_slot(p.cmd_list, .Commands, DX_SLOT_CMD_COPY_RESOURCE)?, p.cmd_list, sw_frame.backbuffer, out_res)
+        DxQueryCalls.barrier(bar_fp, p.cmd_list, 1, dx_transition_barrier(sw_frame.backbuffer, DX_STATE_COPY_DEST, DX_STATE_PRESENT))
+        DxQueryCalls.barrier(bar_fp, p.cmd_list, 1, dx_transition_barrier(out_res, DX_STATE_COPY_SOURCE, DX_STATE_RENDER_TARGET))
+        dx_restore_frame_states(p, DxRestoreOptions { has_3d_scene: bindings.has_3d_scene, resolve_timestamps: true })?
+        dx_present_hr(.Commands, DxQueryCalls.close(dx_present_slot(p.cmd_list, .Commands, DX_SLOT_CMD_CLOSE)?, p.cmd_list))?
+
+        let lists = [p.cmd_list]
+        DxQueryCalls.execute(dx_present_slot(p.queue, .Queue, DX_SLOT_QUEUE_EXECUTE)?, p.queue, 1, lists)
+        p.offscreen_serial += 1
+        dx_present_hr(.Queue, DxQueryCalls.signal(dx_present_slot(p.queue, .Queue, DX_SLOT_QUEUE_SIGNAL)?, p.queue, p.offscreen_fence, p.offscreen_serial))?
+        let _ = dx_wait_fence_value(p.device, p.offscreen_fence, p.offscreen_event, p.offscreen_serial, p.wait_one_fp, 5000)?
+        dx_readback_map_copy(p, mut dst_rgba)?
+        let gpu_us = dx_read_gpu_timestamp_us(p)?
+        let (_, status) = sc.present_do_not_wait(p.device, p.queue, 500)?
+        (draws, gpu_us, status)
+    }
+    dx_put_swapchain(mut p, move sc)
+    let (draw_count, gpu_us, status) = match rec {
+        .Ok(res) => res,
+        .Err(err) => {
+            if err is .DeviceRemoved { dx_upload_ring_invalidate_resident(mut p.upload_ring.state) }
+            fail err
+        },
+    }
+    p.upload_ring.state.last_frame_static_bytes = 0
+    (DxPresentTelemetry {
+        frame_index: frame.frame_index, catalog_rev: frame.catalog_rev, gpu_frame_us: gpu_us,
+        static_upload_bytes: static_bytes, dynamic_upload_bytes: p.upload_ring.state.last_frame_dynamic_bytes,
+        aliased_vram_kib: (p.placed_pool.plan.aliased_heap_bytes / 1024).to_u32(),
+        unaliased_vram_kib: (p.placed_pool.plan.unaliased_bytes / 1024).to_u32(),
+        draw_count, shadow_light_count: shadow_lights,
+    }, status)
+}

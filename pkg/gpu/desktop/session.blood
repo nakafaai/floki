@@ -7,9 +7,10 @@ pub linear struct Desktop {
     priv timer: DeskTimer
     priv ui: DeskUi
     priv window: u64
-    priv swap: DeskObject
-    priv pipeline: DeskPipeline
-    priv surface: DeskSurface
+    priv presenter: DxWorldPresenter
+    priv device_info: DesktopDevice
+    priv extent: floki_core.Extent
+    priv frame_index: u64 = 0
     priv pointer: DeskPointer = DeskPointer {}
     priv raw_pointer: RawPointerState = RawPointerState {}
     priv raw_config: RawMouseConfig = RawMouseConfig {}
@@ -21,12 +22,18 @@ pub linear struct Desktop {
     priv active_icon: u64 = 0
 }
 
-pub fn Desktop.device(host: Desktop) -> view DesktopDevice { host.pipeline.identity }
+pub fn Desktop.device(host: Desktop) -> view DesktopDevice { host.device_info }
 pub fn Desktop.pointer_mode(host: Desktop) -> PointerMode { host.raw_pointer.mode }
 pub fn Desktop.pointer_locked(host: Desktop) -> bool { host.raw_pointer.locked }
 pub fn Desktop.cursor_mode(host: Desktop) -> CursorMode { host.control.cursor_mode() }
 pub fn Desktop.cursor_shape(host: Desktop) -> CursorShape { host.control.cursor_shape() }
 pub fn Desktop.fullscreen_mode(host: Desktop) -> FullscreenMode { host.control.fullscreen_mode() }
+
+/// Upload static 3D world geometry, bindless textures, and materials ONCE per `catalog_rev`.
+pub fn Desktop.sync_world_catalog(mut host: Desktop, catalog: DxWorldCatalogInput)
+    -> u64 needs { std.Unsafe, DesktopGpuHost } fails { floki_core.FlokiError } {
+    host.presenter.sync_catalog(catalog) catch { err => fail desk_map_present_fault(err) }
+}
 
 pub fn Desktop.set_pointer_mode(
     mut host: Desktop, mode: PointerMode, config: RawMouseConfig,
@@ -55,10 +62,11 @@ pub fn Desktop.release_pointer_lock(mut host: Desktop) -> () needs { DesktopCall
     desk_apply_pointer_actions(host.ui, host.window, actions)
 }
 
-priv fn desk_finish(move host: Desktop) needs { DesktopCalls, DxComCalls } {
+priv fn desk_finish(move host: Desktop) needs { std.Unsafe, DesktopCalls, DxProbeWindows, DxComCalls, DxQueryCalls } {
     let Desktop {
-        pipeline, surface, ui, window, raw_pointer, active_icon,
-        clock: _, timer: _, swap: _, pointer: _, raw_config: _, last_id: _, last_refresh: _,
+        presenter, ui, window, raw_pointer, active_icon,
+        clock: _, timer: _, device_info: _, extent: _, frame_index: _,
+        pointer: _, raw_config: _, last_id: _, last_refresh: _,
         control: _, windowed_style: _, windowed_rect: _,
     } = move host
     let unlock = raw_pointer.unlock()
@@ -66,69 +74,90 @@ priv fn desk_finish(move host: Desktop) needs { DesktopCalls, DxComCalls } {
     if active_icon != 0 && ui.destroy_icon != 0 {
         let _ = DesktopCalls.destroy_icon(ui.destroy_icon, active_icon)
     }
-    DesktopCalls.context(pipeline.clear_state, pipeline.context.address)
-    raster_release(mut surface)
-    desk_release(mut surface.refs)
-    DesktopCalls.context(pipeline.flush, pipeline.context.address)
+    DxWorldPresenter.close(move presenter)
 }
 
-// The outer scope owns the HWND and COM references. Each callback builds
-// its own linear host, so only a visible session can pump or capture input.
-priv struct DeskSession {
+// The outer scope owns the HWND. Each callback builds its own linear host,
+// so only a visible session can pump or capture input.
+priv linear struct DeskSession {
     clock: DeskClock
     timer: DeskTimer
     ui: DeskUi
     window: u64
-    swap: DeskObject
-    pipeline: DeskPipeline
+    presenter: DxWorldPresenter
+    device_info: DesktopDevice
     extent: floki_core.Extent
+}
+
+priv fn desk_open_presenter(extent: floki_core.Extent)
+    -> DxWorldPresenter needs { std.Unsafe, DesktopGpuHost } fails { floki_core.FlokiError } {
+    let cfg = DxPresentConfig {
+        allow_hardware: true,
+        adapter_index: 0,
+        width: extent.width,
+        height: extent.height,
+        swapchain: DxSwapchainConfig {
+            width: extent.width,
+            height: extent.height,
+            buffer_count: 3,
+            allow_tearing: false,
+            hdr10: false,
+            max_frame_latency: 2,
+            fence_timeout_ms: 5000,
+        },
+        compile_policy: .PreferSm66WithFallback,
+    }
+    DxWorldPresenter.open(cfg) catch { err => fail desk_map_present_fault(err) }
 }
 
 priv fn desk_session<R>(
     clock: DeskClock, timer: DeskTimer, ui: DeskUi, window: u64, user: u64, kind: DeskWindow,
     action: (move DeskSession) -> R fails E,
-) -> R needs { DesktopCalls, DxProbeWindows, DxComCalls, std.Unsafe } fails { floki_core.FlokiError, E } {
+) -> R needs { std.Unsafe, DesktopGpuHost } fails { floki_core.FlokiError, E } {
     let extent = desk_extent(ui, window)?
     desk_valid_extent(extent)?
     if kind == .Reference && (extent.width != 1920 || extent.height != 1080) { fail .Invalid { field: "desktop.route_size" } }
     if kind is .Hidden(size) {
         if extent != size { fail .Invalid { field: "desktop.capture_extent" } }
     }
-    let dxgi = desk_library("dxgi.dll")?
-    defer desk_unload(dxgi)
-    let d3d = desk_library("d3d11.dll")?
-    defer desk_unload(d3d)
-    let compiler = desk_library("d3dcompiler_47.dll")?
-    defer desk_unload(compiler)
-    let refs = DeskRefs {}
-    defer desk_release(mut refs)
-    let factory = desk_factory(mut refs, dxgi)?
-    let pipeline = desk_pipeline(mut refs, factory, d3d, compiler)?
-    let swap = desk_swap(mut refs, factory, pipeline.device, window, extent)?
+    let presenter = desk_open_presenter(extent)?
+    let device_info = presenter.desktop_device()
     if !(kind is .Hidden(_)) {
-        let _ = DesktopCalls.show(desk_export(user, c"ShowWindow")?, window, 5)
+        let show_fp = desk_export(user, c"ShowWindow") catch {
+            err => {
+                DxWorldPresenter.close(move presenter)
+                fail err
+            },
+        }
+        let _ = DesktopCalls.show(show_fp, window, 5)
     }
-    action(DeskSession { clock, timer, ui: ui.clone(), window, swap, pipeline: move pipeline, extent })?
+    action(DeskSession {
+        clock, timer, ui: ui.clone(), window, presenter: move presenter,
+        device_info: move device_info, extent,
+    })?
 }
 
 @derive(Copy, Eq)
 pub enum DesktopMode { Disabled, Local, Reference }
 
-/// Open the player canvas with optional posed 3D scene rasterization.
+/// Open the player canvas backed by canonical Direct3D 12 `DxWorldPresenter`.
 pub fn with_canvas_desktop<R>(mode: DesktopMode, action: (mut Desktop) -> R fails E)
-    -> R needs { DesktopCalls, DxProbeWindows, DxComCalls, std.Unsafe } fails { floki_core.FlokiError, E } {
+    -> R needs { std.Unsafe, DesktopGpuHost } fails { floki_core.FlokiError, E } {
     if mode == .Disabled { fail .Unsupported { feature: "desktop.disabled" } }
     let kind: DeskWindow = if mode == .Reference { .Reference } else { .Local }
     desk_with_window(kind, { move session =>
-        let DeskSession { clock, timer, ui, window, swap, pipeline, extent } = move session
-        let host = Desktop { clock, timer, ui: move ui, window, swap, pipeline: move pipeline, surface: DeskSurface { extent } }
+        let DeskSession { clock, timer, ui, window, presenter, device_info, extent } = move session
+        let host = Desktop {
+            clock, timer, ui: move ui, window, presenter: move presenter,
+            device_info: move device_info, extent,
+        }
         defer desk_finish(move host)
         action(mut host)?
     })?
 }
 
 priv fn desk_with_window<R>(kind: DeskWindow, action: (move DeskSession) -> R fails E)
-    -> R needs { DesktopCalls, DxProbeWindows, DxComCalls, std.Unsafe } fails { floki_core.FlokiError, E } {
+    -> R needs { std.Unsafe, DesktopGpuHost } fails { floki_core.FlokiError, E } {
     if !(std.os.target() is .Windows) { fail .Unsupported { feature: "desktop.windows_x64" } }
     desk_platform()?
     let kernel = desk_library("kernel32.dll")?
