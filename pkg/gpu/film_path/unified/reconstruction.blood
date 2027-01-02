@@ -1,0 +1,209 @@
+namespace floki_gpu.film_path
+
+@derive(Copy, Eq)
+pub enum Lobe { Diffuse, Reflection, Transmission }
+
+@derive(Copy)
+pub struct VirtualHit {
+    pub position: [f32; 3]
+    pub distance: f32
+}
+
+pub struct Guide {
+    pub hit: VirtualHit
+    pub previous: VirtualHit
+    pub motion: Option<[f32; 2]>
+    pub footprint: f32
+    pub normal: [f32; 3]
+    pub surface_id: u32
+    pub object_id: u32
+    pub alpha: f32
+    pub ior: f32
+}
+
+/// Apparent point after reflection or inverse Snell projection. Distance
+/// remains the geometric length of the actual secondary segment.
+pub fn virtual_hit(at: floki_gpu.integrator.Surface, target: SecondaryHit, lobe: Lobe, ior: f32)
+    -> VirtualHit fails { floki_core.FlokiError } {
+    let n = triple(at.normal).unit()
+    let origin = triple(at.position)
+    let ray = triple(target.target).sub(origin)
+    let distance = std.f64.sqrt(ray.dot(ray))
+    if !(distance > 0.0 && distance <= 1.0e8 && ior >= 1.0 && ior <= 3.0 && n.dot(n) > 0.99) { fail .OutOfRange }
+    let position = match lobe {
+        .Reflection => triple(target.target).sub(n.scale(2.0 * n.dot(ray))),
+        .Transmission => {
+            let axis = ray.unit()
+            let cosine = axis.dot(n)
+            let tangent = axis.sub(n.scale(cosine)).scale(ior.to_f64())
+            let square = 1.0 - tangent.dot(tangent)
+            if cosine >= 0.0 || square < 0.0 { fail .Invalid { field: "unified.snell" } }
+            origin.add(tangent.sub(n.scale(std.f64.sqrt(square))).scale(distance / ior.to_f64()))
+        },
+        .Diffuse => { fail .Invalid { field: "unified.secondary" } },
+    }
+    VirtualHit { position: narrow(position), distance: distance.to_f32() }
+}
+
+priv fn guide_at(s: PreparedScene, i: u64, lobe: Lobe) -> Guide fails { floki_core.FlokiError } {
+    let at = s.receivers[i]
+    let r: view PrimaryHit = s.scene.hits[i]
+    let roughness = s.closures[i].finish.roughness
+    let footprint = at.depth / s.camera.focal_pixels.to_f32()
+    if lobe == .Diffuse {
+        let primary = VirtualHit { position: at.position, distance: at.depth }
+        return Guide { hit: primary, previous: r.previous ?? primary, motion: .Some(r.motion), footprint,
+            normal: at.normal, surface_id: r.surface_id, object_id: r.surface_id, alpha: 1.0, ior: 1.0 }
+    }
+    let target = if lobe == .Reflection { r.reflection } else { r.transmission }
+    let ior = if lobe == .Transmission { s.closures[i].ior } else { 1.0 }
+    let hit = virtual_hit(at, target, lobe, ior)?
+    Guide { hit, previous: target.previous ?? hit, motion: target.motion, footprint, normal: at.normal,
+        surface_id: r.surface_id, object_id: target.object_id, alpha: roughness * roughness, ior }
+}
+
+priv fn relative(a: f32, b: f32) -> f32 { std.f32.abs(a - b) / std.f32.max(1.0e-6, std.f32.max(a, b)) }
+
+priv fn same_path(a: Guide, b: Guide) -> bool {
+    a.object_id == b.object_id && a.surface_id == b.surface_id &&
+        std.f32.abs(a.alpha - b.alpha) <= 0.01 + 0.1 * a.alpha &&
+        relative(a.ior, b.ior) <= 0.001 + 0.01 * a.alpha &&
+        1.0 - triple(a.normal).dot(triple(b.normal)) <= 0.0005 + 0.1 * a.alpha.to_f64() * a.alpha.to_f64()
+}
+
+priv fn matches(g: Guide, old: Guide) -> bool {
+    if !same_path(g, old) || relative(g.previous.distance, old.hit.distance) > 0.002 + 0.04 * g.alpha { return false }
+    let diff = triple(g.previous.position).sub(triple(old.hit.position))
+    let radius = g.footprint.to_f64() * (1.0 + 2.0 * g.alpha.to_f64())
+    diff.dot(diff) <= radius * radius
+}
+
+@derive(Copy)
+pub struct Estimate {
+    pub radiance: [f32; 3] = [0.0; 3]
+    pub first: f32 = 0.0
+    pub second: f32 = 0.0
+    pub age: u32 = 0
+}
+
+pub struct LobePlane {
+    pub guides: Vec<Guide> = []
+    pub temporal: Vec<Estimate> = []
+    pub modulation: Vec<[f32; 3]> = []
+}
+
+priv fn neighbor(size: floki_core.Extent, i: u64, dx: i64, dy: i64) -> Option<u64> {
+    let x = (i % size.width.to_u64()).to_i64() + dx
+    let y = (i / size.width.to_u64()).to_i64() + dy
+    if x < 0 || y < 0 || x >= size.width.to_i64() || y >= size.height.to_i64() { return .None }
+    .Some(y.to_u64() * size.width.to_u64() + x.to_u64())
+}
+
+priv fn reproject(size: floki_core.Extent, i: u64, guide: Guide, old: LobePlane, limit: u32,
+    current: Estimate) -> Estimate {
+    let .Some(motion) = guide.motion else { return current }
+    if old.guides.is_empty() || !(std.f32.abs(motion[0]) <= size.width.to_f32() &&
+        std.f32.abs(motion[1]) <= size.height.to_f32()) { return current }
+    let x = std.f32.floor(motion[0])
+    let y = std.f32.floor(motion[1])
+    let fx = motion[0] - x
+    let fy = motion[1] - y
+    let result = Estimate {}
+    let total: f32 = 0.0
+    for tap in 0..4 {
+        let dx = tap % 2
+        let dy = tap / 2
+        let wx = if dx == 0 { 1.0 - fx } else { fx }
+        let wy = if dy == 0 { 1.0 - fy } else { fy }
+        let w = wx * wy
+        if w <= 0.0 { continue }
+        let .Some(j) = neighbor(size, i, x.to_i64() + dx.to_i64(), y.to_i64() + dy.to_i64()) else { continue }
+        if !matches(guide, old.guides[j]) { continue }
+        let history = old.temporal[j]
+        for k in 0..3 { result.radiance[k] += history.radiance[k] * w }
+        result.first += history.first * w
+        result.second += history.second * w
+        total += w
+        result.age = std.num.max(result.age, history.age)
+    }
+    if total < 1.0e-5 { return current }
+    let cap = std.num.min(limit, 4u32 + (60.0 * guide.alpha).to_u32())
+    result.age = std.num.min(cap, result.age + 1)
+    let t = 1.0 / result.age.to_f32()
+    let history_weight = (1.0 - t) / total
+    for k in 0..3 { result.radiance[k] = result.radiance[k] * history_weight + current.radiance[k] * t }
+    result.first = result.first * history_weight + current.first * t
+    result.second = result.second * history_weight + current.second * t
+    result
+}
+
+priv fn variance(e: Estimate) -> f32 { std.f32.max(0.0, e.second - e.first * e.first) / e.age.to_f32() }
+
+priv fn wavelet(size: floki_core.Extent, plane: LobePlane, source: [[f32; 3]], stride: i64) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(source.len())
+    for i in 0..source.len() {
+        let v = variance(plane.temporal[i])
+        if v <= 0.0 {
+            out.push(source[i])
+            continue
+        }
+        let sum = source[i]
+        let norm: f32 = 1.0
+        for tap in 0..9 {
+            if tap == 4 { continue }
+            let dx = (tap % 3).to_i64() - 1
+            let dy = (tap / 3).to_i64() - 1
+            let .Some(j) = neighbor(size, i, dx * stride, dy * stride) else { continue }
+            if !same_path(plane.guides[i], plane.guides[j]) ||
+                relative(plane.guides[i].hit.distance, plane.guides[j].hit.distance) > 0.05 { continue }
+            let delta = luminance(source[i]) - luminance(source[j])
+            let support = v + variance(plane.temporal[j])
+            let kernel: f32 = if dx == 0 || dy == 0 { 0.5 } else { 0.25 }
+            let weight = kernel * support / (support + delta * delta)
+            for k in 0..3 { sum[k] += weight * source[j][k] }
+            norm += weight
+        }
+        for k in 0..3 { sum[k] /= norm }
+        out.push(sum)
+    }
+    out
+}
+
+priv fn channel(value: Lobes, lobe: Lobe) -> [f32; 3] {
+    match lobe { .Diffuse => value.diffuse, .Reflection => value.reflection, .Transmission => value.transmission }
+}
+
+priv fn reconstruct(s: PreparedScene, data: Transport, lobe: Lobe, old: LobePlane,
+    mut filtered: [Lobes]) -> LobePlane fails { floki_core.FlokiError } {
+    let plane = LobePlane {}
+    if !s.settings.features.guides { return plane }
+    let enabled = s.settings.features.svgf
+    for i in 0..data.raw.len() {
+        let guide = guide_at(s, i, lobe)?
+        let scale = channel(data.scale[i], lobe)
+        let rgb = channel(data.raw[i], lobe)
+        for k in 0..3 { rgb[k] /= scale[k] }
+        let y = luminance(rgb)
+        let fresh = Estimate { radiance: rgb, first: y, second: y * y, age: 1 }
+        let estimate = if enabled { reproject(s.settings.size, i, guide, old, s.settings.history_limit, fresh) }
+            else { fresh }
+        plane.temporal.push(estimate)
+        plane.guides.push(move guide)
+        plane.modulation.push(scale)
+    }
+    if !enabled { return plane }
+    let colors = [v.radiance for v in plane.temporal]
+    for step in 0..s.settings.spatial_steps.to_u64() {
+        colors = wavelet(s.settings.size, plane, colors, 1i64 << step.to_i64())
+    }
+    for i in 0..filtered.len() {
+        let rgb = colors[i]
+        for k in 0..3 { rgb[k] *= plane.modulation[i][k] }
+        match lobe {
+            .Diffuse => { filtered[i].diffuse = rgb },
+            .Reflection => { filtered[i].reflection = rgb },
+            .Transmission => { filtered[i].transmission = rgb },
+        }
+    }
+    plane
+}

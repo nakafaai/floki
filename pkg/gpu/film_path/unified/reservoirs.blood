@@ -1,0 +1,138 @@
+namespace floki_gpu.film_path
+
+priv struct WorkOrder {
+    indices: Vec<u32>
+    before: f64
+    after: f64
+}
+
+priv fn work_order(s: PreparedScene) -> WorkOrder fails { floki_core.FlokiError } {
+    let keys = Vec.with_capacity<floki_gpu.integrator.SerRayKey>(s.receivers.len())
+    let indices = Vec.with_capacity<u32>(s.receivers.len())
+    for i in 0..s.receivers.len() {
+        let id = i.to_u32()
+        let hit: view PrimaryHit = s.scene.hits[i]
+        let finish = s.closures[i].finish
+        let glass = s.scene.materials[hit.material.to_u64()].transmission_weight > 0.0
+        let ray = floki_gpu.integrator.Bounce {
+            material: hit.material, bsdf: if glass { 2 } else if finish.metalness > 0.5 { 1 } else { 0 },
+            lobe: if glass { 2 } else { 1 }, roughness: (255.0 * finish.roughness).to_u8(),
+            direction: narrow(triple(s.receivers[i].position).unit()), hit: true,
+            cell: [((id % s.camera.width) & 255).to_u8(), ((id / s.camera.width) & 255).to_u8()],
+        }
+        keys.push(ray.key()?)
+        indices.push(id)
+    }
+    let before = floki_gpu.integrator.warp_divergence(keys, indices)?
+    if s.settings.features.ser {
+        let scratch = Vec.filled<u32>(keys.len(), 0)
+        floki_gpu.integrator.reorder(keys, mut indices, mut scratch)?
+    }
+    let after = floki_gpu.integrator.warp_divergence(keys, indices)?
+    WorkOrder { indices: move indices, before, after }
+}
+
+priv fn pixel_seed(s: PreparedScene, frame: u32, i: u64, stream: u64) -> floki_core.Seed {
+    let key = (frame.to_u64() << 32) | (i << 4) | stream
+    floki_core.Seed { state: std.rand.splitmix_mix(key ^ std.rand.splitmix_mix(s.settings.seed.to_u64())) }
+}
+
+priv fn luminance(c: [f32; 3]) -> f32 { 0.272229 * c[0] + 0.674082 * c[1] + 0.053689 * c[2] }
+
+priv fn point(light: Emitter, uv: [f32; 2]) -> floki_gpu.lighting.Triple {
+    triple(light.corner).add(triple(light.span_u).scale(uv[0].to_f64())).add(triple(light.span_v).scale(uv[1].to_f64()))
+}
+
+priv fn projected(light: Emitter, delta: floki_gpu.lighting.Triple) -> f64 {
+    let area = triple(light.span_u).cross(triple(light.span_v))
+    let squared = delta.dot(delta)
+    if squared <= 1.0e-12 { return 0.0 }
+    if area.dot(area) == 0.0 { return 1.0 / squared }
+    std.f64.max(0.0, -area.dot(delta.unit())) / squared
+}
+
+priv fn target(s: PreparedScene, at: floki_gpu.integrator.Surface, delta: floki_gpu.lighting.Triple,
+    power: f64) -> floki_gpu.integrator.Evaluation {
+    let weight = power * triple(at.normal).dot(delta.unit()) / std.f64.PI
+    let visible = weight > 0.0 && floki_gpu.lighting.contact_ray(triple(at.position), delta, 1.0e-5,
+        std.f64.sqrt(delta.dot(delta)) - 1.0e-5, s.scene.blockers).is_none()
+    floki_gpu.integrator.Evaluation { value: weight.to_f32(), visible }
+}
+
+priv fn direct_target(s: PreparedScene, at: floki_gpu.integrator.Surface, sample: floki_gpu.integrator.LightSample)
+    -> floki_gpu.integrator.Evaluation {
+    let light = s.scene.emitters[sample.light_idx.to_u64()]
+    let delta = point(light, sample.sample_uv).sub(triple(at.position))
+    target(s, at, delta, luminance(light.intensity).to_f64() * projected(light, delta))
+}
+
+priv fn indirect_target(s: PreparedScene, at: floki_gpu.integrator.Surface, path: floki_gpu.integrator.Indirect)
+    -> floki_gpu.integrator.Evaluation {
+    let delta = triple(path.x_s).sub(triple(at.position))
+    let power = if triple(path.n_s).dot(delta) < 0.0 { luminance(path.outgoing) } else { 0.0 }
+    target(s, at, delta, power.to_f64())
+}
+
+priv struct Reservoirs {
+    direct: Vec<floki_gpu.integrator.DiReservoir> = []
+    indirect: Vec<floki_gpu.integrator.GiReservoir> = []
+}
+
+priv fn candidates(s: PreparedScene, frame: u32) -> Reservoirs fails { floki_core.FlokiError } {
+    let out = Reservoirs {}
+    let lights = s.scene.emitters.len().to_u32()
+    for i in 0..s.receivers.len() {
+        let at = s.receivers[i]
+        let seed = pixel_seed(s, frame, i, 0)
+        let di = if s.settings.features.direct {
+            floki_gpu.integrator.DiReservoir.initial(at, lights, mut seed,
+                { p, sample => direct_target(s, p, sample) })
+        } else {
+            let sample = floki_gpu.integrator.LightSample { light_idx: (seed.unit() * lights.to_f64()).to_u32(),
+                sample_uv: [seed.unit().to_f32(), seed.unit().to_f32()] }
+            let evaluation = direct_target(s, at, sample)
+            floki_gpu.integrator.DiReservoir { sample, m_count: 1,
+                final_weight: if evaluation.visible { lights.to_f32() } else { 0.0 } }
+        }
+        out.direct.push(di)
+        let count = s.scene.patches.len().to_f64()
+        let patch = s.scene.patches[(draw(s, frame, i, 0, mut seed)? * count).to_u64()]
+        let uv = [draw(s, frame, i, 1, mut seed)?.to_f32(), draw(s, frame, i, 2, mut seed)?.to_f32()]
+        let vertex = point(patch, uv)
+        let path = floki_gpu.integrator.Indirect { x_s: narrow(vertex), outgoing: patch.intensity,
+            n_s: narrow(triple(patch.span_u).cross(triple(patch.span_v)).unit()) }
+        let area = projected(patch, vertex.sub(triple(at.position)))
+        let pdf = if area > 0.0 { 1.0 / (area * count) } else { 0.0 }
+        out.indirect.push(floki_gpu.integrator.GiReservoir.initial(at, path, pdf.to_f32(),
+            { p, sample => indirect_target(s, p, sample) }))
+    }
+    out
+}
+
+/// Both reuse passes read immutable inputs. Spatial reads the complete
+/// temporal plane, never an in-place mix of earlier and later pixels.
+priv fn resample(s: PreparedScene, frame: u32, local: Reservoirs, sources: Reservoirs,
+    origins: [floki_gpu.integrator.Surface], temporal: bool) -> Reservoirs fails { floki_core.FlokiError } {
+    let out = Reservoirs {}
+    let size = s.settings.size
+    for i in 0..s.receivers.len() {
+        let seed = pixel_seed(s, frame, i, if temporal { 1 } else { 2 })
+        let at = s.receivers[i]
+        let stencil = if temporal {
+            floki_gpu.integrator.Neighborhood.temporal(size, i.to_u32(), at, origins, s.scene.hits[i].motion)?
+        } else {
+            floki_gpu.integrator.Neighborhood.spatial(size, i.to_u32(), origins, s.settings.taps, (seed.next() & 15).to_u32())?
+        }
+        let di = local.direct[i]
+        let gi = local.indirect[i]
+        if s.settings.features.direct {
+            di = di.reuse(at, stencil, origins, sources.direct, mut seed, { p, sample => direct_target(s, p, sample) })?
+        }
+        if s.settings.features.indirect {
+            gi = gi.reuse(at, stencil, origins, sources.indirect, mut seed, { p, path => indirect_target(s, p, path) })?
+        }
+        out.direct.push(di)
+        out.indirect.push(gi)
+    }
+    out
+}
