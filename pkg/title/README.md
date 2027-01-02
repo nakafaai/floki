@@ -6,7 +6,7 @@ A title is a separate Blood workspace. Keep its levels, action meanings and stat
 
 ## Define and validate a plan
 
-[`TitleSpec`](spec.blood) holds an ordered set of levels, targets and content bindings. Use `spec.validate()` or [`check_title(spec)`](check.blood) before use. Each `TitleIssue` identifies the problem and its element index. Header issues use `std.u64.MAX`.
+[`TitleSpec`](spec.blood) holds an ordered set of levels, targets and content bindings. Use [`spec.validate()`](check.blood) before use. Each `TitleIssue` identifies the problem and its element index. Header issues use `std.u64.MAX`.
 
 | Value | Contract |
 | --- | --- |
