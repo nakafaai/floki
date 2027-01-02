@@ -1275,6 +1275,8 @@ Each module gets up to 800 lines. Blank lines and ordinary comments count. Lines
 
 To compare a change with its base, pass [the previous table](standards/limits.blood) as the second file. For example, use `git show origin/main:pkg/cli/standards/limits.blood > previous.blood` and `./floki check-standards tree.txt previous.blood`. Existing exceptions must equal their measured sizes. Lower an entry when its module or folder shrinks and remove it once it meets the regular limit. The comparison rejects new or higher ceilings. When moving a module, count both its old and new folders and check the new path against the regular limits. Extract shared record layouts when two solvers need the same data. The [tetrahedral packer](../deformable/tet_kernels_pack.blood) emits one element format and one corner order for both integration methods.
 
+For example, the [cloth crossing audit](../deformable/crossings.blood) moved out of [the cloth solver](../deformable/ipc_cloth.blood). The solver's ceiling fell from 2,086 to 1,908 lines. The audit and its [tests](../deformable/crossings_tests.blood) each use the regular 800-line limit.
+
 ## Review a Windows v1 frame plan
 
 The [reference port](dx_frame_reference.blood) (`floki dx-frame reference ...`) and the [candidate](dx_frame_candidate.blood) (`floki dx-frame ...`) both submit the pinned v1 records through the Pure Blood D3D12 renderer (`GpuSession` and `DxFrameRenderer` respectively). The historical C D3D12 adapter has been retired, and the workspace compiles zero C or Objective-C sources.
