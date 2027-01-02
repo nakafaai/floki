@@ -4,7 +4,7 @@
 
 ## First-person and third-person controller
 
-[controller.blood](controller.blood) implements `PlayerController` and `CameraRig` on top of `floki_math`:
+[controller/player.blood](controller/player.blood), [controller/camera_rig.blood](controller/camera_rig.blood), and [controller/sweep.blood](controller/sweep.blood) implement `PlayerController`, `CameraRig`, and analytical swept capsule collision on top of `floki_math`:
 
 - Smooth FPS and TPS camera rig using `Quat`, `Mat4`, `perspective_reversed_z_infinite`, and Gribb-Hartmann `Frustum` extraction, with obstacle-clamped wall-peek lean and TPS spring-arm collision pull-in.
 - Exponential crouch eye-height transition with a standing ceiling clearance check against world AABB colliders.

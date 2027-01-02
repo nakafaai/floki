@@ -1,0 +1,451 @@
+/// Beat-synced 48 kHz adaptive music sequencer for `floki_audio`.
+namespace floki_audio
+
+@derive(Copy, Eq)
+pub enum MusicLayerKind {
+    Ambient,
+    Tension,
+    Chase,
+    Stinger,
+}
+
+pub fn MusicLayerKind.index(kind: MusicLayerKind) -> u64 {
+    match kind {
+        .Ambient => 0,
+        .Tension => 1,
+        .Chase => 2,
+        .Stinger => 3,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum QuantizeGrid {
+    Immediate,
+    NextBeat,
+    NextBar,
+    NextPhrase,
+}
+
+@derive(Copy, Eq)
+pub enum CrossfadeCurve {
+    Linear,
+    EqualPower,
+}
+
+@derive(Copy, Eq)
+pub struct MusicClockConfig {
+    pub bpm: f64 = 120.0
+    pub beats_per_bar: u32 = 4
+    pub bars_per_phrase: u32 = 4
+}
+
+pub struct MusicSection {
+    pub id: u32
+    pub ambient: Pcm
+    pub tension: Pcm
+    pub chase: Pcm
+    pub stinger: Option<Pcm> = .None
+}
+
+@derive(Copy)
+priv struct LayerRamp {
+    priv start_weight: f64
+    priv target_weight: f64
+    priv start_sample: u64
+    priv fade_samples: u64
+    priv curve: CrossfadeCurve
+}
+
+@derive(Copy)
+priv struct PendingTransition {
+    priv target_slot: u64
+    priv target_weights: [f64; 4]
+    priv trigger_sample: u64
+    priv fade_samples: u64
+    priv curve: CrossfadeCurve
+}
+
+@derive(Copy)
+priv struct SectionMix {
+    priv slot: u64
+    priv gains: [f64; 3]
+}
+
+priv struct ActiveStinger {
+    priv pcm: Pcm
+    priv trigger_sample: u64
+    priv frames: u64
+}
+
+/// Exact 48 kHz adaptive music engine supporting vertical multi-stem remixing
+/// and horizontal bar/beat/phrase-quantized section transitions.
+pub struct AdaptiveMusicSequencer {
+    priv clock: MusicClockConfig
+    priv boundaries: [u64; 3]
+    priv sections: Vec<MusicSection>
+    priv active_slot: u64
+    priv return_gains: [f64; 3] = [0.0; 3]
+    priv outgoing: Vec<SectionMix> = []
+    priv section_fade_start: u64 = 0
+    priv section_fade_samples: u64 = 0
+    priv section_fade_curve: CrossfadeCurve = .EqualPower
+    priv current_sample: u64 = 0
+    priv ramps: [LayerRamp; 4]
+    priv pending: Option<PendingTransition> = .None
+    priv stingers: Vec<ActiveStinger> = []
+    priv last_executed_transition: Option<u64> = .None
+}
+
+priv fn validate_stereo_stem(pcm: Pcm) -> u64 fails { floki_core.FlokiError } {
+    if pcm.channels != 2 { fail .Invalid { field: "music.stereo_required" } }
+    let frames = validate_pcm(pcm)?
+    if frames == 0 { fail .Invalid { field: "music.empty_stem" } }
+    frames
+}
+
+priv fn validate_weights(w: [f64; 4]) -> () fails { floki_core.FlokiError } {
+    for x in w {
+        if !std.f64.is_finite(x) || x < 0.0 || x > 2.0 {
+            fail .Invalid { field: "music.weight" }
+        }
+    }
+}
+
+pub fn AdaptiveMusicSequencer.new(
+    clock: MusicClockConfig,
+    sections: [MusicSection],
+    initial_section: u32,
+    initial_weights: [f64; 4],
+) -> AdaptiveMusicSequencer fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(clock.bpm) || clock.bpm < 20.0 || clock.bpm > 400.0 ||
+        clock.beats_per_bar == 0 || clock.bars_per_phrase == 0 {
+        fail .Invalid { field: "music.clock" }
+    }
+    let boundaries = next_music_boundaries(clock, [0; 3], 0)?
+    if sections.is_empty() { fail .Invalid { field: "music.sections" } }
+    validate_weights(initial_weights)?
+
+    let owned = Vec.with_capacity<MusicSection>(sections.len())
+    let initial_slot: Option<u64> = .None
+    for s in sections {
+        let _ = validate_stereo_stem(s.ambient)?
+        let _ = validate_stereo_stem(s.tension)?
+        let _ = validate_stereo_stem(s.chase)?
+        if s.stinger is .Some(st) { let _ = validate_stereo_stem(st)? }
+        if s.id == initial_section && initial_slot.is_none() { initial_slot = .Some(owned.len()) }
+        owned.push(s.clone())
+    }
+    let .Some(active_slot) = initial_slot else { fail .Invalid { field: "music.initial_section" } }
+
+    let ramps: [LayerRamp; 4] = [
+        LayerRamp { start_weight: initial_weights[0], target_weight: initial_weights[0], start_sample: 0, fade_samples: 0, curve: .EqualPower },
+        LayerRamp { start_weight: initial_weights[1], target_weight: initial_weights[1], start_sample: 0, fade_samples: 0, curve: .EqualPower },
+        LayerRamp { start_weight: initial_weights[2], target_weight: initial_weights[2], start_sample: 0, fade_samples: 0, curve: .EqualPower },
+        LayerRamp { start_weight: initial_weights[3], target_weight: initial_weights[3], start_sample: 0, fade_samples: 0, curve: .EqualPower },
+    ]
+    AdaptiveMusicSequencer {
+        clock,
+        boundaries,
+        sections: owned,
+        active_slot,
+        ramps,
+    }
+}
+
+pub fn AdaptiveMusicSequencer.current_sample(seq: AdaptiveMusicSequencer) -> u64 { seq.current_sample }
+
+pub fn AdaptiveMusicSequencer.active_section(seq: AdaptiveMusicSequencer) -> u32 { seq.sections[seq.active_slot].id }
+
+pub fn AdaptiveMusicSequencer.last_executed_transition_sample(seq: AdaptiveMusicSequencer) -> Option<u64> {
+    seq.last_executed_transition
+}
+
+pub fn AdaptiveMusicSequencer.samples_per_beat(seq: AdaptiveMusicSequencer) -> f64 {
+    FS * 60.0 / seq.clock.bpm
+}
+
+pub fn AdaptiveMusicSequencer.samples_per_bar(seq: AdaptiveMusicSequencer) -> f64 {
+    seq.samples_per_beat() * seq.clock.beats_per_bar.to_f64()
+}
+
+pub fn AdaptiveMusicSequencer.samples_per_phrase(seq: AdaptiveMusicSequencer) -> f64 {
+    seq.samples_per_bar() * seq.clock.bars_per_phrase.to_f64()
+}
+
+// Every binary64 BPM in [20, 400] is an integer multiple of 2^-48. Keep
+// that exact ratio through the absolute grid calculation, even for long
+// phrases whose sample numerator exceeds the range of a machine word.
+priv fn next_music_boundary(bpm: f64, beats: u64, now: u64) -> u64 fails { floki_core.FlokiError } {
+    let scale: u64 = 1u64 << 48
+    let tempo = (bpm * scale.to_f64()).to_u64()
+    let denominator = std.bigint.BigInt.from_u64(tempo)
+    let period = std.bigint.BigInt.from_u64((FS * 60.0).to_u64())
+        .mul(std.bigint.BigInt.from_u64(beats)).mul(std.bigint.BigInt.from_u64(scale))
+    // The last rounded boundary <= now has unrounded position < now + 1/2.
+    let limit = std.bigint.BigInt.from_u64(now).mul(denominator)
+        .add(std.bigint.BigInt.from_u64((tempo - 1) / 2))
+    let previous = limit.div(period) catch { _ => fail .OutOfRange }
+    let numerator = previous.add(std.bigint.BigInt.one()).mul(period)
+        .add(std.bigint.BigInt.from_u64(tempo / 2))
+    let rounded = numerator.div(denominator) catch { _ => fail .OutOfRange }
+    rounded.to_u64_checked() catch { _ => fail .OutOfRange }
+}
+
+// Refresh crossed grids once per block. Preflight all three before advancing
+// any playback state so a clock outside the u64 timeline fails atomically.
+priv fn next_music_boundaries(clock: MusicClockConfig, current: [u64; 3], now: u64)
+    -> [u64; 3] fails { floki_core.FlokiError } {
+    let bar = clock.beats_per_bar.to_u64()
+    let beats: [u64; 3] = [1, bar, bar * clock.bars_per_phrase.to_u64()]
+    let next = current
+    for i in 0u64..3 {
+        if next[i] <= now { next[i] = next_music_boundary(clock.bpm, beats[i], now)? }
+    }
+    next
+}
+
+/// Exact 48 kHz sample boundary for the requested quantization grid.
+pub fn AdaptiveMusicSequencer.next_boundary_sample(seq: AdaptiveMusicSequencer, grid: QuantizeGrid) -> u64 {
+    match grid {
+        .Immediate => seq.current_sample,
+        .NextBeat => seq.boundaries[0],
+        .NextBar => seq.boundaries[1],
+        .NextPhrase => seq.boundaries[2],
+    }
+}
+
+priv fn section_slot(seq: AdaptiveMusicSequencer, id: u32) -> Option<u64> {
+    for i in 0u64..seq.sections.len() {
+        if seq.sections[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn eval_ramp(ramp: LayerRamp, sample: u64) -> f64 {
+    if ramp.fade_samples == 0 || ramp.target_weight == ramp.start_weight {
+        return ramp.target_weight
+    }
+    if sample <= ramp.start_sample {
+        return ramp.start_weight
+    }
+    let elapsed = sample - ramp.start_sample
+    if elapsed >= ramp.fade_samples { return ramp.target_weight }
+    let u = elapsed.to_f64() / ramp.fade_samples.to_f64()
+    match ramp.curve {
+        .Linear => std.f64.lerp(ramp.start_weight, ramp.target_weight, u),
+        .EqualPower => {
+            let angle = 0.5 * std.f64.PI * u
+            let (sn, cs) = std.f64.sin_cos(angle)
+            // This is a single stem. Interpolate powers, then convert to gain.
+            std.f64.hypot(ramp.start_weight * cs, ramp.target_weight * sn)
+        },
+    }
+}
+
+/// Queue a horizontal/vertical music transition quantized to the chosen musical grid.
+pub fn AdaptiveMusicSequencer.queue_transition(
+    mut seq: AdaptiveMusicSequencer,
+    target_section: u32,
+    target_weights: [f64; 4],
+    grid: QuantizeGrid,
+    fade_samples: u64,
+    curve: CrossfadeCurve,
+) -> u64 fails { floki_core.FlokiError } {
+    let .Some(target_slot) = section_slot(seq, target_section) else { fail .Invalid { field: "music.target_section" } }
+    validate_weights(target_weights)?
+    let trigger_sample = seq.next_boundary_sample(grid)
+    seq.pending = .Some(PendingTransition {
+        target_slot,
+        target_weights,
+        trigger_sample,
+        fade_samples,
+        curve,
+    })
+    trigger_sample
+}
+
+/// Change the destination stem weights and stinger gain from the current sample.
+/// A section fade retains the starting gains captured at its trigger.
+pub fn AdaptiveMusicSequencer.set_layer_weights(
+    mut seq: AdaptiveMusicSequencer,
+    target_weights: [f64; 4],
+    fade_samples: u64,
+    curve: CrossfadeCurve,
+) -> () fails { floki_core.FlokiError } {
+    validate_weights(target_weights)?
+    let now = seq.current_sample
+    for i in 0u64..4 {
+        let cur = eval_ramp(seq.ramps[i], now)
+        seq.ramps[i] = LayerRamp {
+            start_weight: cur,
+            target_weight: target_weights[i],
+            start_sample: now,
+            fade_samples,
+            curve,
+        }
+    }
+}
+
+/// Schedule a one-shot stereo stinger on the requested quantization grid.
+pub fn AdaptiveMusicSequencer.trigger_stinger(
+    mut seq: AdaptiveMusicSequencer,
+    stinger: Pcm,
+    grid: QuantizeGrid,
+) -> u64 fails { floki_core.FlokiError } {
+    let frames = validate_stereo_stem(stinger)?
+    let trigger_sample = seq.next_boundary_sample(grid)
+    if frames > std.u64.MAX - trigger_sample { fail .OutOfRange }
+    seq.stingers.push(ActiveStinger { pcm: stinger.clone(), trigger_sample, frames })
+    trigger_sample
+}
+
+priv fn sample_looped_stereo(pcm: Pcm, sample: u64) -> (f64, f64) {
+    let frames = pcm.samples.len() / 2
+    let idx = (sample % frames) * 2
+    (pcm.samples[idx].to_f64(), pcm.samples[idx + 1].to_f64())
+}
+
+priv fn render_section_sample(sec: MusicSection, sample: u64, weights: [f64; 3]) -> (f64, f64) {
+    let (al, ar) = sample_looped_stereo(sec.ambient, sample)
+    let (tl, tr) = sample_looped_stereo(sec.tension, sample)
+    let (cl, cr) = sample_looped_stereo(sec.chase, sample)
+    let l = al * weights[0] + tl * weights[1] + cl * weights[2]
+    let r = ar * weights[0] + tr * weights[1] + cr * weights[2]
+    (l, r)
+}
+
+priv fn section_envelope(seq: AdaptiveMusicSequencer) -> (f64, f64) {
+    let elapsed = seq.current_sample - seq.section_fade_start
+    if elapsed >= seq.section_fade_samples { return (0.0, 1.0) }
+    let u = elapsed.to_f64() / seq.section_fade_samples.to_f64()
+    match seq.section_fade_curve {
+        .Linear => (1.0 - u, u),
+        .EqualPower => {
+            let (s, c) = std.f64.sin_cos(0.5 * std.f64.PI * u)
+            (c, s)
+        },
+    }
+}
+
+// One section slot has one playback phase. On a revisit, interpolate its
+// per-stem gains before reading the recording, including at the next trigger.
+priv fn active_stem_gains(seq: AdaptiveMusicSequencer, old_gain: f64, active_gain: f64) -> [f64; 3] {
+    let gains: [f64; 3] = [0.0; 3]
+    for k in 0u64..3 {
+        let target = eval_ramp(seq.ramps[k], seq.current_sample)
+        let start = seq.return_gains[k]
+        if old_gain == 0.0 || start == target {
+            gains[k] = target
+        } else if start == 0.0 {
+            gains[k] = active_gain * target
+        } else {
+            let from = old_gain * start
+            let to = active_gain * target
+            gains[k] = match seq.section_fade_curve {
+                .Linear => from + to,
+                .EqualPower => std.f64.hypot(from, to),
+            }
+        }
+    }
+    gains
+}
+
+// Keep the active slot out of the outgoing list. If the destination is
+// already audible, exchange its slot with the section we're leaving.
+priv fn begin_section_fade(mut seq: AdaptiveMusicSequencer, tr: PendingTransition) {
+    let (old_gain, active_gain) = section_envelope(seq)
+    let returning: [f64; 3] = [0.0; 3]
+    if tr.fade_samples == 0 || old_gain == 0.0 { seq.outgoing.clear() }
+    if tr.fade_samples > 0 {
+        let current = SectionMix { slot: seq.active_slot, gains: active_stem_gains(seq, old_gain, active_gain) }
+        let exchanged = false
+        for mix in mut seq.outgoing {
+            for k in 0u64..3 { mix.gains[k] *= old_gain }
+            if mix.slot == tr.target_slot {
+                returning = mix.gains
+                mix = current
+                exchanged = true
+            }
+        }
+        if !exchanged { seq.outgoing.push(current) }
+    }
+    seq.return_gains = returning
+    seq.active_slot = tr.target_slot
+    seq.section_fade_start = seq.current_sample
+    seq.section_fade_samples = tr.fade_samples
+    seq.section_fade_curve = tr.curve
+}
+
+/// Render `frames` stereo samples at 48 kHz, executing queued transitions on their
+/// exact sample boundary even mid-block.
+pub fn AdaptiveMusicSequencer.render_block(mut seq: AdaptiveMusicSequencer, frames: u64)
+    -> Pcm fails { floki_core.FlokiError } {
+    if frames == 0 || frames > std.u64.MAX / 8 { fail .Invalid { field: "music.frames" } }
+    let end = seq.current_sample.checked_add(frames) catch { _ => fail .OutOfRange }
+    seq.boundaries = next_music_boundaries(seq.clock, seq.boundaries, end)?
+    let out = Vec.with_capacity<f32>(frames * 2)
+
+    for _ in 0u64..frames {
+        let now = seq.current_sample
+
+        // Check if a pending quantized transition fires on this exact sample.
+        if seq.pending is .Some(tr) {
+            if now >= tr.trigger_sample {
+                let horizontal = tr.target_slot != seq.active_slot
+                if horizontal { begin_section_fade(mut seq, tr) }
+                for k in 0u64..4 {
+                    let cur = eval_ramp(seq.ramps[k], now)
+                    // The section envelope fades two independent mixes. Stingers
+                    // have their own timeline and always use a vertical ramp.
+                    let section_stem = horizontal && k != MusicLayerKind.Stinger.index()
+                    seq.ramps[k] = LayerRamp {
+                        start_weight: cur,
+                        target_weight: tr.target_weights[k],
+                        start_sample: now,
+                        fade_samples: if section_stem { 0 } else { tr.fade_samples },
+                        curve: tr.curve,
+                    }
+                }
+                seq.last_executed_transition = .Some(now)
+                seq.pending = .None
+            }
+        }
+
+        let (old_gain, active_gain) = section_envelope(seq)
+        let w = active_stem_gains(seq, old_gain, active_gain)
+        let stinger_gain = eval_ramp(seq.ramps[3], now)
+        let (al, ar) = render_section_sample(seq.sections[seq.active_slot], now, w)
+        let mix_l = al
+        let mix_r = ar
+
+        if old_gain == 0.0 { seq.outgoing.clear() }
+        for mix in seq.outgoing {
+            let (l, r) = render_section_sample(seq.sections[mix.slot], now, mix.gains)
+            mix_l += l * old_gain
+            mix_r += r * old_gain
+        }
+
+        // Mix any active stingers at exact trigger offset.
+        for st in seq.stingers {
+            if now >= st.trigger_sample && now < st.trigger_sample + st.frames {
+                let off = (now - st.trigger_sample) * 2
+                mix_l += st.pcm.samples[off].to_f64() * stinger_gain
+                mix_r += st.pcm.samples[off + 1].to_f64() * stinger_gain
+            }
+        }
+
+        out.push(mix_l.to_f32())
+        out.push(mix_r.to_f32())
+        seq.current_sample += 1
+    }
+
+    // Prune completed stingers.
+    let active_stingers = Vec.new<ActiveStinger>()
+    for st in seq.stingers {
+        if seq.current_sample < st.trigger_sample + st.frames {
+            active_stingers.push(st.clone())
+        }
+    }
+    seq.stingers = active_stingers
+    Pcm { channels: 2, samples: out }
+}

@@ -1,0 +1,496 @@
+/// `.ftake` v1 binary manifest, superblock, chunk table wire framing, and
+/// zero-solver `inspect_bytes()` implementation.
+namespace floki_cache
+
+@derive(Copy, Eq)
+priv struct ChunkTableEntry {
+    priv id: ChunkId
+    priv codec: u8
+    priv raw_bytes: u32
+    priv stored_bytes: u32
+    priv data_offset: u64
+}
+
+priv struct DecodedManifest {
+    priv header: TakeHeader
+    priv lineage: Vec<BranchLineageEntry>
+    priv ticks: Vec<TickRecord>
+    priv checkpoints: Vec<CheckpointRef>
+}
+
+@derive(Eq)
+priv struct ParsedSuperblock {
+    priv version: u32
+    priv flags: u8
+    priv manifest_offset: u64
+    priv manifest_len: u64
+    priv chunk_table_offset: u64
+    priv chunk_table_len: u64
+    priv chunk_data_offset: u64
+    priv chunk_data_len: u64
+    priv manifest_hash: ChunkId
+    priv file_hash: ChunkId
+}
+
+priv fn compute_tick_digest(
+    tick: u64,
+    channels: [TickChannelRef],
+    checkpoint_chunk: Option<ChunkId>,
+) -> ChunkId {
+    let buf = Vec.new<u8>()
+    buf.push_str("floki.ftake.tick.v1")
+    buf.push_u64_le(tick)
+    buf.push_u32_le(channels.len().to_u32())
+    for ch in channels {
+        buf.push(ch.channel.code())
+        buf.push(ch.mode.code())
+        ch.chunk_id.push_bytes(mut buf)
+        buf.push_u64_le(ch.base_tick)
+        buf.push_u64_le(ch.raw_bytes)
+    }
+    match checkpoint_chunk {
+        .Some(cid) => {
+            buf.push(1)
+            cid.push_bytes(mut buf)
+        },
+        .None => buf.push(0),
+    }
+    ChunkId.from_bytes(buf.view_of())
+}
+
+priv fn push_lp_str(mut out: Vec<u8>, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn read_lp_str(mut r: std.bytes.Reader, field: str) -> str fails { Error } {
+    let .Some(len_u32) = r.u32_le() else { fail .Truncated { field: field.clone() } }
+    let .Some(slice) = r.take(len_u32.to_u64()) else { fail .Truncated { field: field.clone() } }
+    std.text.from_utf8_slice(slice) catch { _ => fail .CorruptStream { detail: field.clone() } }
+}
+
+priv fn read_chunk_id(mut r: std.bytes.Reader, field: str) -> ChunkId fails { Error } {
+    let .Some(slice) = r.take(CHUNK_ID_BYTES) else { fail .Truncated { field: field.clone() } }
+    ChunkId.from_slice(slice)?
+}
+
+priv fn encode_manifest_bytes(
+    header: TakeHeader,
+    lineage: [BranchLineageEntry],
+    ticks: [TickRecord],
+    checkpoints: [CheckpointRef],
+) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_u64_le(header.clock_num)
+    out.push_u64_le(header.clock_den)
+    out.push_u32_le(header.substeps_per_tick)
+    out.push_u32_le(header.checkpoint_interval)
+    out.push_u64_le(header.world_seed)
+    out.push_u64_le(header.branch_tick)
+    header.parent_take_hash.push_bytes(mut out)
+    push_lp_str(mut out, header.engine_tag)
+    push_lp_str(mut out, header.branch_tag)
+    out.push(if header.compress { 1 } else { 0 })
+
+    out.push_u32_le(lineage.len().to_u32())
+    for entry in lineage {
+        push_lp_str(mut out, entry.branch_tag)
+        push_lp_str(mut out, entry.take_hash)
+        out.push_u64_le(entry.branch_tick)
+        out.push_u64_le(entry.world_seed)
+    }
+
+    out.push_u32_le(ticks.len().to_u32())
+    for rec in ticks {
+        out.push_u64_le(rec.tick)
+        out.push_u32_le(rec.channels.len().to_u32())
+        for ch in rec.channels {
+            out.push(ch.channel.code())
+            out.push(ch.mode.code())
+            ch.chunk_id.push_bytes(mut out)
+            out.push_u64_le(ch.base_tick)
+            out.push_u64_le(ch.raw_bytes)
+        }
+        match rec.checkpoint_chunk {
+            .Some(cid) => {
+                out.push(1)
+                cid.push_bytes(mut out)
+            },
+            .None => out.push(0),
+        }
+        rec.tick_digest.push_bytes(mut out)
+    }
+
+    out.push_u32_le(checkpoints.len().to_u32())
+    for cp in checkpoints {
+        out.push_u64_le(cp.tick)
+        cp.chunk_id.push_bytes(mut out)
+        cp.solver_hash.push_bytes(mut out)
+    }
+    out
+}
+
+priv fn decode_manifest_bytes(bytes: [u8]) -> DecodedManifest fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(clock_num) = r.u64_le() else { fail .Truncated { field: "manifest.clock_num" } }
+    let .Some(clock_den) = r.u64_le() else { fail .Truncated { field: "manifest.clock_den" } }
+    let .Some(substeps_per_tick) = r.u32_le() else { fail .Truncated { field: "manifest.substeps" } }
+    let .Some(checkpoint_interval) = r.u32_le() else { fail .Truncated { field: "manifest.ckpt_interval" } }
+    let .Some(world_seed) = r.u64_le() else { fail .Truncated { field: "manifest.seed" } }
+    let .Some(branch_tick) = r.u64_le() else { fail .Truncated { field: "manifest.branch_tick" } }
+    let parent_take_hash = read_chunk_id(mut r, "manifest.parent_hash")?
+    let engine_tag = read_lp_str(mut r, "manifest.engine_tag")?
+    let branch_tag = read_lp_str(mut r, "manifest.branch_tag")?
+    let .Some(comp_byte) = r.u8() else { fail .Truncated { field: "manifest.compress" } }
+    if comp_byte > 1 { fail .CorruptStream { detail: "manifest.compress" } }
+
+    let header = TakeHeader {
+        clock_num, clock_den, substeps_per_tick, checkpoint_interval,
+        world_seed, branch_tick, parent_take_hash, engine_tag, branch_tag,
+        compress: comp_byte == 1,
+    }
+    header.validate()?
+
+    let .Some(lin_count) = r.u32_le() else { fail .Truncated { field: "manifest.lineage_count" } }
+    let lineage = Vec.with_capacity<BranchLineageEntry>(lin_count.to_u64())
+    for _ in 0u64..lin_count.to_u64() {
+        let bt = read_lp_str(mut r, "lineage.branch_tag")?
+        let th = read_lp_str(mut r, "lineage.take_hash")?
+        let .Some(ft) = r.u64_le() else { fail .Truncated { field: "lineage.branch_tick" } }
+        let .Some(ws) = r.u64_le() else { fail .Truncated { field: "lineage.world_seed" } }
+        lineage.push(BranchLineageEntry { branch_tag: bt, take_hash: th, branch_tick: ft, world_seed: ws })
+    }
+
+    let .Some(tick_count) = r.u32_le() else { fail .Truncated { field: "manifest.tick_count" } }
+    let ticks = Vec.with_capacity<TickRecord>(tick_count.to_u64())
+    for i in 0u64..tick_count.to_u64() {
+        let .Some(tick) = r.u64_le() else { fail .Truncated { field: "tick.index" } }
+        if i > 0 && tick <= ticks[i - 1].tick { fail .CorruptStream { detail: "tick.order" } }
+        let .Some(ch_count) = r.u32_le() else { fail .Truncated { field: "tick.ch_count" } }
+        let channels = Vec.with_capacity<TickChannelRef>(ch_count.to_u64())
+        for _ in 0u64..ch_count.to_u64() {
+            let .Some(ch_code) = r.u8() else { fail .Truncated { field: "tick.ch_code" } }
+            let .Some(mode_code) = r.u8() else { fail .Truncated { field: "tick.mode" } }
+            let chunk_id = read_chunk_id(mut r, "tick.chunk_id")?
+            let .Some(base_tick) = r.u64_le() else { fail .Truncated { field: "tick.base_tick" } }
+            let .Some(raw_bytes) = r.u64_le() else { fail .Truncated { field: "tick.raw_bytes" } }
+            channels.push(TickChannelRef {
+                channel: ChannelKind.from_code(ch_code)?,
+                mode: StorageMode.from_code(mode_code)?,
+                chunk_id,
+                base_tick,
+                raw_bytes,
+            })
+        }
+        let .Some(has_cp) = r.u8() else { fail .Truncated { field: "tick.has_cp" } }
+        let checkpoint_chunk: Option<ChunkId> = if has_cp == 1 {
+            .Some(read_chunk_id(mut r, "tick.cp_chunk")?)
+        } else if has_cp == 0 {
+            .None
+        } else {
+            fail .CorruptStream { detail: "tick.has_cp" }
+        }
+        let stored_digest = read_chunk_id(mut r, "tick.digest")?
+        let expected_digest = compute_tick_digest(tick, channels.view_of(), checkpoint_chunk)
+        if stored_digest != expected_digest {
+            fail .DigestMismatch {
+                section: "tick",
+                expected: expected_digest.to_hex(),
+                actual: stored_digest.to_hex(),
+            }
+        }
+        ticks.push(TickRecord { tick, channels: move channels, checkpoint_chunk, tick_digest: stored_digest })
+    }
+
+    let .Some(cp_count) = r.u32_le() else { fail .Truncated { field: "manifest.cp_count" } }
+    let checkpoints = Vec.with_capacity<CheckpointRef>(cp_count.to_u64())
+    for _ in 0u64..cp_count.to_u64() {
+        let .Some(tick) = r.u64_le() else { fail .Truncated { field: "cp.tick" } }
+        let chunk_id = read_chunk_id(mut r, "cp.chunk_id")?
+        let solver_hash = read_chunk_id(mut r, "cp.solver_hash")?
+        checkpoints.push(CheckpointRef { tick, chunk_id, solver_hash })
+    }
+
+    if !r.is_empty() { fail .TrailingBytes { count: r.remaining() } }
+    DecodedManifest { header, lineage: move lineage, ticks: move ticks, checkpoints: move checkpoints }
+}
+
+priv fn compute_file_blake3(superblock_prefix_96: [u8], body: [u8]) -> ChunkId {
+    let h = std.hash.Blake3.new()
+    h.update(superblock_prefix_96)
+    h.update(body)
+    ChunkId { bytes: h.finish() }
+}
+
+priv fn serialize_ftake(
+    header: TakeHeader,
+    lineage: [BranchLineageEntry],
+    ticks: [TickRecord],
+    checkpoints: [CheckpointRef],
+    store: ChunkStore,
+    is_branch_delta: bool,
+) -> Vec<u8> {
+    let manifest = encode_manifest_bytes(header, lineage, ticks, checkpoints)
+    let manifest_hash = ChunkId.from_bytes(manifest.view_of())
+
+    let chunk_ids = store.ordered_ids()
+    let chunk_table = Vec.with_capacity<u8>(4 + chunk_ids.len() * 52)
+    let chunk_data = Vec.new<u8>()
+    chunk_table.push_u32_le(chunk_ids.len().to_u32())
+
+    for cid in chunk_ids {
+        let .Some(rec) = store.record_view(cid) else { continue }
+        let data_offset = chunk_data.len()
+        rec.id.push_bytes(mut chunk_table)
+        chunk_table.push(rec.codec)
+        chunk_table.push(0)
+        chunk_table.push(0)
+        chunk_table.push(0)
+        chunk_table.push_u32_le(rec.raw_bytes)
+        chunk_table.push_u32_le(rec.stored_bytes)
+        chunk_table.push_u64_le(data_offset)
+        for b in rec.payload { chunk_data.push(b) }
+    }
+
+    let manifest_offset = FTAKE_SUPERBLOCK_BYTES
+    let manifest_len = manifest.len()
+    let chunk_table_offset = manifest_offset + manifest_len
+    let chunk_table_len = chunk_table.len()
+    let chunk_data_offset = chunk_table_offset + chunk_table_len
+    let chunk_data_len = chunk_data.len()
+
+    let flags: u8 = 0
+    if header.compress { flags |= FTAKE_FLAG_COMPRESSED }
+    if is_branch_delta { flags |= FTAKE_FLAG_BRANCH_DELTA }
+
+    let prefix96 = Vec.with_capacity<u8>(96)
+    for m in FTAKE_MAGIC { prefix96.push(m) }
+    prefix96.push_u32_le(FTAKE_FORMAT_VERSION)
+    prefix96.push(FTAKE_ENDIAN_LITTLE)
+    prefix96.push(flags)
+    prefix96.push_u16_le(0)
+    prefix96.push_u64_le(manifest_offset)
+    prefix96.push_u64_le(manifest_len)
+    prefix96.push_u64_le(chunk_table_offset)
+    prefix96.push_u64_le(chunk_table_len)
+    prefix96.push_u64_le(chunk_data_offset)
+    prefix96.push_u64_le(chunk_data_len)
+    manifest_hash.push_bytes(mut prefix96)
+
+    let body = Vec.with_capacity<u8>(manifest_len + chunk_table_len + chunk_data_len)
+    for b in manifest { body.push(b) }
+    for b in chunk_table { body.push(b) }
+    for b in chunk_data { body.push(b) }
+
+    let file_hash = compute_file_blake3(prefix96.view_of(), body.view_of())
+
+    let out = Vec.with_capacity<u8>(FTAKE_SUPERBLOCK_BYTES + body.len())
+    for b in prefix96 { out.push(b) }
+    file_hash.push_bytes(mut out)
+    for b in body { out.push(b) }
+    out
+}
+
+priv fn parse_superblock(bytes: [u8]) -> ParsedSuperblock fails { Error } {
+    if bytes.len() < FTAKE_SUPERBLOCK_BYTES {
+        fail .Truncated { field: "ftake.superblock" }
+    }
+    for i in 0u64..8 {
+        if bytes[i] != FTAKE_MAGIC[i] { fail .InvalidMagic }
+    }
+    let r = std.bytes.Reader.new(bytes[8..FTAKE_SUPERBLOCK_BYTES])
+    let .Some(version) = r.u32_le() else { fail .Truncated { field: "ftake.version" } }
+    if version != FTAKE_FORMAT_VERSION { fail .UnsupportedVersion { version } }
+    let .Some(endian) = r.u8() else { fail .Truncated { field: "ftake.endian" } }
+    if endian != FTAKE_ENDIAN_LITTLE { fail .UnsupportedEndianness { endianness: endian } }
+    let .Some(flags) = r.u8() else { fail .Truncated { field: "ftake.flags" } }
+    let valid_flags = FTAKE_FLAG_COMPRESSED | FTAKE_FLAG_BRANCH_DELTA
+    if (flags & valid_flags) != flags {
+        fail .CorruptStream { detail: "ftake.flags" }
+    }
+    let .Some(reserved) = r.u16_le() else { fail .Truncated { field: "ftake.reserved" } }
+    if reserved != 0 { fail .CorruptStream { detail: "ftake.reserved" } }
+    let .Some(manifest_offset) = r.u64_le() else { fail .Truncated { field: "ftake.manifest_offset" } }
+    let .Some(manifest_len) = r.u64_le() else { fail .Truncated { field: "ftake.manifest_len" } }
+    let .Some(chunk_table_offset) = r.u64_le() else { fail .Truncated { field: "ftake.chunk_table_offset" } }
+    let .Some(chunk_table_len) = r.u64_le() else { fail .Truncated { field: "ftake.chunk_table_len" } }
+    let .Some(chunk_data_offset) = r.u64_le() else { fail .Truncated { field: "ftake.chunk_data_offset" } }
+    let .Some(chunk_data_len) = r.u64_le() else { fail .Truncated { field: "ftake.chunk_data_len" } }
+    let manifest_hash = read_chunk_id(mut r, "ftake.manifest_hash")?
+    let file_hash = read_chunk_id(mut r, "ftake.file_hash")?
+
+    let total = bytes.len()
+    if manifest_offset != FTAKE_SUPERBLOCK_BYTES { fail .CorruptStream { detail: "ftake.manifest_offset" } }
+    let m_end = std.u64.checked_add(manifest_offset, manifest_len) catch { _ => fail .CorruptStream { detail: "ftake.bounds" } }
+    if m_end > total || chunk_table_offset != m_end { fail .Truncated { field: "ftake.manifest" } }
+    let ct_end = std.u64.checked_add(chunk_table_offset, chunk_table_len) catch { _ => fail .CorruptStream { detail: "ftake.bounds" } }
+    if ct_end > total || chunk_data_offset != ct_end { fail .Truncated { field: "ftake.chunk_table" } }
+    let cd_end = std.u64.checked_add(chunk_data_offset, chunk_data_len) catch { _ => fail .CorruptStream { detail: "ftake.bounds" } }
+    if cd_end > total { fail .Truncated { field: "ftake.chunk_data" } }
+    if cd_end < total { fail .TrailingBytes { count: total - cd_end } }
+
+    let actual_file_hash = compute_file_blake3(bytes[0..96], bytes[FTAKE_SUPERBLOCK_BYTES..total])
+    if actual_file_hash != file_hash {
+        fail .DigestMismatch {
+            section: "file",
+            expected: file_hash.to_hex(),
+            actual: actual_file_hash.to_hex(),
+        }
+    }
+
+    let manifest_slice = bytes[manifest_offset..m_end]
+    let actual_manifest_hash = ChunkId.from_bytes(manifest_slice)
+    if actual_manifest_hash != manifest_hash {
+        fail .DigestMismatch {
+            section: "manifest",
+            expected: manifest_hash.to_hex(),
+            actual: actual_manifest_hash.to_hex(),
+        }
+    }
+
+    ParsedSuperblock {
+        version, flags, manifest_offset, manifest_len,
+        chunk_table_offset, chunk_table_len,
+        chunk_data_offset, chunk_data_len,
+        manifest_hash, file_hash,
+    }
+}
+
+priv fn parse_chunk_table(table_bytes: [u8], chunk_data_len: u64) -> Vec<ChunkTableEntry> fails { Error } {
+    let r = std.bytes.Reader.new(table_bytes)
+    let .Some(count_u32) = r.u32_le() else { fail .Truncated { field: "chunk_table.count" } }
+    let count = count_u32.to_u64()
+    if r.remaining() != count * 52 { fail .CorruptStream { detail: "chunk_table.size" } }
+    let entries = Vec.with_capacity<ChunkTableEntry>(count)
+    for _ in 0..count {
+        let id = read_chunk_id(mut r, "chunk_table.id")?
+        let .Some(codec) = r.u8() else { fail .Truncated { field: "chunk_table.codec" } }
+        let .Some(p0) = r.u8() else { fail .Truncated { field: "chunk_table.pad" } }
+        let .Some(p1) = r.u8() else { fail .Truncated { field: "chunk_table.pad" } }
+        let .Some(p2) = r.u8() else { fail .Truncated { field: "chunk_table.pad" } }
+        if p0 != 0 || p1 != 0 || p2 != 0 { fail .CorruptStream { detail: "chunk_table.pad" } }
+        let .Some(raw_bytes) = r.u32_le() else { fail .Truncated { field: "chunk_table.raw_bytes" } }
+        let .Some(stored_bytes) = r.u32_le() else { fail .Truncated { field: "chunk_table.stored_bytes" } }
+        let .Some(data_offset) = r.u64_le() else { fail .Truncated { field: "chunk_table.data_offset" } }
+        let end = std.u64.checked_add(data_offset, stored_bytes.to_u64()) catch {
+            _ => fail .CorruptStream { detail: "chunk_table.offset_overflow" },
+        }
+        if end > chunk_data_len { fail .Truncated { field: "chunk_table.data_bounds" } }
+        entries.push(ChunkTableEntry { id, codec, raw_bytes, stored_bytes, data_offset })
+    }
+    entries
+}
+
+/// Zero-solver `.ftake` container inspection.
+///
+/// Reads ONLY the 128-byte superblock, manifest index, and chunk table metadata
+/// (never decompressing chunk payloads and never instantiating any solver),
+/// validates whole-file and manifest BLAKE3 integrity, and produces a
+/// deterministic JSON-serializable summary.
+pub fn inspect_bytes(bytes: [u8]) -> TakeInspection fails { Error } {
+    let sb = parse_superblock(bytes)?
+    let manifest_slice = bytes[sb.manifest_offset..(sb.manifest_offset + sb.manifest_len)]
+    let decoded = decode_manifest_bytes(manifest_slice)?
+    let table_slice = bytes[sb.chunk_table_offset..(sb.chunk_table_offset + sb.chunk_table_len)]
+    let table = parse_chunk_table(table_slice, sb.chunk_data_len)?
+
+    let stored_ids = Set.new<ChunkId>()
+    let unique_raw_bytes: u64 = 0
+    let stored_payload_bytes: u64 = 0
+    for entry in table {
+        let _ = stored_ids.insert(entry.id)
+        unique_raw_bytes += entry.raw_bytes.to_u64()
+        stored_payload_bytes += entry.stored_bytes.to_u64()
+    }
+
+    let inherited_ids = Set.new<ChunkId>()
+    let logical_chunk_refs: u64 = 0
+    let logical_raw_bytes: u64 = 0
+
+    let all_channels: [ChannelKind; 5] = [
+        .RigidPose, .DeformableVerts, .VolumeBrick, .CouplingEvent, .Checkpoint,
+    ]
+    let ch_refs = Vec.filled<u64>(5, 0)
+    let ch_deltas = Vec.filled<u64>(5, 0)
+    let ch_bytes = Vec.filled<u64>(5, 0)
+
+    for rec in decoded.ticks {
+        for cref in rec.channels {
+            logical_chunk_refs += 1
+            logical_raw_bytes += cref.raw_bytes
+            if !stored_ids.contains(cref.chunk_id) {
+                let _ = inherited_ids.insert(cref.chunk_id)
+            }
+            let ci = (cref.channel.code() - 1).to_u64()
+            ch_refs[ci] += 1
+            if cref.mode == .SparseDelta { ch_deltas[ci] += 1 }
+            ch_bytes[ci] += cref.raw_bytes
+        }
+        if rec.checkpoint_chunk is .Some(cid) {
+            if !stored_ids.contains(cid) {
+                let _ = inherited_ids.insert(cid)
+            }
+        }
+    }
+
+    let channel_stats = Vec.new<ChannelStat>()
+    for i in 0u64..5 {
+        if ch_refs[i] > 0 {
+            channel_stats.push(ChannelStat {
+                channel: all_channels[i].name(),
+                tick_refs: ch_refs[i],
+                delta_refs: ch_deltas[i],
+                logical_raw_bytes: ch_bytes[i],
+            })
+        }
+    }
+
+    let checkpoint_ticks = Vec.with_capacity<u64>(decoded.checkpoints.len())
+    for cp in decoded.checkpoints { checkpoint_ticks.push(cp.tick) }
+
+    let tick_count = decoded.ticks.len()
+    let first_tick: u64 = if tick_count > 0 { decoded.ticks[0].tick } else { 0 }
+    let last_tick: u64 = if tick_count > 0 { decoded.ticks[tick_count - 1].tick } else { 0 }
+
+    let dedup_ratio = if unique_raw_bytes > 0 {
+        logical_raw_bytes.to_f64() / unique_raw_bytes.to_f64()
+    } else {
+        1.0
+    }
+    let compression_ratio = if stored_payload_bytes > 0 {
+        logical_raw_bytes.to_f64() / stored_payload_bytes.to_f64()
+    } else {
+        1.0
+    }
+
+    TakeInspection {
+        format_version: sb.version,
+        clock_hz_num: decoded.header.clock_num,
+        clock_hz_den: decoded.header.clock_den,
+        substeps_per_tick: decoded.header.substeps_per_tick,
+        checkpoint_interval: decoded.header.checkpoint_interval,
+        engine_tag: decoded.header.engine_tag,
+        branch_tag: decoded.header.branch_tag,
+        world_seed: decoded.header.world_seed,
+        branch_tick: decoded.header.branch_tick,
+        parent_take_hash: decoded.header.parent_take_hash.to_hex(),
+        manifest_hash: sb.manifest_hash.to_hex(),
+        is_branch_delta: (sb.flags & FTAKE_FLAG_BRANCH_DELTA) != 0,
+        tick_count,
+        first_tick,
+        last_tick,
+        unique_chunks: table.len(),
+        inherited_prefix_chunks: inherited_ids.len(),
+        logical_chunk_refs,
+        logical_raw_bytes,
+        unique_raw_bytes,
+        stored_payload_bytes,
+        total_archive_bytes: bytes.len(),
+        dedup_ratio,
+        compression_ratio,
+        checkpoint_ticks: move checkpoint_ticks,
+        lineage: move decoded.lineage,
+        channels: move channel_stats,
+        integrity: "VERIFIED",
+    }
+}

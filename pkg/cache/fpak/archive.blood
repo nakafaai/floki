@@ -1,0 +1,538 @@
+/// `.fpak` v1 archive builder, reusable `FpakIndex`, streaming range reader,
+/// and zero-decompress container inspection.
+namespace floki_cache
+
+/// Content-addressed chunked `.fpak` v1 streaming asset archive with O(1)
+/// path and BLAKE3 lookup, automatic chunk deduplication, and range streaming.
+pub struct FpakArchive {
+    priv assets: Vec<FpakAssetEntry>
+    priv path_index: Map<str, u64>
+    priv hash_index: Map<ChunkId, u64>
+    priv chunk_order: Vec<ChunkId>
+    priv chunks: Map<ChunkId, FpakChunkRecord>
+}
+
+pub fn FpakArchive.new() -> FpakArchive {
+    FpakArchive {
+        assets: Vec.new<FpakAssetEntry>(),
+        path_index: Map.new<str, u64>(),
+        hash_index: Map.new<ChunkId, u64>(),
+        chunk_order: Vec.new<ChunkId>(),
+        chunks: Map.new<ChunkId, FpakChunkRecord>(),
+    }
+}
+
+pub fn FpakArchive.asset_count(a: FpakArchive) -> u64 { a.assets.len() }
+pub fn FpakArchive.unique_chunk_count(a: FpakArchive) -> u64 { a.chunk_order.len() }
+pub fn FpakArchive.assets(a: FpakArchive) -> [FpakAssetEntry] { a.assets.view_of() }
+
+/// O(1) lookup of an asset entry by canonical logical path.
+pub fn FpakArchive.lookup_path(a: FpakArchive, path: str) -> Option<view FpakAssetEntry> {
+    let .Some(idx) = a.path_index.lookup(path) else { return .None }
+    a.assets.get_view(idx)
+}
+
+/// O(1) lookup of the first asset entry matching a full-asset BLAKE3 digest.
+pub fn FpakArchive.lookup_hash(a: FpakArchive, asset_hash: ChunkId) -> Option<view FpakAssetEntry> {
+    let .Some(idx) = a.hash_index.lookup(asset_hash) else { return .None }
+    a.assets.get_view(idx)
+}
+
+/// Add a logical asset to the archive using default 64 KiB chunk stride and `codec`.
+pub fn FpakArchive.add_asset(
+    mut a: FpakArchive,
+    path: str,
+    kind: AssetKind,
+    data: [u8],
+    codec: FpakCodec,
+) -> ChunkId fails { FpakError } {
+    a.add_asset_chunked(path, kind, data, codec, FPAK_DEFAULT_CHUNK_BYTES)?
+}
+
+/// Add a logical asset split into fixed-stride `chunk_size` BLAKE3 chunks.
+/// Identical chunks automatically deduplicate with a deterministic codec
+/// tie-break (smallest stored bytes, breaking ties by lowest `FpakCodec.code()`).
+pub fn FpakArchive.add_asset_chunked(
+    mut a: FpakArchive,
+    path: str,
+    kind: AssetKind,
+    data: [u8],
+    codec: FpakCodec,
+    chunk_size: u32,
+) -> ChunkId fails { FpakError } {
+    validate_asset_path(path)?
+    if a.path_index.contains(path) {
+        fail .DuplicateAsset { path: path.clone() }
+    }
+    if chunk_size < FPAK_MIN_CHUNK_BYTES || chunk_size > FPAK_MAX_CHUNK_BYTES {
+        fail .InvalidParam { field: "chunk_size" }
+    }
+    if codec == .GDeflate {
+        fail .Unsupported { detail: "fpak.gdeflate_unimplemented" }
+    }
+
+    let asset_hash = ChunkId.from_bytes(data)
+    let stride = chunk_size.to_u64()
+    let chunk_count = fpak_expected_chunk_count(data.len(), stride)
+    if chunk_count > std.u32.MAX.to_u64() {
+        fail .InvalidParam { field: "chunk_count" }
+    }
+    let chunk_ids = Vec.with_capacity<ChunkId>(chunk_count)
+
+    for c in 0u64..chunk_count {
+        let start = c * stride
+        let end = std.num.min(start + stride, data.len())
+        let slice = if start < end { data[start..end] } else { data[0..0] }
+        let cid = ChunkId.from_bytes(slice)
+        if a.chunks.get_view(cid) is .Some(existing) {
+            if existing.raw_bytes.to_u64() != slice.len() {
+                fail .CorruptStream { detail: "fpak.chunk_len_collision" }
+            }
+            if existing.codec != codec {
+                let encoded = encode_fpak_chunk(slice, codec)?
+                let stored_bytes = encoded.len().to_u32()
+                if fpak_codec_is_better(stored_bytes, codec, existing.stored_bytes, existing.codec) {
+                    let crc = std.hash.crc32c(slice)
+                    a.chunks.insert(cid, FpakChunkRecord {
+                        id: cid,
+                        codec,
+                        raw_bytes: slice.len().to_u32(),
+                        stored_bytes,
+                        crc32c: crc,
+                        payload: move encoded,
+                    })
+                }
+            }
+        } else {
+            let encoded = encode_fpak_chunk(slice, codec)?
+            let stored_bytes = encoded.len().to_u32()
+            let crc = std.hash.crc32c(slice)
+            a.chunk_order.push(cid)
+            a.chunks.insert(cid, FpakChunkRecord {
+                id: cid,
+                codec,
+                raw_bytes: slice.len().to_u32(),
+                stored_bytes,
+                crc32c: crc,
+                payload: move encoded,
+            })
+        }
+        chunk_ids.push(cid)
+    }
+
+    let idx = a.assets.len()
+    a.assets.push(FpakAssetEntry {
+        path: path.clone(),
+        path_hash: fpak_path_hash(path),
+        kind,
+        asset_hash,
+        raw_bytes: data.len(),
+        chunk_size,
+        chunks: move chunk_ids,
+    })
+    a.path_index.insert(path.clone(), idx)
+    if a.hash_index.lookup(asset_hash) is .Some(existing_idx) {
+        if path < a.assets[existing_idx].path {
+            a.hash_index.insert(asset_hash, idx)
+        }
+    } else {
+        a.hash_index.insert(asset_hash, idx)
+    }
+    asset_hash
+}
+
+/// Decompress and BLAKE3-verify a single chunk by `ChunkId`.
+pub fn FpakArchive.read_chunk(a: FpakArchive, id: ChunkId, max_raw_bytes: u64) -> Vec<u8> fails { FpakError } {
+    let .Some(rec) = a.chunks.get_view(id) else {
+        fail .ChunkNotFound { chunk_id: id.to_hex() }
+    }
+    decode_fpak_chunk(rec.payload.view_of(), rec.codec, rec.raw_bytes, rec.crc32c, rec.id, max_raw_bytes)?
+}
+
+/// Streaming read of one verified chunk `chunk_index` of `path` without touching sibling chunks.
+pub fn FpakArchive.read_asset_chunk(a: FpakArchive, path: str, chunk_index: u32) -> Vec<u8> fails { FpakError } {
+    let .Some(entry) = a.lookup_path(path) else {
+        fail .AssetNotFound { path: path.clone() }
+    }
+    let idx = chunk_index.to_u64()
+    if idx >= entry.chunks.len() {
+        fail .ChunkIndexOutOfBounds { chunk_index, chunk_count: entry.chunks.len().to_u32() }
+    }
+    let decoded = a.read_chunk(entry.chunks[idx], FPAK_DEFAULT_MAX_RAW_BYTES)?
+    let expected = fpak_expected_chunk_raw_len(entry.raw_bytes, entry.chunk_size.to_u64(), idx)
+    if decoded.len() != expected {
+        fail .CorruptStream { detail: "fpak.chunk_stride_len" }
+    }
+    decoded
+}
+
+/// Streaming byte-range read `[offset, offset + length)` decompressing ONLY the
+/// chunks overlapping the requested range.
+pub fn FpakArchive.read_asset_range(
+    a: FpakArchive,
+    path: str,
+    offset: u64,
+    length: u64,
+) -> Vec<u8> fails { FpakError } {
+    let .Some(entry) = a.lookup_path(path) else {
+        fail .AssetNotFound { path: path.clone() }
+    }
+    let end = std.u64.checked_add(offset, length) catch {
+        _ => fail .InvalidRange { offset, length, size: entry.raw_bytes },
+    }
+    if end > entry.raw_bytes {
+        fail .InvalidRange { offset, length, size: entry.raw_bytes }
+    }
+    if length == 0 {
+        return Vec.new<u8>()
+    }
+    let stride = entry.chunk_size.to_u64()
+    let first_chunk = offset / stride
+    let last_chunk = (end - 1) / stride
+    let out = Vec.with_capacity<u8>(length)
+    for c in first_chunk..=last_chunk {
+        let chunk_data = a.read_chunk(entry.chunks[c], FPAK_DEFAULT_MAX_RAW_BYTES)?
+        let expected_len = fpak_expected_chunk_raw_len(entry.raw_bytes, stride, c)
+        if chunk_data.len() != expected_len {
+            fail .CorruptStream { detail: "fpak.chunk_stride_len" }
+        }
+        let chunk_start = c * stride
+        let local_start = if offset > chunk_start { offset - chunk_start } else { 0 }
+        let local_end = std.num.min(chunk_data.len(), end - chunk_start)
+        if local_start > local_end {
+            fail .CorruptStream { detail: "fpak.range_bounds" }
+        }
+        for i in local_start..local_end {
+            out.push(chunk_data[i])
+        }
+    }
+    if out.len() != length {
+        fail .CorruptStream { detail: "fpak.range_short_read" }
+    }
+    out
+}
+
+/// Read, reconstruct, and verify the full asset payload and full-asset BLAKE3 digest.
+pub fn FpakArchive.read_asset(a: FpakArchive, path: str) -> Vec<u8> fails { FpakError } {
+    let .Some(entry) = a.lookup_path(path) else {
+        fail .AssetNotFound { path: path.clone() }
+    }
+    let data = a.read_asset_range(path, 0, entry.raw_bytes)?
+    let actual = ChunkId.from_bytes(data.view_of())
+    if actual != entry.asset_hash {
+        fail .DigestMismatch {
+            section: "fpak.asset",
+            expected: entry.asset_hash.to_hex(),
+            actual: actual.to_hex(),
+        }
+    }
+    data
+}
+
+/// Deterministically serialize this `.fpak` v1 archive into canonical little-endian bytes.
+///
+/// Both assets (sorted by path) and chunks (sorted by canonical `ChunkId`) are
+/// emitted in deterministic order so encoded bytes are completely independent
+/// of insertion order.
+pub fn FpakArchive.encode_bytes(a: FpakArchive) -> Vec<u8> {
+    // Sort assets canonically by path so archive bytes are independent of insertion order.
+    let sorted_assets = a.assets.clone()
+    sorted_assets.sort_by { x, y =>
+        if x.path < y.path { .Less }
+        else if x.path > y.path { .Greater }
+        else { .Equal }
+    }
+    let asset_table = encode_asset_table(sorted_assets.view_of())
+
+    // Sort unique chunk IDs canonically so chunk table offsets, payloads, and hashes
+    // are independent of asset insertion order.
+    let sorted_cids = a.chunk_order.clone()
+    sorted_cids.sort()
+
+    let chunk_table = Vec.with_capacity<u8>(4 + sorted_cids.len() * FPAK_CHUNK_TABLE_ROW_BYTES)
+    let chunk_data = Vec.new<u8>()
+    chunk_table.push_u32_le(sorted_cids.len().to_u32())
+
+    for cid in sorted_cids {
+        let .Some(rec) = a.chunks.get_view(cid) else { continue }
+        let data_offset = chunk_data.len()
+        rec.id.push_bytes(mut chunk_table)
+        chunk_table.push(rec.codec.code())
+        chunk_table.push(0)
+        chunk_table.push(0)
+        chunk_table.push(0)
+        chunk_table.push_u32_le(rec.raw_bytes)
+        chunk_table.push_u32_le(rec.stored_bytes)
+        chunk_table.push_u32_le(rec.crc32c)
+        chunk_table.push_u64_le(data_offset)
+        for b in rec.payload { chunk_data.push(b) }
+    }
+
+    let table_hash = compute_fpak_table_hash(asset_table.view_of(), chunk_table.view_of())
+    let asset_table_offset = FPAK_SUPERBLOCK_BYTES
+    let asset_table_len = asset_table.len()
+    let chunk_table_offset = asset_table_offset + asset_table_len
+    let chunk_table_len = chunk_table.len()
+    let chunk_data_offset = chunk_table_offset + chunk_table_len
+    let chunk_data_len = chunk_data.len()
+
+    let prefix96 = Vec.with_capacity<u8>(96)
+    for m in FPAK_MAGIC { prefix96.push(m) }
+    prefix96.push(FPAK_ENDIAN_LITTLE)
+    prefix96.push_u32_le(FPAK_FORMAT_VERSION)
+    prefix96.push_u16_le(0)
+    prefix96.push_u16_le(0)
+    prefix96.push_u64_le(asset_table_offset)
+    prefix96.push_u64_le(asset_table_len)
+    prefix96.push_u64_le(chunk_table_offset)
+    prefix96.push_u64_le(chunk_table_len)
+    prefix96.push_u64_le(chunk_data_offset)
+    prefix96.push_u64_le(chunk_data_len)
+    table_hash.push_bytes(mut prefix96)
+
+    let body = Vec.with_capacity<u8>(asset_table_len + chunk_table_len + chunk_data_len)
+    for b in asset_table { body.push(b) }
+    for b in chunk_table { body.push(b) }
+    for b in chunk_data { body.push(b) }
+
+    let file_hash = compute_fpak_file_hash(prefix96.view_of(), body.view_of())
+
+    let out = Vec.with_capacity<u8>(FPAK_SUPERBLOCK_BYTES + body.len())
+    for b in prefix96 { out.push(b) }
+    file_hash.push_bytes(mut out)
+    for b in body { out.push(b) }
+    out
+}
+
+/// Reusable immutable `.fpak` index verified once against whole-file and table
+/// BLAKE3 digests, amortizing the O(file_size) digest check across repeated
+/// streaming range reads on the same buffer.
+pub struct FpakIndex {
+    priv total_bytes: u64
+    priv chunk_data_offset: u64
+    priv chunk_data_len: u64
+    priv assets: Vec<FpakAssetEntry>
+    priv path_index: Map<str, u64>
+    priv row_map: Map<ChunkId, FpakChunkTableRow>
+}
+
+/// Verify the `.fpak` superblock, whole-file BLAKE3, table BLAKE3, and all
+/// fixed-stride chunk metadata once, returning a reusable `FpakIndex`.
+///
+/// Note: performs one whole-file BLAKE3 pass over `bytes` (O(file_size)).
+pub fn FpakIndex.open(bytes: [u8]) -> FpakIndex fails { FpakError } {
+    let meta = parse_and_validate_fpak_metadata(bytes)?
+    build_fpak_index(move meta, bytes.len())
+}
+
+/// Read byte range `[offset, offset + length)` of `path` using a previously
+/// verified `FpakIndex` and the same backing buffer `bytes`, decompressing and
+/// CRC-32C/BLAKE3-verifying ONLY the chunks overlapping the range.
+pub fn FpakIndex.read_range(
+    index: FpakIndex,
+    bytes: [u8],
+    path: str,
+    offset: u64,
+    length: u64,
+    max_chunk_bytes: u64,
+) -> Vec<u8> fails { FpakError } {
+    if bytes.len() != index.total_bytes {
+        fail .CorruptStream { detail: "fpak.index_buffer_len" }
+    }
+    let .Some(idx) = index.path_index.lookup(path) else {
+        fail .AssetNotFound { path: path.clone() }
+    }
+    let entry = index.assets[idx]
+    let end = std.u64.checked_add(offset, length) catch {
+        _ => fail .InvalidRange { offset, length, size: entry.raw_bytes },
+    }
+    if end > entry.raw_bytes {
+        fail .InvalidRange { offset, length, size: entry.raw_bytes }
+    }
+    if length == 0 {
+        return Vec.new<u8>()
+    }
+    let data_slice = bytes[index.chunk_data_offset..(index.chunk_data_offset + index.chunk_data_len)]
+    let stride = entry.chunk_size.to_u64()
+    let first_chunk = offset / stride
+    let last_chunk = (end - 1) / stride
+    let out = Vec.with_capacity<u8>(length)
+    for c in first_chunk..=last_chunk {
+        let cid = entry.chunks[c]
+        let .Some(row) = index.row_map.lookup(cid) else {
+            fail .ChunkNotFound { chunk_id: cid.to_hex() }
+        }
+        let expected_len = fpak_expected_chunk_raw_len(entry.raw_bytes, stride, c)
+        if row.raw_bytes.to_u64() != expected_len {
+            fail .CorruptStream { detail: "fpak.chunk_stride_len" }
+        }
+        let c_slice = data_slice[row.data_offset..(row.data_offset + row.stored_bytes.to_u64())]
+        let decoded = decode_fpak_chunk(c_slice, row.codec, row.raw_bytes, row.crc32c, row.id, max_chunk_bytes)?
+        if decoded.len() != expected_len {
+            fail .CorruptStream { detail: "fpak.chunk_stride_len" }
+        }
+        let chunk_start = c * stride
+        let local_start = if offset > chunk_start { offset - chunk_start } else { 0 }
+        let local_end = std.num.min(decoded.len(), end - chunk_start)
+        if local_start > local_end {
+            fail .CorruptStream { detail: "fpak.range_bounds" }
+        }
+        for j in local_start..local_end {
+            out.push(decoded[j])
+        }
+    }
+    if out.len() != length {
+        fail .CorruptStream { detail: "fpak.range_short_read" }
+    }
+    out
+}
+
+/// Zero-decompress `.fpak` v1 inspection: verifies the 128-byte superblock,
+/// whole-file BLAKE3, table BLAKE3, asset table, and chunk table metadata
+/// without decompressing chunk payloads or checking full-asset digests.
+///
+/// Reports `file_verified = true`, `table_verified = true`,
+/// `chunks_verified = false`, `assets_verified = false`, and
+/// `integrity = "METADATA_VERIFIED"`.
+pub fn inspect_fpak_bytes(bytes: [u8]) -> FpakInspection fails { FpakError } {
+    let meta = parse_and_validate_fpak_metadata(bytes)?
+    let unique_raw_bytes: u64 = 0
+    let stored_payload_bytes: u64 = 0
+    let codec_flags = Vec.filled<bool>(5, false)
+
+    for row in meta.rows {
+        unique_raw_bytes += row.raw_bytes.to_u64()
+        stored_payload_bytes += row.stored_bytes.to_u64()
+        codec_flags[row.codec.code().to_u64()] = true
+    }
+
+    let logical_chunk_refs: u64 = 0
+    let logical_raw_bytes: u64 = 0
+    let summaries = Vec.with_capacity<FpakAssetSummary>(meta.assets.len())
+
+    for asset in meta.assets {
+        logical_chunk_refs += asset.chunks.len()
+        logical_raw_bytes += asset.raw_bytes
+        summaries.push(FpakAssetSummary {
+            path: asset.path.clone(),
+            kind: asset.kind.name(),
+            asset_hash: asset.asset_hash.to_hex(),
+            raw_bytes: asset.raw_bytes,
+            chunk_size: asset.chunk_size,
+            chunk_count: asset.chunks.len(),
+        })
+    }
+
+    let all_codecs: [FpakCodec; 5] = [.Raw, .Zstd, .Deflate, .TiledDeflate, .GDeflate]
+    let codecs_used = Vec.new<str>()
+    for i in 0u64..5 {
+        if codec_flags[i] {
+            codecs_used.push(all_codecs[i].name())
+        }
+    }
+
+    let dedup_ratio = if unique_raw_bytes > 0 {
+        logical_raw_bytes.to_f64() / unique_raw_bytes.to_f64()
+    } else {
+        1.0
+    }
+    let compression_ratio = if stored_payload_bytes > 0 {
+        logical_raw_bytes.to_f64() / stored_payload_bytes.to_f64()
+    } else {
+        1.0
+    }
+
+    FpakInspection {
+        format_version: meta.sb.version,
+        asset_count: summaries.len(),
+        unique_chunks: meta.rows.len(),
+        logical_chunk_refs,
+        logical_raw_bytes,
+        unique_raw_bytes,
+        stored_payload_bytes,
+        total_archive_bytes: bytes.len(),
+        dedup_ratio,
+        compression_ratio,
+        table_hash: meta.sb.table_hash.to_hex(),
+        file_hash: meta.sb.file_hash.to_hex(),
+        codecs_used: move codecs_used,
+        assets: move summaries,
+        file_verified: true,
+        table_verified: true,
+        chunks_verified: false,
+        assets_verified: false,
+        integrity: "METADATA_VERIFIED",
+    }
+}
+
+/// Streaming byte-range read directly from an encoded `.fpak` buffer: validates
+/// headers, whole-file BLAKE3, tables, and fixed-stride chunk rows, then
+/// decompresses ONLY the chunks overlapping `[offset, offset + length)`.
+///
+/// Cost note: this one-shot helper hashes the entire `bytes` buffer with BLAKE3
+/// (O(file_size)) on every call before selecting chunks. For repeated range
+/// reads against an immutable buffer, call `FpakIndex.open` once and reuse
+/// `FpakIndex.read_range`.
+pub fn read_fpak_range_from_bytes(
+    bytes: [u8],
+    path: str,
+    offset: u64,
+    length: u64,
+    max_chunk_bytes: u64,
+) -> Vec<u8> fails { FpakError } {
+    let index = FpakIndex.open(bytes)?
+    index.read_range(bytes, path, offset, length, max_chunk_bytes)?
+}
+
+/// Decode and fully BLAKE3-verify every asset and chunk in a `.fpak` v1 archive.
+pub fn FpakArchive.decode_bytes(bytes: [u8], max_chunk_bytes: u64) -> FpakArchive fails { FpakError } {
+    let meta = parse_and_validate_fpak_metadata(bytes)?
+    let data_slice = bytes[meta.sb.chunk_data_offset..(meta.sb.chunk_data_offset + meta.sb.chunk_data_len)]
+
+    let chunk_order = Vec.with_capacity<ChunkId>(meta.rows.len())
+    let chunks = Map.new<ChunkId, FpakChunkRecord>()
+    for row in meta.rows {
+        let start = row.data_offset
+        let end = start + row.stored_bytes.to_u64()
+        let payload_slice = data_slice[start..end]
+        // Verify every chunk decompresses under max_chunk_bytes and matches CRC-32C + BLAKE3.
+        let _ = decode_fpak_chunk(payload_slice, row.codec, row.raw_bytes, row.crc32c, row.id, max_chunk_bytes)?
+        let payload = Vec.with_capacity<u8>(payload_slice.len())
+        for b in payload_slice { payload.push(b) }
+        chunk_order.push(row.id)
+        chunks.insert(row.id, FpakChunkRecord {
+            id: row.id,
+            codec: row.codec,
+            raw_bytes: row.raw_bytes,
+            stored_bytes: row.stored_bytes,
+            crc32c: row.crc32c,
+            payload: move payload,
+        })
+    }
+
+    let path_index = Map.new<str, u64>()
+    let hash_index = Map.new<ChunkId, u64>()
+    for i in 0u64..meta.assets.len() {
+        path_index.insert(meta.assets[i].path.clone(), i)
+        if hash_index.lookup(meta.assets[i].asset_hash) is .Some(existing_idx) {
+            if meta.assets[i].path < meta.assets[existing_idx].path {
+                hash_index.insert(meta.assets[i].asset_hash, i)
+            }
+        } else {
+            hash_index.insert(meta.assets[i].asset_hash, i)
+        }
+    }
+
+    let archive = FpakArchive {
+        assets: move meta.assets,
+        path_index: move path_index,
+        hash_index: move hash_index,
+        chunk_order: move chunk_order,
+        chunks: move chunks,
+    }
+    // Verify full-asset BLAKE3 digests across all reconstructed assets.
+    for i in 0u64..archive.assets.len() {
+        let _ = archive.read_asset(archive.assets[i].path)?
+    }
+    archive
+}

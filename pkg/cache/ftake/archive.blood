@@ -1,0 +1,511 @@
+/// Content-addressed `.ftake` simulation archive and shared multi-branch repository.
+namespace floki_cache
+
+/// Content-addressed `.ftake` simulation archive supporting O(1) tick lookup,
+/// sparse delta channel encoding, checkpoint resume, zero-byte-copy take
+/// branching, and binary serialization.
+pub struct TakeArchive {
+    priv header: TakeHeader
+    priv lineage: Vec<BranchLineageEntry>
+    priv ticks: Vec<TickRecord>
+    priv tick_lookup: Map<u64, u64>
+    priv checkpoints: Vec<CheckpointRef>
+    priv inherited_chunks: Set<ChunkId>
+    priv store: ChunkStore
+    priv full_anchors: Map<ChannelKind, (u64, Vec<u8>)>
+}
+
+pub fn TakeArchive.new(header: TakeHeader) -> TakeArchive fails { Error } {
+    header.validate()?
+    TakeArchive {
+        header: header.clone(),
+        lineage: Vec.new<BranchLineageEntry>(),
+        ticks: Vec.new<TickRecord>(),
+        tick_lookup: Map.new<u64, u64>(),
+        checkpoints: Vec.new<CheckpointRef>(),
+        inherited_chunks: Set.new<ChunkId>(),
+        store: ChunkStore.new(),
+        full_anchors: Map.new<ChannelKind, (u64, Vec<u8>)>(),
+    }
+}
+
+pub fn TakeArchive.header(a: TakeArchive) -> view TakeHeader { a.header }
+pub fn TakeArchive.tick_count(a: TakeArchive) -> u64 { a.ticks.len() }
+pub fn TakeArchive.ticks(a: TakeArchive) -> [TickRecord] { a.ticks.view_of() }
+pub fn TakeArchive.checkpoints(a: TakeArchive) -> [CheckpointRef] { a.checkpoints.view_of() }
+pub fn TakeArchive.lineage(a: TakeArchive) -> [BranchLineageEntry] { a.lineage.view_of() }
+pub fn TakeArchive.store(a: TakeArchive) -> view ChunkStore { a.store }
+pub fn TakeArchive.inherited_chunk_count(a: TakeArchive) -> u64 { a.inherited_chunks.len() }
+pub fn TakeArchive.is_branch_delta(a: TakeArchive) -> bool { !a.inherited_chunks.is_empty() }
+
+/// Deterministic BLAKE3 manifest hash identifying this take's header, lineage,
+/// tick index, and checkpoint table.
+pub fn TakeArchive.manifest_hash(a: TakeArchive) -> ChunkId {
+    let bytes = encode_manifest_bytes(a.header, a.lineage.view_of(), a.ticks.view_of(), a.checkpoints.view_of())
+    ChunkId.from_bytes(bytes.view_of())
+}
+
+/// O(1) tick record lookup.
+pub fn TakeArchive.tick_record(a: TakeArchive, tick: u64) -> Option<view TickRecord> {
+    let .Some(idx) = a.tick_lookup.lookup(tick) else { return .None }
+    a.ticks.get_view(idx)
+}
+
+/// Return the nearest solver checkpoint at or before `tick` for deterministic resume.
+pub fn TakeArchive.latest_checkpoint_at_or_before(a: TakeArchive, tick: u64) -> Option<CheckpointRef> {
+    let best: Option<CheckpointRef> = .None
+    for cp in a.checkpoints {
+        if cp.tick <= tick {
+            best = .Some(cp.clone())
+        } else {
+            break
+        }
+    }
+    best
+}
+
+/// Append one strictly increasing 240 Hz simulation tick with its channel payloads
+/// and optional deterministic solver checkpoint.
+///
+/// When `use_sparse_delta` is `true`, each channel compares against its latest
+/// full anchor: identical payloads reuse the exact BLAKE3 `ChunkId` (zero bytes
+/// added), and mutated payloads store whichever compressed representation is
+/// smaller (`SparseDelta` against the full anchor for O(1) decode, or `Full`).
+pub fn TakeArchive.append_tick(
+    mut a: TakeArchive,
+    tick: u64,
+    channels: Vec<(ChannelKind, Vec<u8>)>,
+    checkpoint: Option<Vec<u8>>,
+    use_sparse_delta: bool,
+) -> () fails { Error } {
+    if !a.ticks.is_empty() {
+        let last = a.ticks[a.ticks.len() - 1].tick
+        if tick == last { fail .DuplicateTick { tick } }
+        if tick < last { fail .InvalidTick { tick } }
+    }
+
+    // Sort channels deterministically by ChannelKind code and reject duplicates.
+    let sorted = channels.clone()
+    sorted.sort_by { x, y =>
+        if x.0.code() < y.0.code() { .Less }
+        else if x.0.code() > y.0.code() { .Greater }
+        else { .Equal }
+    }
+    for i in 1..sorted.len() {
+        if sorted[i - 1].0 == sorted[i].0 {
+            fail .InvalidParam { field: "tick.duplicate_channel" }
+        }
+    }
+
+    let refs = Vec.with_capacity<TickChannelRef>(sorted.len())
+    let is_ckpt_tick = checkpoint.is_some() || (tick % a.header.checkpoint_interval.to_u64() == 0)
+
+    for pair in sorted {
+        let ch = pair.0
+        let raw = pair.1
+        let raw_len = raw.len()
+        let raw_id = ChunkId.from_bytes(raw.view_of())
+
+        let chosen_ref: Option<TickChannelRef> = .None
+        if use_sparse_delta && !is_ckpt_tick {
+            if a.full_anchors.get_view(ch) is .Some(anchor) {
+                let anchor_tick = anchor.0
+                let anchor_bytes = anchor.1.view_of()
+                let anchor_id = ChunkId.from_bytes(anchor_bytes)
+                if raw_id == anchor_id {
+                    // Bit-identical to anchor: reuse exact BLAKE3 chunk with zero new bytes.
+                    chosen_ref = .Some(TickChannelRef {
+                        channel: ch,
+                        mode: .Full,
+                        chunk_id: anchor_id,
+                        base_tick: anchor_tick,
+                        raw_bytes: raw_len,
+                    })
+                } else {
+                    let delta = encode_sparse_delta(anchor_bytes, raw.view_of())
+                    let delta_comp = if a.header.compress { compress_block(delta.view_of())? } else { store_raw_block(delta.view_of())? }
+                    let full_comp = if a.header.compress { compress_block(raw.view_of())? } else { store_raw_block(raw.view_of())? }
+                    if delta_comp.len() < full_comp.len() {
+                        let (delta_id, _) = a.store.put(delta.view_of(), a.header.compress)?
+                        chosen_ref = .Some(TickChannelRef {
+                            channel: ch,
+                            mode: .SparseDelta,
+                            chunk_id: delta_id,
+                            base_tick: anchor_tick,
+                            raw_bytes: raw_len,
+                        })
+                    }
+                }
+            }
+        }
+
+        match chosen_ref {
+            .Some(r) => refs.push(r),
+            .None => {
+                let (cid, _) = a.store.put(raw.view_of(), a.header.compress)?
+                refs.push(TickChannelRef {
+                    channel: ch,
+                    mode: .Full,
+                    chunk_id: cid,
+                    base_tick: tick,
+                    raw_bytes: raw_len,
+                })
+                a.full_anchors.insert(ch, (tick, raw.clone()))
+            },
+        }
+    }
+
+    let cp_chunk: Option<ChunkId> = match checkpoint {
+        .Some(cp_bytes) => {
+            let (cid, _) = a.store.put(cp_bytes.view_of(), a.header.compress)?
+            a.checkpoints.push(CheckpointRef { tick, chunk_id: cid, solver_hash: cid })
+            .Some(cid)
+        },
+        .None => .None,
+    }
+
+    let digest = compute_tick_digest(tick, refs.view_of(), cp_chunk)
+    let idx = a.ticks.len()
+    a.ticks.push(TickRecord { tick, channels: move refs, checkpoint_chunk: cp_chunk, tick_digest: digest })
+    a.tick_lookup.insert(tick, idx)
+}
+
+priv fn resolve_chunk_bytes(
+    local: ChunkStore,
+    parent: Option<view ChunkStore>,
+    id: ChunkId,
+    max_raw_bytes: u64,
+) -> Vec<u8> fails { Error } {
+    if local.contains(id) {
+        return local.get(id, max_raw_bytes)?
+    }
+    if parent is .Some(pstore) {
+        if pstore.contains(id) {
+            return pstore.get(id, max_raw_bytes)?
+        }
+    }
+    fail .ChunkNotFound { chunk_id: id.to_hex() }
+}
+
+priv fn read_channel_internal(
+    a: TakeArchive,
+    parent: Option<view ChunkStore>,
+    tick: u64,
+    channel: ChannelKind,
+    max_raw_bytes: u64,
+) -> Vec<u8> fails { Error } {
+    let .Some(rec) = a.tick_record(tick) else { fail .InvalidTick { tick } }
+    let found: Option<TickChannelRef> = .None
+    for r in rec.channels {
+        if r.channel == channel {
+            found = .Some(r)
+            break
+        }
+    }
+    let .Some(cref) = found else {
+        fail .MissingChannel { tick, channel: channel.name() }
+    }
+    match cref.mode {
+        .Full => resolve_chunk_bytes(a.store, parent, cref.chunk_id, max_raw_bytes)?,
+        .SparseDelta => {
+            let .Some(base_rec) = a.tick_record(cref.base_tick) else {
+                fail .InvalidTick { tick: cref.base_tick }
+            }
+            let base_ref: Option<TickChannelRef> = .None
+            for r in base_rec.channels {
+                if r.channel == channel {
+                    base_ref = .Some(r)
+                    break
+                }
+            }
+            let .Some(bref) = base_ref else {
+                fail .MissingChannel { tick: cref.base_tick, channel: channel.name() }
+            }
+            let base_bytes = resolve_chunk_bytes(a.store, parent, bref.chunk_id, max_raw_bytes)?
+            let delta_bytes = resolve_chunk_bytes(a.store, parent, cref.chunk_id, max_raw_bytes)?
+            let out = apply_sparse_delta(base_bytes.view_of(), delta_bytes.view_of())?
+            if out.len() != cref.raw_bytes {
+                fail .CorruptStream { detail: "channel.delta_raw_bytes" }
+            }
+            out
+        },
+    }
+}
+
+/// O(1) verified channel read from a self-contained `TakeArchive`.
+pub fn TakeArchive.read_channel(a: TakeArchive, tick: u64, channel: ChannelKind) -> Vec<u8> fails { Error } {
+    read_channel_internal(a, .None, tick, channel, FTAKE_DEFAULT_MAX_CHUNK_BYTES)?
+}
+
+/// O(1) verified channel read resolving inherited prefix chunks directly from
+/// `parent_store` with zero prefix byte copying.
+pub fn TakeArchive.read_channel_with_parent(
+    a: TakeArchive,
+    parent_store: ChunkStore,
+    tick: u64,
+    channel: ChannelKind,
+) -> Vec<u8> fails { Error } {
+    read_channel_internal(a, .Some(parent_store), tick, channel, FTAKE_DEFAULT_MAX_CHUNK_BYTES)?
+}
+
+/// Read and BLAKE3-verify the solver checkpoint at `tick`.
+pub fn TakeArchive.read_checkpoint(a: TakeArchive, tick: u64) -> Vec<u8> fails { Error } {
+    let .Some(rec) = a.tick_record(tick) else { fail .InvalidTick { tick } }
+    let .Some(cid) = rec.checkpoint_chunk else {
+        fail .MissingChannel { tick, channel: "checkpoint" }
+    }
+    a.store.get(cid, FTAKE_DEFAULT_MAX_CHUNK_BYTES)?
+}
+
+/// Read a checkpoint resolving inherited prefix chunks from `parent_store`.
+pub fn TakeArchive.read_checkpoint_with_parent(
+    a: TakeArchive,
+    parent_store: ChunkStore,
+    tick: u64,
+) -> Vec<u8> fails { Error } {
+    let .Some(rec) = a.tick_record(tick) else { fail .InvalidTick { tick } }
+    let .Some(cid) = rec.checkpoint_chunk else {
+        fail .MissingChannel { tick, channel: "checkpoint" }
+    }
+    resolve_chunk_bytes(a.store, .Some(parent_store), cid, FTAKE_DEFAULT_MAX_CHUNK_BYTES)?
+}
+
+/// Branch a new take at `fork_tick` sharing all immutable BLAKE3 prefix chunks
+/// `0..=fork_tick` with ZERO byte copy of prefix chunk payloads.
+///
+/// The returned `TakeArchive` carries only the lightweight tick/checkpoint index
+/// prefix and records every prefix `ChunkId` in `inherited_chunks`. New diverged
+/// ticks appended after `fork_tick` store only their newly produced chunks; reads
+/// of prefix ticks resolve directly against the parent's `ChunkStore`.
+pub fn TakeArchive.branch_at(
+    a: TakeArchive,
+    fork_tick: u64,
+    new_branch_tag: str,
+    new_seed: u64,
+) -> TakeArchive fails { Error } {
+    if new_branch_tag.is_empty() { fail .InvalidParam { field: "branch_tag" } }
+    let .Some(fork_idx) = a.tick_lookup.lookup(fork_tick) else {
+        fail .InvalidTick { tick: fork_tick }
+    }
+
+    let parent_hash = a.manifest_hash()
+    let lineage = a.lineage.clone()
+    lineage.push(BranchLineageEntry {
+        branch_tag: a.header.branch_tag.clone(),
+        take_hash: parent_hash.to_hex(),
+        branch_tick: fork_tick,
+        world_seed: a.header.world_seed,
+    })
+
+    let child_header = TakeHeader {
+        clock_num: a.header.clock_num,
+        clock_den: a.header.clock_den,
+        substeps_per_tick: a.header.substeps_per_tick,
+        checkpoint_interval: a.header.checkpoint_interval,
+        world_seed: new_seed,
+        branch_tick: fork_tick,
+        parent_take_hash: parent_hash,
+        engine_tag: a.header.engine_tag.clone(),
+        branch_tag: new_branch_tag.clone(),
+        compress: a.header.compress,
+    }
+    child_header.validate()?
+
+    let ticks = Vec.with_capacity<TickRecord>(fork_idx + 1)
+    let tick_lookup = Map.new<u64, u64>()
+    let inherited = Set.new<ChunkId>()
+
+    for i in 0..=fork_idx {
+        let rec = a.ticks[i].clone()
+        for cref in rec.channels {
+            let _ = inherited.insert(cref.chunk_id)
+        }
+        if rec.checkpoint_chunk is .Some(cid) {
+            let _ = inherited.insert(cid)
+        }
+        tick_lookup.insert(rec.tick, i)
+        ticks.push(move rec)
+    }
+
+    let checkpoints = Vec.new<CheckpointRef>()
+    for cp in a.checkpoints {
+        if cp.tick <= fork_tick {
+            checkpoints.push(cp.clone())
+            let _ = inherited.insert(cp.chunk_id)
+        }
+    }
+
+    TakeArchive {
+        header: move child_header,
+        lineage: move lineage,
+        ticks: move ticks,
+        tick_lookup: move tick_lookup,
+        checkpoints: move checkpoints,
+        inherited_chunks: move inherited,
+        store: ChunkStore.new(),
+        full_anchors: Map.new<ChannelKind, (u64, Vec<u8>)>(),
+    }
+}
+
+/// Serialize a `.ftake` v1 archive to deterministic bytes (self-contained or
+/// branch-delta when branched with zero copied prefix chunks).
+pub fn TakeArchive.encode_bytes(a: TakeArchive) -> Vec<u8> {
+    serialize_ftake(
+        a.header,
+        a.lineage.view_of(),
+        a.ticks.view_of(),
+        a.checkpoints.view_of(),
+        a.store,
+        a.is_branch_delta(),
+    )
+}
+
+/// Decode and fully BLAKE3-verify a `.ftake` v1 archive buffer.
+pub fn TakeArchive.decode_bytes(bytes: [u8], max_chunk_bytes: u64) -> TakeArchive fails { Error } {
+    let sb = parse_superblock(bytes)?
+    let manifest_slice = bytes[sb.manifest_offset..(sb.manifest_offset + sb.manifest_len)]
+    let decoded = decode_manifest_bytes(manifest_slice)?
+    let table_slice = bytes[sb.chunk_table_offset..(sb.chunk_table_offset + sb.chunk_table_len)]
+    let table = parse_chunk_table(table_slice, sb.chunk_data_len)?
+    let data_slice = bytes[sb.chunk_data_offset..(sb.chunk_data_offset + sb.chunk_data_len)]
+
+    let store = ChunkStore.new()
+    for entry in table {
+        let start = entry.data_offset
+        let end = start + entry.stored_bytes.to_u64()
+        let payload = Vec.with_capacity<u8>(entry.stored_bytes.to_u64())
+        for b in data_slice[start..end] { payload.push(b) }
+        let _ = store.put_encoded(entry.id, entry.codec, entry.raw_bytes, move payload)?
+    }
+    // Verify every stored chunk decompresses cleanly under max_chunk_bytes and matches BLAKE3.
+    let _ = store.verify_all(max_chunk_bytes)?
+
+    let tick_lookup = Map.new<u64, u64>()
+    let inherited = Set.new<ChunkId>()
+    let is_delta = (sb.flags & FTAKE_FLAG_BRANCH_DELTA) != 0
+
+    for i in 0..decoded.ticks.len() {
+        tick_lookup.insert(decoded.ticks[i].tick, i)
+        for cref in decoded.ticks[i].channels {
+            if !store.contains(cref.chunk_id) {
+                if !is_delta {
+                    fail .ChunkNotFound { chunk_id: cref.chunk_id.to_hex() }
+                }
+                let _ = inherited.insert(cref.chunk_id)
+            }
+        }
+        if decoded.ticks[i].checkpoint_chunk is .Some(cid) {
+            if !store.contains(cid) {
+                if !is_delta { fail .ChunkNotFound { chunk_id: cid.to_hex() } }
+                let _ = inherited.insert(cid)
+            }
+        }
+    }
+
+    TakeArchive {
+        header: move decoded.header,
+        lineage: move decoded.lineage,
+        ticks: move decoded.ticks,
+        tick_lookup: move tick_lookup,
+        checkpoints: move decoded.checkpoints,
+        inherited_chunks: move inherited,
+        store: move store,
+        full_anchors: Map.new<ChannelKind, (u64, Vec<u8>)>(),
+    }
+}
+
+/// Multi-branch in-memory simulation take repository sharing a single immutable
+/// BLAKE3 `ChunkStore` across all takes and branches (true zero byte copy of
+/// prefix chunks across arbitrary branch trees).
+pub struct TakeRepository {
+    priv store: ChunkStore
+    priv takes: Map<str, TakeArchive>
+}
+
+pub fn TakeRepository.new() -> TakeRepository {
+    TakeRepository {
+        store: ChunkStore.new(),
+        takes: Map.new<str, TakeArchive>(),
+    }
+}
+
+pub fn TakeRepository.store(repo: TakeRepository) -> view ChunkStore { repo.store }
+pub fn TakeRepository.take_count(repo: TakeRepository) -> u64 { repo.takes.len() }
+
+/// Register a root take into `repo`, ingesting its chunks into the shared store.
+pub fn TakeRepository.insert_take(mut repo: TakeRepository, move archive: TakeArchive) -> () fails { Error } {
+    let tag = archive.header.branch_tag.clone()
+    if repo.takes.contains(tag) { fail .InvalidParam { field: "repo.duplicate_branch" } }
+    for cid in archive.store.ordered_ids() {
+        let .Some(rec) = archive.store.record_view(cid) else { continue }
+        let _ = repo.store.put_encoded(rec.id, rec.codec, rec.raw_bytes, rec.payload.clone())?
+    }
+    // Strip duplicate chunk payloads from the per-take handle now that repo.store owns them.
+    let slim = TakeArchive {
+        header: archive.header,
+        lineage: archive.lineage,
+        ticks: archive.ticks,
+        tick_lookup: archive.tick_lookup,
+        checkpoints: archive.checkpoints,
+        inherited_chunks: archive.inherited_chunks,
+        store: ChunkStore.new(),
+        full_anchors: archive.full_anchors,
+    }
+    repo.takes.insert(tag, move slim)
+}
+
+/// Branch `parent_branch` at `fork_tick` inside the shared repository with zero
+/// byte copy of any prefix chunk.
+pub fn TakeRepository.branch_at(
+    mut repo: TakeRepository,
+    parent_branch: str,
+    fork_tick: u64,
+    new_branch_tag: str,
+    new_seed: u64,
+) -> () fails { Error } {
+    if repo.takes.contains(new_branch_tag) { fail .InvalidParam { field: "repo.duplicate_branch" } }
+    let .Some(parent) = repo.takes.get_view(parent_branch) else {
+        fail .InvalidParam { field: "repo.missing_parent" }
+    }
+    let child = parent.branch_at(fork_tick, new_branch_tag, new_seed)?
+    repo.takes.insert(new_branch_tag.clone(), move child)
+}
+
+/// Append a diverged tick directly onto `branch_tag`, storing only unique new
+/// chunks inside the shared `ChunkStore`.
+pub fn TakeRepository.append_tick(
+    mut repo: TakeRepository,
+    branch_tag: str,
+    tick: u64,
+    channels: Vec<(ChannelKind, Vec<u8>)>,
+    checkpoint: Option<Vec<u8>>,
+    use_sparse_delta: bool,
+) -> () fails { Error } {
+    let .Some(take) = repo.takes.remove(branch_tag) else {
+        fail .InvalidParam { field: "repo.missing_branch" }
+    }
+    let res = try take.append_tick(tick, channels, checkpoint, use_sparse_delta)
+    if res is .Err(e) {
+        repo.takes.insert(branch_tag.clone(), move take)
+        fail e
+    }
+    for cid in take.store.ordered_ids() {
+        let .Some(rec) = take.store.record_view(cid) else { continue }
+        let _ = repo.store.put_encoded(rec.id, rec.codec, rec.raw_bytes, rec.payload.clone())?
+    }
+    take.store = ChunkStore.new()
+    repo.takes.insert(branch_tag.clone(), move take)
+}
+
+/// Read any tick `0..=N` of any branch directly from the shared `ChunkStore`.
+pub fn TakeRepository.read_channel(
+    repo: TakeRepository,
+    branch_tag: str,
+    tick: u64,
+    channel: ChannelKind,
+) -> Vec<u8> fails { Error } {
+    let .Some(take) = repo.takes.get_view(branch_tag) else {
+        fail .InvalidParam { field: "repo.missing_branch" }
+    }
+    read_channel_internal(take, .Some(repo.store), tick, channel, FTAKE_DEFAULT_MAX_CHUNK_BYTES)?
+}

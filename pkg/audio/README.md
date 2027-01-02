@@ -2,13 +2,13 @@
 
 Use absolute frame indices per channel. Half-open spans count stereo frames once. The existing `Pcm`, `MixGraph`, `FlokiMixer` and WAV APIs remain available. No filesystem, codec, sample bank or external audio dependency is required.
 
-## Stream a PCM WAV
+## Stream and decode PCM WAV
 
-Use [WavStream](audio.blood) when the total frame count is known. Construct `WavStream.new(channels, bits, frames)` for mono or stereo at 16 or 24 bits. Write `stream.bytes()` immediately for the 44-byte header. For each successive block of 1 through `WAV_BLOCK_FRAMES` (4,096) sample frames, call `stream.append(pcm)?` and consume `stream.bytes()` before the next append reuses that storage. An odd data length gets a single zero pad in the last block. A zero-frame stream needs only the header.
+Use [WavStream](wav.blood) when the total frame count is known. Construct `WavStream.new(channels, bits, frames)` for mono or stereo at 16 or 24 bits. Write `stream.bytes()` immediately for the 44-byte header. For each successive block of 1 through `WAV_BLOCK_FRAMES` (4,096) sample frames, call `stream.append(pcm)?` and consume `stream.bytes()` before the next append reuses that storage. An odd data length gets a single zero pad in the last block. A zero-frame stream needs only the header.
 
 `stream.finish()?` consumes the stream and fails if frames are missing. Its `WavDigest` gives the complete file length in `bytes`, the file hash in `wav_sha256` and the unquantized interleaved float32 little-endian hash in `pcm_sha256`. Use [update_pcm_digest](channels.blood) to hash a separate interval across block boundaries. The caller handles storage, I/O errors and publication.
 
-The in-memory `encode_wav(pcm, bits)` shares the same header and sample conversion. Both paths reject nonfinite samples and require at most `floor((2^32 - 38) / (channels * bits / 8))` frames in classic RIFF. Neither writes RF64. The [byte fixtures](wav_tests.blood) cover both depths, padding, invalid blocks and size boundaries.
+The in-memory `encode_wav(pcm, bits)` shares the same header and sample conversion. Both paths reject nonfinite samples and require at most `floor((2^32 - 38) / (channels * bits / 8))` frames in classic RIFF. Neither writes RF64. Use `decode_wav(bytes)` in [wav.blood](wav.blood) to decode 16-, 24-, and 32-bit signed PCM and 32-bit IEEE float RIFF/WAVE files (including `WAVE_FORMAT_EXTENSIBLE` PCM and float subformats, odd-byte pad skipping, and unknown metadata chunks), or `decode_wav_pcm(bytes)` for 48 kHz mono or stereo `Pcm` buffers. Core `Pcm`, `MixGraph`, `Mixer`, `db_to_lin`, and `pcm_blake3` definitions live in [pcm.blood](pcm.blood). The [byte fixtures](wav_tests.blood) cover encoding, streaming, roundtrip decoding, padding, invalid blocks, and size boundaries.
 
 ## Mix recordings against a picture edit
 
@@ -84,7 +84,7 @@ Run `blood --frozen test pkg/audio` from the workspace root with Blood 0.0.30 an
 
 ## Modular DSP graph, HRTF spatializer and adaptive music
 
-[DSP, HRTF and adaptive music](dsp_hrtf_music.blood) provides three 48 kHz Pure Blood block processors with zero capabilities and deterministic BLAKE3 block hashing (`pcm_blake3`). Processing can allocate buffers. Measure callback deadlines on the target host.
+The `dsp/` modules ([processors.blood](dsp/processors.blood), [graph.blood](dsp/graph.blood), [hrtf.blood](dsp/hrtf.blood), and [music.blood](dsp/music.blood)) provide three 48 kHz Pure Blood block processors with zero capabilities and deterministic BLAKE3 block hashing (`pcm_blake3`). Processing can allocate buffers. Measure callback deadlines on the target host.
 
 - **Modular DSP graph (`DspGraph`):** acyclic stereo routing graph validated with Kahn topological cycle detection, implementing RBJ Audio EQ Cookbook biquad filters (LowPass, HighPass, BandPass, PeakEq, LowShelf, HighShelf in Direct Form II Transposed), fractional feedback delay lines, 4x4 unitary Hadamard FDN reverberation with per-line RT60 gains and lowpass damping, peak/RMS soft-knee dynamics compression, hard brickwall stereo limiting, equal-power gain/pan and mix buses.
 - **Binaural HRTF 3D spatializer (`HrtfSpatializer`):** listener-relative azimuth and elevation transform, Woodworth-Schlosberg spherical-head ITD with cubic Hermite fractional delay, Brown-Duda frequency-dependent head-shadow ILD filters, elevation pinna notch/shelf shaping and inverse-distance air absorption.
@@ -98,4 +98,4 @@ When a section interrupts a fade, the next fade starts from the mix audible at t
 
 Each `Next` grid chooses the first rounded sample strictly after the current sample. The sequencer uses the exact binary value of the supplied BPM and rounds each absolute boundary once, with half samples rounded up. Construction and block processing return `OutOfRange` if a required future beat, bar or phrase cannot fit the `u64` sample clock.
 
-Run `blood --frozen test pkg/audio/dsp_hrtf_music_tests.blood` to verify RBJ filter attenuation, FDN decay stability, 4:1 dynamics compression, fractional delays, HRTF ITD/ILD cues, section and layer fades, fractional tempo boundaries and BLAKE3 determinism.
+Run `blood --frozen test pkg/audio/dsp` to verify RBJ filter attenuation, FDN decay stability, 4:1 dynamics compression, fractional delays, HRTF ITD/ILD cues, section and layer fades, fractional tempo boundaries and BLAKE3 determinism.
