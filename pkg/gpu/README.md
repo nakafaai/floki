@@ -239,16 +239,6 @@ blood --frozen --read-only-store test --release --engine native pkg/gpu/solver/d
 
 For CPU checks, use `--skip-tag hardware` with the dispatch tests and the [compiler](solver/direct3d/compiler_tests.blood), [reflection](solver/direct3d/reflection_tests.blood), [descriptor](solver/direct3d/views_tests.blood), [recording](solver/direct3d/commands_tests.blood) and [timestamp](solver/direct3d/timing_tests.blood) tests. Windows compiler checks require the SDK and open no adapter.
 
-## Retain GPU plates
-
-[`RetainedPlateIndex`](retained/index.blood) owns a parameterized retained plate index for RGBA8 surfaces. Construct it with `RetainedPlateIndex.new(width, height, first_slot, slot_count, budget_mb)`. The index uses Blood's first-party `gpu` package for `LruIndex`, `CacheKey`, `FrameRing` and `CacheHeader`. It carries no show slot names, fixed offsets or show magic values. Slots are returned as `first_slot + lru_slot`, so callers can reserve fixed slots before or after the dynamic range.
-
-`acquire` returns `(slot, was_hit)` and evicts the least-recently-used entry when the slot cap or byte budget is full. `acquire_unpinned_sized` and `acquire_unpinned` accept a pinned slot set and append every evicted slot to `evicted_out`; they never evict or alias a pinned slot. `touch`, `touch_slot`, `set_slot_bytes` and `evict_over_budget_unpinned` maintain recency and byte accounting after sub-plate tight sizing. `live_cap` reports the simultaneous full-frame capacity allowed by both the slot count and byte budget. `slot_cap` reports the configured LRU capacity. The budget floor reserves up to `RETAINED_MIN_LIVE_PLATES` full-frame plates when the requested MiB cap is smaller, unless `slot_count` itself is smaller. `slot_vram_bytes` reports the tracked bytes for a live slot.
-
-`retained_plate_key(domain, label)` derives a domain-separated `gpu.CacheKey`. `encode_cache_blob` and `decode_cache_blob` frame arbitrary binary payloads with the 48-byte `gpu.CacheHeader`, taking magic, version, device hash and source hash as explicit arguments; `decode_cache_blob` checks every header field, the payload length and the payload digest.
-
-Run `blood --frozen test pkg/gpu/retained/index_tests.blood` for the CPU checks. They cover zero-size slots, reuse, eviction, pinned protection, multi-victim eviction, byte-budget trimming, explicit slot ranges, clamping, the parameterized frame ring and cache envelope verification. These checks use private memory and open no graphics device. The device-side plate texture pool and Metal or D3D12 backends are separate work.
-
 ## Play recorded desktop audio
 
 The [Windows and macOS audio host](desktop/sound/audio.blood) shares the desktop platform boundary. It accepts explicit local playback only. On Windows, the [typed calls](desktop/sound/audio_calls.blood) use the default console render endpoint, shared mode and a packed 48 kHz stereo float format. The [stream flags](https://learn.microsoft.com/en-us/windows/win32/coreaudio/audclnt-streamflags-xxx-constants) allow Windows to convert the format for the device.
