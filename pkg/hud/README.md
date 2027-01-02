@@ -33,6 +33,15 @@ The `widgets/` modules ([settings_menu.blood](widgets/settings_menu.blood), [sub
 - `SmartphoneSmsUi`: diegetic phone frame, status bar, unread badge, clipped scrollable incoming/outgoing bubbles, timestamps, and animated 3-dot typing indicator.
 - `CctvMonitorOverlay`: camera feed label, deterministic 1 Hz REC blink indicator, SMPTE `HH:MM:SS:FF` timecode, scanline/static parameters, reticle brackets, and clipped terminal log output.
 
+## Interactive UI layout, SDF rendering, and standard game menus
+
+The `ui/` modules ([responsive.blood](ui/responsive.blood), [flexbox.blood](ui/flexbox.blood), [flexbox_solver.blood](ui/flexbox_solver.blood), [primitives.blood](ui/primitives.blood), [render.blood](ui/render.blood), [hud_bridge.blood](ui/hud_bridge.blood), [input.blood](ui/input.blood), [context.blood](ui/context.blood), [widgets.blood](ui/widgets.blood), [menus.blood](ui/menus.blood), [shell_screens.blood](ui/shell_screens.blood), [play_screens.blood](ui/play_screens.blood), and [benchmarks.blood](ui/benchmarks.blood)) extend `floki_hud` (`caps: []`) with a frame-reusable interactive UI engine:
+
+- `UiLayoutArena`: four-pass Clay-style arena flexbox solver supporting `Fixed`, `Grow`, `Fit`, and `Percent` sizing, min/max water-filling, wrapped text height reflow, floating overlays, clamped scroll containers, responsive DPI/aspect presets (`16:9`, `21:9`, `16:10`, mobile portrait/landscape), and zero steady-state heap allocations after warm-up.
+- `UiDrawBatch` and `UiDrawCmd`: analytical SDF rounded rectangles (`SdfRoundedRect` with per-corner radii, borders, linear gradients, and drop shadows), `NineSlice` panels, `SpriteQuad`, linear and radial `ProgressGauge`, and MSDF/MTSDF text spans reusing `MsdfAtlas` and `shape_text`, with direct conversion into `HudDrawList` (`emit_to_hud_draw_list`) and deterministic BLAKE3 digests (`ui_commands_blake3_hex`).
+- `UiInputState`, `UiContext`, `hit_test`, and `navigate_focus`: unified pointer, wheel, UTF-8 text, keyboard, and gamepad input with automatic `InputDeviceKind` glyph prompts, z-layer/scissor clip hit occlusion, 2D spatial focus navigation, and interactive `ui_button`, `ui_toggle`, `ui_slider`, `ui_stepper`, `ui_scroll_area`, and `ui_text_input` widgets.
+- `StandardGameMenus`: reusable Title, Pause (`Esc`), tabbed Settings (Display, Audio, and Controls bridging `KeyBindingMap`), Loading, Dialogue, Inventory/Shop, Victory, Game Over, and Credits screens emitting typed `MenuAction` events.
+
 ## Verification
 
 Run `blood --frozen --read-only-store test pkg/hud --release --engine native` after syncing the workspace with `blood --frozen check`.
