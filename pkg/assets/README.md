@@ -43,3 +43,20 @@ blood --frozen test pkg/assets
 blood --frozen test pkg/assets/detail --engine native --show-output
 blood --frozen test pkg/assets/font --engine native --release
 ```
+
+## Mipmap chain, multi-mode BC7/BC5, and ASTC 4x4/6x6 texture cooker
+
+The [texture pipeline](texture/) (`caps: []`) cooks RGBA8 textures into full-chain mipmapped, Zstd-supercompressed `.ktx2` files:
+
+- **sRGB-correct Kaiser and Lanczos3 mipmap generator ([`mipmap.blood`](texture/mipmap.blood)):** generates full mip chains down to `1x1` with separable `Kaiser` (default `alpha = 4.0`) or `Lanczos3` kernels, converting sRGB albedo/emissive to linear `f32` before filtering and back to sRGB afterward while keeping linear maps (ORM, roughness, metallic, normal) linear. Renormalizes tangent-space normal vectors at every mip level and supports Toksvig (2005) normal-variance baking into a companion roughness channel (`generate_mipmaps_with_toksvig`, `cook_normal_roughness_pair_to_ktx2`).
+- **Multi-mode BC7, endpoint-refined BC5, and Khronos ASTC 4x4/6x6 LDR encoders ([`bc7_tables.blood`](texture/bc7_tables.blood), [`bc7_encode.blood`](texture/bc7_encode.blood), [`astc_bise.blood`](texture/astc_bise.blood), [`astc.blood`](texture/astc.blood), [`compress.blood`](texture/compress.blood)):** evaluates BC7 Modes 0 through 7 (2-subset and 3-subset partition tables, channel rotation and index-selection alpha modes, and 4-channel Modes 6/7) choosing the lowest perceptual RGB/RGBA error per 4x4 block; refines BC5U endpoints across both 8-level and 6-level+extremes modes (`encode_bc5_refined_rgba8`); and encodes Khronos ASTC 4x4 and 6x6 LDR blocks (void-extent fast path, 1-partition and 2-partition CEM 8/12 endpoints, BISE trits/quints packing, bilinear weight infill, and valid KTX2 DFD v1.3 metadata).
+- **Verification ([`compress_tests.blood`](texture/compress_tests.blood)):** tests sRGB energy preservation, normal renormalization and Toksvig roughness increase across mip levels, BC7 partition/rotation mode selection and PSNR gains over Mode-6-only, refined BC5 error reduction, exhaustive BISE trit/quint round-trips, and ASTC 4x4/6x6 KTX2 DFD encoding.
+
+## Mesh conditioning, MikkTSpace tangents, and QEM LOD simplification
+
+The [meshlet module](meshlet/) includes offline mesh conditioning and progressive LOD generation (`caps: []`):
+
+- **MikkTSpace tangent generator ([`mikktspace.blood`](meshlet/mikktspace.blood)):** implements Morten Mikkelsen's (2008) corner-group tangent-space basis (`compute_mikktspace_corners`, `generate_mikktspace_mesh`), emitting unit orthonormal `tangent.xyz` with exact handedness sign `{-1.0, +1.0}` and splitting vertices cleanly across mirrored UV seams.
+- **Vertex welding, Tom Forsyth cache, overdraw, fetch, and tight meshlets ([`optimize.blood`](meshlet/optimize.blood)):** welds duplicate vertices (`weld_mesh_vertices`), optimizes post-transform vertex cache locality via Tom Forsyth's linear-speed algorithm (`optimize_vertex_cache_forsyth`, measured via `measure_vertex_cache`), orders cache clusters front-to-back within an ACMR budget (`optimize_overdraw`), compacts vertices in first-use fetch order (`optimize_vertex_fetch`), and partitions into tight `<= 64`-vertex / `<= 124`-triangle GPU meshlets (`build_tight_meshlets`, `condition_mesh`).
+- **Garland-Heckbert QEM simplifier ([`simplify.blood`](meshlet/simplify.blood)):** performs quadric error metric edge collapses (`simplify_mesh_qem`, `build_lod_chain`) with open-border and UV-seam preservation penalty planes and triangle normal-flip rejection.
+- **Verification ([`optimize_tests.blood`](meshlet/optimize_tests.blood)):** verifies mirrored UV seam splitting, Forsyth ACMR improvement (`3.000 -> 0.750` on a scrambled 10,082-triangle surface), sequential vertex fetch ordering, tight `64/124` `.fmesh` round-trip, and border-preserving 10k-to-2.5k QEM simplification (`10.29 ms` total conditioning + QEM in `-O3` native on Apple M3 Pro).

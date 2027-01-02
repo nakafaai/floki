@@ -1,0 +1,388 @@
+/// Endpoint-refined BC5U normal-map block encoder, unified mipmapped KTX2
+/// texture cooker (multi-mode BC7, BC5, BC3, ASTC 4x4, ASTC 6x6, RGBA8),
+/// Toksvig normal/roughness pair cooker, and RGBA8 PSNR quality metric.
+namespace floki_assets
+
+/// Target GPU block format for KTX2 texture cooking.
+@derive(Copy, Eq, std.Show)
+pub enum TextureCodec {
+    Bc7,
+    Bc5,
+    Bc3,
+    Astc4x4,
+    Astc6x6,
+    Rgba8,
+}
+
+/// Complete offline texture cook configuration.
+@derive(Copy, Eq)
+pub struct TextureCookConfig {
+    pub codec: TextureCodec = .Bc7
+    pub color_space: TextureColorSpace = .Srgb
+    pub filter: MipFilter = .Kaiser
+    pub kaiser_alpha: f64 = 4.0
+    pub generate_mipmaps: bool = true
+    pub supercompression: Ktx2Supercompression = .Zstandard
+    pub bc7_quality: Bc7Quality = .Balanced
+}
+
+pub fn TextureCookConfig.albedo_bc7() -> TextureCookConfig {
+    TextureCookConfig {}
+}
+
+pub fn TextureCookConfig.normal_bc5() -> TextureCookConfig {
+    TextureCookConfig {
+        codec: .Bc5,
+        color_space: .NormalMap,
+    }
+}
+
+pub fn TextureCookConfig.albedo_astc4x4() -> TextureCookConfig {
+    TextureCookConfig {
+        codec: .Astc4x4,
+        color_space: .Srgb,
+    }
+}
+
+pub fn TextureCookConfig.albedo_astc6x6() -> TextureCookConfig {
+    TextureCookConfig {
+        codec: .Astc6x6,
+        color_space: .Srgb,
+    }
+}
+
+/// Cooked KTX2 payload paired with validated dimensions and VRAM metadata.
+@derive(Eq)
+pub struct CookedTextureReport {
+    pub ktx2_bytes: Vec<u8>
+    pub width: u32
+    pub height: u32
+    pub mip_levels: u32
+    pub source_format: Ktx2SourceFormat
+    pub vram_bytes: u64
+}
+
+priv fn b5_bc4_eval(values: [u8; 16], a0: u8, a1: u8) -> (u64, [u64; 16]) {
+    let pal = bc4_palette(a0, a1)
+    let idxs: [u64; 16] = [0; 16]
+    let total: u64 = 0
+    for i in 0u64..16 {
+        let v = values[i].to_i64()
+        let best_k: u64 = 0
+        let best_e: u64 = 0xffff_ffffu64
+        for k in 0u64..8 {
+            let d = pal[k].to_i64() - v
+            let e = (d * d).to_u64()
+            if e < best_e {
+                best_e = e
+                best_k = k
+            }
+        }
+        idxs[i] = best_k
+        total += best_e
+    }
+    (total, idxs)
+}
+
+/// Encode one 8-byte BC4 UNORM channel evaluating both 8-level (`a0 > a1`) and
+/// 6-level+extremes (`a0 <= a1`) modes with iterative endpoint refinement.
+priv fn b5_encode_bc4_refined(values: [u8; 16]) -> [u8; 8] {
+    let lo: u8 = 255
+    let hi: u8 = 0
+    let inner_lo: u8 = 255
+    let inner_hi: u8 = 0
+    let has_extremes = false
+    for i in 0u64..16 {
+        let v = values[i]
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        if v == 0 || v == 255 {
+            has_extremes = true
+        } else {
+            if v < inner_lo { inner_lo = v }
+            if v > inner_hi { inner_hi = v }
+        }
+    }
+
+    let best_a0 = hi
+    let best_a1 = lo
+    let (best_err, best_idx) = b5_bc4_eval(values, hi, lo)
+
+    // Evaluate 6-level + {0, 255} mode (`a0 <= a1`) when extremes exist.
+    if has_extremes && inner_lo <= inner_hi {
+        let (e6, idx6) = b5_bc4_eval(values, inner_lo, inner_hi)
+        if e6 < best_err {
+            best_err = e6
+            best_a0 = inner_lo
+            best_a1 = inner_hi
+            best_idx = idx6
+        }
+    }
+
+    // Coordinate refinement around best endpoint pair to minimize SSE.
+    if best_err > 0 && best_a0 != best_a1 {
+        let base_a0 = best_a0.to_i32()
+        let base_a1 = best_a1.to_i32()
+        let deltas: [i32; 5] = [-2, -1, 0, 1, 2]
+        for d0 in deltas {
+            let c0 = std.num.clamp(base_a0 + d0, 0, 255).to_u8()
+            for d1 in deltas {
+                let c1 = std.num.clamp(base_a1 + d1, 0, 255).to_u8()
+                if (c0 > c1) != (best_a0 > best_a1) { continue }
+                let (ce, cidx) = b5_bc4_eval(values, c0, c1)
+                if ce < best_err {
+                    best_err = ce
+                    best_a0 = c0
+                    best_a1 = c1
+                    best_idx = cidx
+                }
+            }
+        }
+    }
+
+    let out: [u8; 8] = [0; 8]
+    out[0] = best_a0
+    out[1] = best_a1
+    for i in 0u64..16 {
+        let v = best_idx[i]
+        let bit_at = 16 + i * 3
+        for b in 0u64..3 {
+            if ((v >> b) & 1u64) != 0 {
+                let p = bit_at + b
+                out[p / 8] = out[p / 8] | (1u64 << (p % 8)).to_u8()
+            }
+        }
+    }
+    out
+}
+
+/// Encode RGBA8 pixels into endpoint-refined BC5U blocks (red and green normal
+/// channels, 16 bytes per 4x4 block).
+pub fn encode_bc5_refined_rgba8(width: u32, height: u32, rgba: [u8]) -> Vec<u8> fails { Error } {
+    mm_validate_rgba(width, height, rgba)?
+    let bw = (width.to_u64() + 3) / 4
+    let bh = (height.to_u64() + 3) / 4
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let out = Vec.with_capacity<u8>(bw * bh * 16)
+    for by in 0u64..bh {
+        for bx in 0u64..bw {
+            let rv: [u8; 16] = [0; 16]
+            let gv: [u8; 16] = [0; 16]
+            for py in 0u64..4 {
+                let y = std.num.min(by * 4 + py, h64 - 1)
+                for px in 0u64..4 {
+                    let x = std.num.min(bx * 4 + px, w64 - 1)
+                    let at = (y * w64 + x) * 4
+                    rv[py * 4 + px] = rgba[at]
+                    gv[py * 4 + px] = rgba[at + 1]
+                }
+            }
+            let rb = b5_encode_bc4_refined(rv)
+            let gb = b5_encode_bc4_refined(gv)
+            for b in rb { out.push(b) }
+            for b in gb { out.push(b) }
+        }
+    }
+    out
+}
+
+/// Decode BC5U blocks to RGBA8, optionally reconstructing unit tangent-space Z
+/// (`z = sqrt(max(0, 1 - nx^2 - ny^2))`) into the blue channel.
+pub fn decode_bc5_normal_rgba8(
+    width: u32,
+    height: u32,
+    blocks: [u8],
+    reconstruct_z: bool,
+) -> Vec<u8> fails { Error } {
+    let raw = decode_bc5_rgba8(width, height, blocks)?
+    if !reconstruct_z { return raw }
+    let pixels = raw.len() / 4
+    for i in 0u64..pixels {
+        let at = i * 4
+        let nx = raw[at].to_f32() * (2.0f32 / 255.0f32) - 1.0f32
+        let ny = raw[at + 1].to_f32() * (2.0f32 / 255.0f32) - 1.0f32
+        let nz = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - nx * nx - ny * ny))
+        raw[at + 2] = std.f32.round(std.f32.clamp(nz * 0.5f32 + 0.5f32, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+        raw[at + 3] = 255u8
+    }
+    raw
+}
+
+priv fn tex_source_format(codec: TextureCodec) -> Ktx2SourceFormat {
+    match codec {
+        .Bc7 => .Bc7,
+        .Bc5 => .Bc5,
+        .Bc3 => .Bc3,
+        .Astc4x4 => .Astc4x4,
+        .Astc6x6 => .Astc6x6,
+        .Rgba8 => .Rgba8,
+    }
+}
+
+priv fn tex_encode_mip(
+    level: MipLevel,
+    codec: TextureCodec,
+    is_srgb: bool,
+    bc7_quality: Bc7Quality,
+) -> Vec<u8> fails { Error } {
+    match codec {
+        .Bc7 => encode_bc7_multimode_rgba8(level.width, level.height, level.rgba.view_of(), bc7_quality)?,
+        .Bc5 => encode_bc5_refined_rgba8(level.width, level.height, level.rgba.view_of())?,
+        .Bc3 => encode_bc3_rgba8(level.width, level.height, level.rgba.view_of())?,
+        .Astc4x4 => encode_astc4x4_rgba8(level.width, level.height, level.rgba.view_of(), is_srgb)?,
+        .Astc6x6 => encode_astc6x6_rgba8(level.width, level.height, level.rgba.view_of(), is_srgb)?,
+        .Rgba8 => level.rgba.clone(),
+    }
+}
+
+/// Cook an RGBA8 image into a full mipmapped, Zstd-supercompressed `.ktx2`
+/// container using sRGB-correct Kaiser/Lanczos3 mipmaps and multi-mode BC7,
+/// endpoint-refined BC5, BC3, or Khronos ASTC 4x4 / 6x6 LDR compression.
+pub fn cook_texture_with_report(
+    width: u32,
+    height: u32,
+    rgba: [u8],
+    config: TextureCookConfig,
+) -> CookedTextureReport fails { Error } {
+    mm_validate_rgba(width, height, rgba)?
+    if config.codec == .Bc5 && config.color_space == .Srgb {
+        fail .InvalidParam { field: "texture.bc5_srgb" }
+    }
+    let is_srgb = config.color_space == .Srgb && config.codec != .Bc5
+    let mips = generate_mipmaps(width, height, rgba, MipmapConfig {
+        filter: config.filter,
+        kaiser_alpha: config.kaiser_alpha,
+        color_space: config.color_space,
+        max_levels: if config.generate_mipmaps { 0 } else { 1 },
+        clamp_edge: true,
+    })?
+    let raw_levels = Vec.with_capacity<Vec<u8>>(mips.len())
+    for m in mips {
+        raw_levels.push(tex_encode_mip(m, config.codec, is_srgb, config.bc7_quality)?)
+    }
+    let src_fmt = tex_source_format(config.codec)
+    let ktx2 = encode_ktx2(Ktx2WriteSpec {
+        width,
+        height,
+        depth: 0,
+        layer_count: 0,
+        face_count: 1,
+        source_format: src_fmt,
+        is_srgb,
+        supercompression: config.supercompression,
+        kvd: [Ktx2KvEntry {
+            key: "KTXwriter",
+            value: std.bytes.of_str("floki_assets.texture/0.0.30"),
+        }],
+        sgd: [],
+        mip_levels_raw: move raw_levels,
+    })?
+    let gpu_fmt = select_gpu_target(src_fmt, GpuTargetOptions {
+        is_normal_map: config.color_space == .NormalMap,
+        is_srgb,
+        prefer_astc: config.codec == .Astc4x4 || config.codec == .Astc6x6,
+    })
+    let mip_count = mips.len().to_u32()
+    let vram = compute_vram_footprint(width, height, 1, mip_count, 1, gpu_fmt)?
+    CookedTextureReport {
+        ktx2_bytes: move ktx2,
+        width,
+        height,
+        mip_levels: mip_count,
+        source_format: src_fmt,
+        vram_bytes: vram,
+    }
+}
+
+/// Cook an RGBA8 texture directly to `.ktx2` bytes.
+pub fn cook_texture_to_ktx2(
+    width: u32,
+    height: u32,
+    rgba: [u8],
+    config: TextureCookConfig,
+) -> Vec<u8> fails { Error } {
+    let rep = cook_texture_with_report(width, height, rgba, config)?
+    move rep.ktx2_bytes
+}
+
+/// Cook a synchronized tangent-space normal map and companion ORM/roughness map
+/// into two mipmapped `.ktx2` files with Toksvig (2005) roughness variance baked
+/// across every mip level `>= 1`.
+pub fn cook_normal_roughness_pair_to_ktx2(
+    width: u32,
+    height: u32,
+    normal_rgba: [u8],
+    orm_rgba: [u8],
+    roughness_channel: u64,
+    normal_codec: TextureCodec,
+    orm_codec: TextureCodec,
+    filter: MipFilter,
+    bc7_quality: Bc7Quality,
+) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    let pair = generate_mipmaps_with_toksvig(
+        width, height, normal_rgba, orm_rgba, roughness_channel, filter, 4.0,
+    )?
+    let norm_levels = Vec.with_capacity<Vec<u8>>(pair.normal_mips.len())
+    for m in pair.normal_mips {
+        norm_levels.push(tex_encode_mip(m, normal_codec, false, bc7_quality)?)
+    }
+    let orm_levels = Vec.with_capacity<Vec<u8>>(pair.orm_mips.len())
+    for m in pair.orm_mips {
+        orm_levels.push(tex_encode_mip(m, orm_codec, false, bc7_quality)?)
+    }
+    let norm_ktx2 = encode_ktx2(Ktx2WriteSpec {
+        width,
+        height,
+        depth: 0,
+        layer_count: 0,
+        face_count: 1,
+        source_format: tex_source_format(normal_codec),
+        is_srgb: false,
+        supercompression: .Zstandard,
+        kvd: [Ktx2KvEntry {
+            key: "KTXwriter",
+            value: std.bytes.of_str("floki_assets.texture.toksvig/0.0.30"),
+        }],
+        sgd: [],
+        mip_levels_raw: move norm_levels,
+    })?
+    let orm_ktx2 = encode_ktx2(Ktx2WriteSpec {
+        width,
+        height,
+        depth: 0,
+        layer_count: 0,
+        face_count: 1,
+        source_format: tex_source_format(orm_codec),
+        is_srgb: false,
+        supercompression: .Zstandard,
+        kvd: [Ktx2KvEntry {
+            key: "KTXwriter",
+            value: std.bytes.of_str("floki_assets.texture.toksvig/0.0.30"),
+        }],
+        sgd: [],
+        mip_levels_raw: move orm_levels,
+    })?
+    (move norm_ktx2, move orm_ktx2)
+}
+
+/// Compute Peak Signal-to-Noise Ratio in dB between two equal-length RGBA8 images.
+/// Returns `99.99` when the images are bit-exact (zero MSE).
+pub fn compute_psnr_rgba8(reference: [u8], decoded: [u8], include_alpha: bool) -> f64 {
+    if reference.is_empty() || reference.len() != decoded.len() || (reference.len() % 4) != 0 {
+        return 0.0
+    }
+    let pixels = reference.len() / 4
+    let chs: u64 = if include_alpha { 4 } else { 3 }
+    let sum_sq: u64 = 0
+    for i in 0u64..pixels {
+        let at = i * 4
+        for c in 0u64..chs {
+            let d = reference[at + c].to_i64() - decoded[at + c].to_i64()
+            sum_sq += (d * d).to_u64()
+        }
+    }
+    if sum_sq == 0 { return 99.99 }
+    let mse = sum_sq.to_f64() / (pixels * chs).to_f64()
+    10.0 * std.f64.log10((255.0 * 255.0) / mse)
+}
