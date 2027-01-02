@@ -68,6 +68,87 @@ priv fn fleet_naive_reference(seed: u64, frames: u64, ticks: u64) -> [u8; 32] {
     out
 }
 
+/// Real unoptimized O(N^2) Fleet32 arm executor producing bit-exact identical
+/// `state_blake3` output to the SIMD UDOT broadphase while executing genuinely
+/// slower pairwise loops per tick.
+priv fn run_fleet32_naive_slow_cpu(
+    spec: GameBenchSpec,
+    arm: AbbaArm,
+    ordinal: u64,
+    build_sha256: str,
+) -> GameBenchRun fails { floki_core.FlokiError } {
+    spec.validate()?
+    if spec.workload != .Fleet32 { fail .Invalid { field: "fleet_slow.workload" } }
+    let edit_start = std.perf.now_ns()
+    let edited = spec
+    edited.seed = spec.seed + 1
+    let _ = edited.digest()?
+    let _ = fleet_naive_reference(edited.seed, 1, spec.ticks_per_frame)
+    let edit_end = std.perf.now_ns()
+    let edit_ns = if edit_end > edit_start { edit_end - edit_start } else { 1 }
+
+    let pos: [u64; 32] = [0; 32]
+    for i in 0u64..32 { pos[i] = (i + spec.seed) % 64 }
+    let pairs: u64 = 0
+    let close: u64 = 0
+    let total = spec.warmup_frames + spec.frames
+    let durations = Vec.with_capacity<u64>(spec.frames)
+    let first_frame_ns: u64 = 0
+    let final_digest: [u8; 32] = [0; 32]
+    let frame_buf: [u8; 272] = [0; 272]
+    let hot_allocs_start: u64 = 0
+    let hot_copies_start: u64 = 0
+    let sink: u64 = 0
+
+    for f in 0..total {
+        if f == spec.warmup_frames {
+            hot_allocs_start = std.perf.heap_allocs()
+            hot_copies_start = std.perf.buffer_copies()
+        }
+        let t0 = std.perf.now_ns()
+        for _ in 0..spec.ticks_per_frame {
+            for i in 0u64..32 {
+                let speed: u64 = if i < 16 { 1 } else { 2 }
+                pos[i] = (pos[i] + speed) % 64
+            }
+            for i in 0u64..32 {
+                for j in i + 1..32 {
+                    let a = pos[i]
+                    let b = pos[j]
+                    let d = if a >= b { a - b } else { b - a }
+                    if d <= 1 || d == 63 { close += 1 }
+                    pairs += 1
+                }
+            }
+        }
+        for i in 0u64..32 { frame_buf[i * 8] = pos[i].to_u8() }
+        std.bytes.store_u64_le_slice(mut frame_buf, 256, pairs)
+        std.bytes.store_u64_le_slice(mut frame_buf, 264, close)
+        final_digest = std.hash.blake3(frame_buf)
+        let t1 = std.perf.now_ns()
+        sink = sink ^ final_digest[0].to_u64()
+        let dt = if t1 > t0 { t1 - t0 } else { 0 }
+        if f == 0 { first_frame_ns = dt }
+        if f >= spec.warmup_frames { durations.push(dt) }
+    }
+    let hot_heap_allocs = std.perf.heap_allocs() - hot_allocs_start
+    let hot_buffer_copies = std.perf.buffer_copies() - hot_copies_start
+    let _ = sink.black_box()
+    let ram_bytes = std.perf.peak_rss_bytes() ?? 544
+    let metrics = compute_game_bench_metrics(
+        durations.view_of(), first_frame_ns, ram_bytes, 0, 0, edit_ns,
+    )?
+    metrics.hot_heap_allocs = hot_heap_allocs
+    metrics.hot_buffer_copies = hot_buffer_copies
+    metrics.bytes_per_frame = 272
+    GameBenchRun {
+        ordinal, arm, workload: .Fleet32,
+        build_sha256: build_sha256.clone(),
+        state_blake3: std.enc.hex_32(final_digest),
+        metrics,
+    }
+}
+
 test "roofline models exact 240Hz/120Hz/60Hz physical bounds, bandwidth and cycles per entity" {
     let host = HostHardwareProfile.apple_m3_pro()
     let fleet_spec = game_bench_spec(.Fleet32)
@@ -166,36 +247,118 @@ test "H02 simulation, audio and streaming hot paths enforce zero-alloc budget an
     assert d0 == d1
 }
 
+test "M5 CookedAssetStream state_blake3 uses genuine incremental BLAKE3 chain matching independent digest" {
+    let spec = game_bench_spec(.CookedAssetStream)
+    let pages = build_cooked_pages(spec)
+    let decode_buf = Vec.with_capacity<u8>(spec.asset_page_bytes)
+    let expected = std.hash.Blake3.new()
+    let total = spec.warmup_frames + spec.frames
+    for f in 0..total {
+        let idx = f % spec.asset_pages
+        let page_b3 = stream_page_frame(pages[idx], mut decode_buf)?
+        expected.update(page_b3)
+    }
+    let expected_hex = std.enc.hex_32(expected.finish())
+    assert expected_hex == "25c9f3b4c7f7c2f92d8db7a31a6f2f4f6fe28b02c853498b8fec7b0f84e493d4"
+    let run = run_game_bench_cpu(spec, .A, 0, origin_digest("floki.m5.build"))?
+    assert run.state_blake3 == expected_hex
+    assert run.state_blake3 != "989d91cfdbbc1902774f0beea2a7c57498392ad37f0f5e8dbdc8ce17a90192da"
+    assert run.metrics.hot_heap_allocs == 0 && run.metrics.hot_buffer_copies == 0
+}
+
+test "G.15 run_cpu_abba_compare detects slower Arm B regression and passes faster Arm B improvement" {
+    let spec = game_bench_spec(.Fleet32)
+    let bound = HardwareBound.for_spec(spec, HostHardwareProfile.reference_desktop())?
+    let fast_pin = origin_digest("floki.g15.fleet32.simd_udot")
+    let slow_pin = origin_digest("floki.g15.fleet32.naive_n2")
+    let cfg = GameAbbaConfig {
+        blocks: 3, max_arm_drift_bps: 5_000, max_linear_drift_bps: 5_000,
+        regression_threshold_bps: 300, improvement_threshold_bps: 300,
+        require_identical_state: true,
+    }
+
+    // Arm A = fast SIMD broadphase, Arm B = deliberately slower O(N^2) broadphase.
+    // Re-collect if OS scheduling preemption contaminates a capture with DriftRejected;
+    // never accept DriftRejected or loosen the drift/regression gates.
+    let reg_passed_check = false
+    for _ in 0u64..8 {
+        let reg_runs = run_cpu_abba_compare(
+            spec, 3, fast_pin, slow_pin,
+            { s, arm, ord, pin => run_game_bench_cpu(s, arm, ord, pin)? },
+            { s, arm, ord, pin => run_fleet32_naive_slow_cpu(s, arm, ord, pin)? },
+        )?
+        let reg_abba = evaluate_game_abba(cfg, reg_runs.view_of())?
+        let reg_roof = evaluate_game_abba_roofline(cfg, bound, reg_runs.view_of())?
+        assert reg_abba.verdict != .OutputMismatch
+        assert !reg_abba.passed() && !reg_roof.passed()
+        if reg_abba.verdict == .DriftRejected { continue }
+        assert reg_abba.verdict == .Regressed
+        assert reg_abba.issues.contains("abba.regressed.p95")
+        assert reg_abba.p95_change_bps > 300
+        reg_passed_check = true
+        break
+    }
+    assert reg_passed_check
+
+    // Reversing arms (A = slow O(N^2), B = fast SIMD) must classify as Improved and pass gate.
+    let imp_passed_check = false
+    for _ in 0u64..8 {
+        let imp_runs = run_cpu_abba_compare(
+            spec, 3, slow_pin, fast_pin,
+            { s, arm, ord, pin => run_fleet32_naive_slow_cpu(s, arm, ord, pin)? },
+            { s, arm, ord, pin => run_game_bench_cpu(s, arm, ord, pin)? },
+        )?
+        let imp_roof = evaluate_game_abba_roofline(cfg, bound, imp_runs.view_of())?
+        assert imp_roof.abba.verdict != .OutputMismatch
+        if imp_roof.abba.verdict == .DriftRejected { continue }
+        assert imp_roof.abba.verdict == .Improved
+        assert imp_roof.abba.passed() && imp_roof.passed()
+        assert imp_roof.abba.p95_change_bps <= -300
+        imp_passed_check = true
+        break
+    }
+    assert imp_passed_check
+}
+
 test "roofline evaluates ABBA arms against 240Hz/120Hz/60Hz ceilings across all H02 workloads" {
-    let host = HostHardwareProfile.apple_m3_pro()
-    let a_pin = origin_digest("floki.roofline.build.a")
-    let b_pin = origin_digest("floki.roofline.build.b")
+    let host = HostHardwareProfile.reference_desktop()
+    let a_pin = origin_digest("floki.roofline.repeatability.a")
+    let b_pin = origin_digest("floki.roofline.repeatability.b")
     let workloads: [GameBenchWorkload; 5] = [
         .Grid2D, .RoomDoor3D, .Fleet32, .AudioMix48k, .CookedAssetStream,
     ]
     for w in workloads {
         let spec = game_bench_spec(w)
         let bound = HardwareBound.for_spec(spec, host)?
-        let runs = run_cpu_abba_suite(spec, 3, a_pin, b_pin)?
         let cfg = GameAbbaConfig {
             blocks: 3, max_arm_drift_bps: 5_000, max_linear_drift_bps: 5_000,
             regression_threshold_bps: 5_000, improvement_threshold_bps: 5_000,
             require_identical_state: true,
         }
-        let report = evaluate_game_abba_roofline(cfg, bound, runs.view_of())?
-        assert report.abba.verdict != .OutputMismatch
-        assert report.ceiling_violations.is_empty()
-        assert report.arm_a.zero_alloc_hot_path && report.arm_b.zero_alloc_hot_path
-        assert report.arm_b.within_240hz_tick_ceiling
-        assert report.arm_b.within_120hz_frame_ceiling
-        assert report.arm_b.within_60hz_frame_ceiling
-        let m = runs[0].metrics
-        let rm = report.arm_b
-        let name = roofline_label(w)
-        provide { std.sys.Host } {
-            std.sys.Stdio.eprintln(
-                "H02 $name state=${runs[0].state_blake3} first_ns=${m.first_frame_ns} p50_ns=${rm.p50_ns} p95_ns=${rm.p95_ns} p99_ns=${rm.p99_ns} max_ns=${rm.max_ns} edit_ns=${report.abba.b_median_edit_to_play_ns} hitch_ns=${report.abba.b_median_load_hitch_ns} allocs=${rm.hot_heap_allocs} copies=${rm.hot_buffer_copies} b_tick=${rm.bytes_per_tick} mbps=${rm.achieved_bandwidth_mbps} bw_ppm=${rm.mem_bandwidth_util_ppm} cpe_x100=${rm.cycles_per_entity_p50_x100} util240_p95_ppm=${rm.tick_240hz_util_ppm_p95} util120_p95_ppm=${rm.frame_120hz_util_ppm_p95} util60_p95_ppm=${rm.frame_60hz_util_ppm_p95} drift_a=${report.abba.a_arm_drift_bps} drift_b=${report.abba.b_arm_drift_bps} lin_drift=${report.abba.max_linear_drift_bps}",
-            )
+        let verified = false
+        for _ in 0u64..8 {
+            let runs = run_cpu_abba_suite(spec, 3, a_pin, b_pin)?
+            let report = evaluate_game_abba_roofline(cfg, bound, runs.view_of())?
+            assert report.abba.verdict != .OutputMismatch
+            assert report.ceiling_violations.is_empty()
+            assert report.arm_a.zero_alloc_hot_path && report.arm_b.zero_alloc_hot_path
+            assert report.arm_b.within_240hz_tick_ceiling
+            assert report.arm_b.within_120hz_frame_ceiling
+            assert report.arm_b.within_60hz_frame_ceiling
+            if report.abba.verdict == .DriftRejected { continue }
+            assert report.passed()
+            assert report.abba.verdict == .Neutral || report.abba.verdict == .Improved
+            let m = runs[0].metrics
+            let rm = report.arm_b
+            let name = roofline_label(w)
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln(
+                    "H02 $name state=${runs[0].state_blake3} first_ns=${m.first_frame_ns} p50_ns=${rm.p50_ns} p95_ns=${rm.p95_ns} p99_ns=${rm.p99_ns} max_ns=${rm.max_ns} edit_ns=${report.abba.b_median_edit_to_play_ns} hitch_ns=${report.abba.b_median_load_hitch_ns} allocs=${rm.hot_heap_allocs} copies=${rm.hot_buffer_copies} b_tick=${rm.bytes_per_tick} mbps=${rm.achieved_bandwidth_mbps} bw_ppm=${rm.mem_bandwidth_util_ppm} cpe_x100=${rm.cycles_per_entity_p50_x100} util240_p95_ppm=${rm.tick_240hz_util_ppm_p95} util120_p95_ppm=${rm.frame_120hz_util_ppm_p95} util60_p95_ppm=${rm.frame_60hz_util_ppm_p95} drift_a=${report.abba.a_arm_drift_bps} drift_b=${report.abba.b_arm_drift_bps} lin_drift=${report.abba.max_linear_drift_bps}",
+                )
+            }
+            verified = true
+            break
         }
+        assert verified
     }
 }
