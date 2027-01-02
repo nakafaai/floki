@@ -562,6 +562,8 @@ The [platform tests](rigid/device_tests.blood) print adapter, plan and
 readback identities, fences and timing brackets. The [observations](rigid/evidence_tests.blood)
 check the captured values and reseal corrupted copies to test rejection.
 
+Decomposing `pkg/rigid/shaders.blood` into [rigid shaders](../rigid/shaders/headers.blood) and `pkg/rigid/solver.blood` into [rigid solver modules](../rigid/solver/world.blood) retired both rigid ceilings from [the limits table](standards/limits.blood), and [proof_beacon.blood](proof_beacon.blood), [proof_beacon_contact.blood](proof_beacon_contact.blood), and [proof_convoy_physics.blood](proof_convoy_physics.blood) align onto `floki_math.Mat3` and `.transform(...)` returned by `floki_rigid`.
+
 ## Verify cloth and strand operations
 
 [Fabric plan tests](fabric/plan_tests.blood) join [deformable uploads](../deformable/README.md#upload-a-fabric-solve) to the [device recipes](../gpu/README.md#dispatch-cloth-and-rod-operations). Run the first command for CPU controls. Reserve the adapter before running the second.
@@ -947,7 +949,7 @@ The [Vulkan compute check](../../docs/vulkan-compute.md) uses the same 72-cell g
 
 ## Measure a guided cargo collapse
 
-[R01 to R08](torture_pile.blood) run for five seconds at 240 Hz. Guides constrain the rotation and depth of the 0.25 m cubes. The [measurements](torture_pile_metrics.blood) cover displacement, peak residual speed, missed supports, per-body impulse imbalance, failed shear limits and event ticks. The hopper uses 256 channels of 16 cubes. R07 changes link topology between existing blocks. R08 uses seeded debris to drive impact shoes. The [guided solver](../rigid/pile_kernels.blood) handles these constraints separately from the six-degree-of-freedom rigid world.
+[R01 to R08](torture_pile.blood) run for five seconds at 240 Hz. Guides constrain the rotation and depth of the 0.25 m cubes. The [measurements](torture_pile_metrics.blood) cover displacement, peak residual speed, missed supports, per-body impulse imbalance, failed shear limits and event ticks. The hopper uses 256 channels of 16 cubes. R07 changes link topology between existing blocks. R08 uses seeded debris to drive impact shoes. The [guided solver](../rigid/pile_kernels/scene.blood) handles these constraints separately from the six-degree-of-freedom rigid world.
 
 ## Inspect a Windows device
 

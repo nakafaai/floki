@@ -1,0 +1,451 @@
+/// Direct3D 12 HLSL graph-colored Sequential-Impulse and Jacobi contact kernels for `floki_rigid`.
+namespace floki_rigid
+
+/// Direct3D 12 compute kernel (`cs_5_1` FXC and `cs_6_0` DXC, zero warnings)
+/// executing a race-free graph-colored Sequential-Impulse contact solver pass
+/// with isotropic Coulomb friction cone clamping and exact world inverse inertia.
+pub const HLSL_RIGID_CONTACT_SOLVE_SRC: str = """
+// Floki rigid graph-colored Sequential-Impulse contact solver kernel.
+// Entry: floki_rigid_contact_solve (SM 5.1 FXC /O3 /WX and SM 6.0 DXC -O3 -WX).
+
+struct RigidBodyState {
+    float px;
+    float py;
+    float pz;
+    float inv_mass;
+    float qx;
+    float qy;
+    float qz;
+    float qw;
+    float vx;
+    float vy;
+    float vz;
+    float linear_damping;
+    float wx;
+    float wy;
+    float wz;
+    uint flags;
+};
+
+struct RigidShape {
+    uint shape_kind;
+    uint material_id;
+    uint hull_vertex_offset;
+    uint hull_vertex_count;
+    float hx;
+    float hy;
+    float hz;
+    float radius;
+    float inv_ix;
+    float inv_iy;
+    float inv_iz;
+    float angular_damping;
+    float restitution;
+    float friction;
+    float density;
+    uint combine_rule;
+};
+
+struct ContactConstraint {
+    uint body_a;
+    uint body_b;
+    uint island_id;
+    uint color_id;
+    float px;
+    float py;
+    float pz;
+    float depth;
+    float nx;
+    float ny;
+    float nz;
+    float restitution;
+    float jn_accum;
+    float jt1_accum;
+    float jt2_accum;
+    float friction;
+};
+
+cbuffer RigidDispatchCbuf : register(b0) {
+    uint body_count;
+    uint contact_count;
+    uint active_color;
+    uint substeps;
+    float dt;
+    float baumgarte;
+    float slop;
+    float sleep_lin_thresh;
+    float grav_x;
+    float grav_y;
+    float grav_z;
+    uint flags;
+};
+
+StructuredBuffer<RigidShape> in_shapes : register(t0);
+RWStructuredBuffer<RigidBodyState> rw_bodies : register(u0);
+RWStructuredBuffer<ContactConstraint> rw_contacts : register(u1);
+
+static float3x3 quat_to_mat3(float4 q) {
+    float xx = q.x * q.x;
+    float yy = q.y * q.y;
+    float zz = q.z * q.z;
+    float xy = q.x * q.y;
+    float xz = q.x * q.z;
+    float yz = q.y * q.z;
+    float wx = q.w * q.x;
+    float wy = q.w * q.y;
+    float wz = q.w * q.z;
+    return float3x3(
+        1.0f - 2.0f * (yy + zz), 2.0f * (xy - wz),        2.0f * (xz + wy),
+        2.0f * (xy + wz),        1.0f - 2.0f * (xx + zz), 2.0f * (yz - wx),
+        2.0f * (xz - wy),        2.0f * (yz + wx),        1.0f - 2.0f * (xx + yy)
+    );
+}
+
+static float3 world_inv_inertia_mul(float4 q, float3 inv_diag, float3 v) {
+    float3x3 rot = quat_to_mat3(q);
+    float3 local_v = mul(v, rot);
+    float3 scaled = local_v * inv_diag;
+    return mul(rot, scaled);
+}
+
+static void build_tangent_basis(float3 n, out float3 t1, out float3 t2) {
+    float3 ref_axis = (abs(n.x) < 0.57735f) ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 1.0f, 0.0f);
+    t1 = normalize(cross(n, ref_axis));
+    t2 = cross(n, t1);
+}
+
+[numthreads(64, 1, 1)]
+void floki_rigid_contact_solve(uint3 gid : SV_DispatchThreadID) {
+    uint idx = gid.x;
+    if (idx >= contact_count) return;
+
+    ContactConstraint c = rw_contacts[idx];
+    if (c.color_id != active_color) return;
+    if (c.body_a >= body_count || c.body_b >= body_count) return;
+
+    RigidBodyState ba = rw_bodies[c.body_a];
+    RigidBodyState bb = rw_bodies[c.body_b];
+    RigidShape sha = in_shapes[c.body_a];
+    RigidShape shb = in_shapes[c.body_b];
+
+    float ima = ((ba.flags & 5u) != 0u) ? 0.0f : ba.inv_mass;
+    float imb = ((bb.flags & 5u) != 0u) ? 0.0f : bb.inv_mass;
+    if (ima + imb <= 0.0f) return;
+
+    float4 qa = float4(ba.qx, ba.qy, ba.qz, ba.qw);
+    float4 qb = float4(bb.qx, bb.qy, bb.qz, bb.qw);
+    float3 inv_ia = (ima > 0.0f) ? float3(sha.inv_ix, sha.inv_iy, sha.inv_iz) : float3(0.0f, 0.0f, 0.0f);
+    float3 inv_ib = (imb > 0.0f) ? float3(shb.inv_ix, shb.inv_iy, shb.inv_iz) : float3(0.0f, 0.0f, 0.0f);
+
+    float3 va = float3(ba.vx, ba.vy, ba.vz);
+    float3 wa = float3(ba.wx, ba.wy, ba.wz);
+    float3 vb = float3(bb.vx, bb.vy, bb.vz);
+    float3 wb = float3(bb.wx, bb.wy, bb.wz);
+
+    float3 cp = float3(c.px, c.py, c.pz);
+    float3 ra = cp - float3(ba.px, ba.py, ba.pz);
+    float3 rb = cp - float3(bb.px, bb.py, bb.pz);
+    float3 n = float3(c.nx, c.ny, c.nz);
+
+    // Normal impulse pass.
+    float3 v_rel = (vb + cross(wb, rb)) - (va + cross(wa, ra));
+    float vn = dot(v_rel, n);
+    float3 ra_x_n = cross(ra, n);
+    float3 rb_x_n = cross(rb, n);
+    float ang_a = dot(ra_x_n, world_inv_inertia_mul(qa, inv_ia, ra_x_n));
+    float ang_b = dot(rb_x_n, world_inv_inertia_mul(qb, inv_ib, rb_x_n));
+    float k_n = ima + imb + ang_a + ang_b;
+    if (k_n <= 1.0e-12f) return;
+
+    float pen_err = max(c.depth - slop, 0.0f);
+    float bias = (baumgarte / max(dt, 1.0e-6f)) * pen_err;
+    float rest_bias = (vn < -0.5f) ? (-c.restitution * vn) : 0.0f;
+    float djn = (-(vn) + max(bias, rest_bias)) / k_n;
+    float old_jn = c.jn_accum;
+    float new_jn = max(old_jn + djn, 0.0f);
+    float apply_jn = new_jn - old_jn;
+    c.jn_accum = new_jn;
+
+    float3 jn_vec = n * apply_jn;
+    va = va - jn_vec * ima;
+    wa = wa - world_inv_inertia_mul(qa, inv_ia, cross(ra, jn_vec));
+    vb = vb + jn_vec * imb;
+    wb = wb + world_inv_inertia_mul(qb, inv_ib, cross(rb, jn_vec));
+
+    // Isotropic Coulomb friction cone pass.
+    float3 t1;
+    float3 t2;
+    build_tangent_basis(n, t1, t2);
+    float3 v_rel_t = (vb + cross(wb, rb)) - (va + cross(wa, ra));
+    float vt1 = dot(v_rel_t, t1);
+    float vt2 = dot(v_rel_t, t2);
+
+    float3 ra_x_t1 = cross(ra, t1);
+    float3 rb_x_t1 = cross(rb, t1);
+    float k_t1 = ima + imb
+        + dot(ra_x_t1, world_inv_inertia_mul(qa, inv_ia, ra_x_t1))
+        + dot(rb_x_t1, world_inv_inertia_mul(qb, inv_ib, rb_x_t1));
+
+    float3 ra_x_t2 = cross(ra, t2);
+    float3 rb_x_t2 = cross(rb, t2);
+    float k_t2 = ima + imb
+        + dot(ra_x_t2, world_inv_inertia_mul(qa, inv_ia, ra_x_t2))
+        + dot(rb_x_t2, world_inv_inertia_mul(qb, inv_ib, rb_x_t2));
+
+    float djt1 = (k_t1 > 1.0e-12f) ? (-vt1 / k_t1) : 0.0f;
+    float djt2 = (k_t2 > 1.0e-12f) ? (-vt2 / k_t2) : 0.0f;
+
+    float cand_t1 = c.jt1_accum + djt1;
+    float cand_t2 = c.jt2_accum + djt2;
+    float max_f = c.friction * c.jn_accum;
+    float mag_t = sqrt(cand_t1 * cand_t1 + cand_t2 * cand_t2);
+    if (mag_t > max_f && mag_t > 1.0e-12f) {
+        float scale = max_f / mag_t;
+        cand_t1 = cand_t1 * scale;
+        cand_t2 = cand_t2 * scale;
+    }
+
+    float apply_t1 = cand_t1 - c.jt1_accum;
+    float apply_t2 = cand_t2 - c.jt2_accum;
+    c.jt1_accum = cand_t1;
+    c.jt2_accum = cand_t2;
+
+    float3 jt_vec = t1 * apply_t1 + t2 * apply_t2;
+    va = va - jt_vec * ima;
+    wa = wa - world_inv_inertia_mul(qa, inv_ia, cross(ra, jt_vec));
+    vb = vb + jt_vec * imb;
+    wb = wb + world_inv_inertia_mul(qb, inv_ib, cross(rb, jt_vec));
+
+    ba.vx = va.x;
+    ba.vy = va.y;
+    ba.vz = va.z;
+    ba.wx = wa.x;
+    ba.wy = wa.y;
+    ba.wz = wa.z;
+
+    bb.vx = vb.x;
+    bb.vy = vb.y;
+    bb.vz = vb.z;
+    bb.wx = wb.x;
+    bb.wy = wb.y;
+    bb.wz = wb.z;
+
+    rw_bodies[c.body_a] = ba;
+    rw_bodies[c.body_b] = bb;
+    rw_contacts[idx] = c;
+}
+"""
+
+/// Direct3D 12 compute kernel (`cs_5_1` FXC and `cs_6_0` DXC, zero warnings)
+/// executing a race-free parallel Jacobi contact impulse pass over all contacts
+/// simultaneously, emitting per-contact impulse vectors for deterministic gather.
+pub const HLSL_RIGID_JACOBI_CONTACT_SRC: str = """
+// Floki rigid parallel Jacobi contact impulse evaluation kernel.
+// Entry: floki_rigid_jacobi_contact (SM 5.1 FXC /O3 /WX and SM 6.0 DXC -O3 -WX).
+
+struct RigidBodyState {
+    float px;
+    float py;
+    float pz;
+    float inv_mass;
+    float qx;
+    float qy;
+    float qz;
+    float qw;
+    float vx;
+    float vy;
+    float vz;
+    float linear_damping;
+    float wx;
+    float wy;
+    float wz;
+    uint flags;
+};
+
+struct RigidShape {
+    uint shape_kind;
+    uint material_id;
+    uint hull_vertex_offset;
+    uint hull_vertex_count;
+    float hx;
+    float hy;
+    float hz;
+    float radius;
+    float inv_ix;
+    float inv_iy;
+    float inv_iz;
+    float angular_damping;
+    float restitution;
+    float friction;
+    float density;
+    uint combine_rule;
+};
+
+struct ContactConstraint {
+    uint body_a;
+    uint body_b;
+    uint island_id;
+    uint color_id;
+    float px;
+    float py;
+    float pz;
+    float depth;
+    float nx;
+    float ny;
+    float nz;
+    float restitution;
+    float jn_accum;
+    float jt1_accum;
+    float jt2_accum;
+    float friction;
+};
+
+struct JacobiImpulseOut {
+    float lin_b_x;
+    float lin_b_y;
+    float lin_b_z;
+    float jn_delta;
+    float ang_b_x;
+    float ang_b_y;
+    float ang_b_z;
+    float ang_a_x;
+    float ang_a_y;
+    float ang_a_z;
+    uint body_a;
+    uint body_b;
+};
+
+cbuffer RigidDispatchCbuf : register(b0) {
+    uint body_count;
+    uint contact_count;
+    uint active_color;
+    uint substeps;
+    float dt;
+    float baumgarte;
+    float slop;
+    float sleep_lin_thresh;
+    float grav_x;
+    float grav_y;
+    float grav_z;
+    uint flags;
+};
+
+StructuredBuffer<RigidBodyState> in_bodies : register(t0);
+StructuredBuffer<RigidShape> in_shapes : register(t1);
+RWStructuredBuffer<ContactConstraint> rw_contacts : register(u0);
+RWStructuredBuffer<JacobiImpulseOut> out_impulses : register(u1);
+
+static float3x3 quat_to_mat3(float4 q) {
+    float xx = q.x * q.x;
+    float yy = q.y * q.y;
+    float zz = q.z * q.z;
+    float xy = q.x * q.y;
+    float xz = q.x * q.z;
+    float yz = q.y * q.z;
+    float wx = q.w * q.x;
+    float wy = q.w * q.y;
+    float wz = q.w * q.z;
+    return float3x3(
+        1.0f - 2.0f * (yy + zz), 2.0f * (xy - wz),        2.0f * (xz + wy),
+        2.0f * (xy + wz),        1.0f - 2.0f * (xx + zz), 2.0f * (yz - wx),
+        2.0f * (xz - wy),        2.0f * (yz + wx),        1.0f - 2.0f * (xx + yy)
+    );
+}
+
+static float3 world_inv_inertia_mul(float4 q, float3 inv_diag, float3 v) {
+    float3x3 rot = quat_to_mat3(q);
+    float3 local_v = mul(v, rot);
+    return mul(rot, local_v * inv_diag);
+}
+
+[numthreads(64, 1, 1)]
+void floki_rigid_jacobi_contact(uint3 gid : SV_DispatchThreadID) {
+    uint idx = gid.x;
+    if (idx >= contact_count) return;
+
+    ContactConstraint c = rw_contacts[idx];
+    JacobiImpulseOut o;
+    o.lin_b_x = 0.0f;
+    o.lin_b_y = 0.0f;
+    o.lin_b_z = 0.0f;
+    o.jn_delta = 0.0f;
+    o.ang_b_x = 0.0f;
+    o.ang_b_y = 0.0f;
+    o.ang_b_z = 0.0f;
+    o.ang_a_x = 0.0f;
+    o.ang_a_y = 0.0f;
+    o.ang_a_z = 0.0f;
+    o.body_a = c.body_a;
+    o.body_b = c.body_b;
+
+    if (c.body_a >= body_count || c.body_b >= body_count) {
+        out_impulses[idx] = o;
+        return;
+    }
+
+    RigidBodyState ba = in_bodies[c.body_a];
+    RigidBodyState bb = in_bodies[c.body_b];
+    RigidShape sha = in_shapes[c.body_a];
+    RigidShape shb = in_shapes[c.body_b];
+    float ima = ((ba.flags & 5u) != 0u) ? 0.0f : ba.inv_mass;
+    float imb = ((bb.flags & 5u) != 0u) ? 0.0f : bb.inv_mass;
+    if (ima + imb <= 0.0f) {
+        out_impulses[idx] = o;
+        return;
+    }
+
+    float4 qa = float4(ba.qx, ba.qy, ba.qz, ba.qw);
+    float4 qb = float4(bb.qx, bb.qy, bb.qz, bb.qw);
+    float3 inv_ia = (ima > 0.0f) ? float3(sha.inv_ix, sha.inv_iy, sha.inv_iz) : float3(0.0f, 0.0f, 0.0f);
+    float3 inv_ib = (imb > 0.0f) ? float3(shb.inv_ix, shb.inv_iy, shb.inv_iz) : float3(0.0f, 0.0f, 0.0f);
+
+    float3 cp = float3(c.px, c.py, c.pz);
+    float3 ra = cp - float3(ba.px, ba.py, ba.pz);
+    float3 rb = cp - float3(bb.px, bb.py, bb.pz);
+    float3 n = float3(c.nx, c.ny, c.nz);
+
+    float3 va = float3(ba.vx, ba.vy, ba.vz);
+    float3 wa = float3(ba.wx, ba.wy, ba.wz);
+    float3 vb = float3(bb.vx, bb.vy, bb.vz);
+    float3 wb = float3(bb.wx, bb.wy, bb.wz);
+    float3 v_rel = (vb + cross(wb, rb)) - (va + cross(wa, ra));
+    float vn = dot(v_rel, n);
+
+    float3 ra_x_n = cross(ra, n);
+    float3 rb_x_n = cross(rb, n);
+    float k_n = ima + imb
+        + dot(ra_x_n, world_inv_inertia_mul(qa, inv_ia, ra_x_n))
+        + dot(rb_x_n, world_inv_inertia_mul(qb, inv_ib, rb_x_n));
+    if (k_n <= 1.0e-12f) {
+        out_impulses[idx] = o;
+        return;
+    }
+
+    float pen_err = max(c.depth - slop, 0.0f);
+    float bias = (baumgarte / max(dt, 1.0e-6f)) * pen_err;
+    float rest_bias = (vn < -0.5f) ? (-c.restitution * vn) : 0.0f;
+    // Relaxation factor 0.5 for damped parallel Jacobi convergence.
+    float djn = 0.5f * ((-vn + max(bias, rest_bias)) / k_n);
+    float new_jn = max(c.jn_accum + djn, 0.0f);
+    float apply_jn = new_jn - c.jn_accum;
+    c.jn_accum = new_jn;
+
+    float3 j_vec = n * apply_jn;
+    float3 tau_b = cross(rb, j_vec);
+    float3 tau_a = -cross(ra, j_vec);
+
+    o.lin_b_x = j_vec.x;
+    o.lin_b_y = j_vec.y;
+    o.lin_b_z = j_vec.z;
+    o.jn_delta = apply_jn;
+    o.ang_b_x = tau_b.x;
+    o.ang_b_y = tau_b.y;
+    o.ang_b_z = tau_b.z;
+    o.ang_a_x = tau_a.x;
+    o.ang_a_y = tau_a.y;
+    o.ang_a_z = tau_a.z;
+
+    rw_contacts[idx] = c;
+    out_impulses[idx] = o;
+}
+"""
