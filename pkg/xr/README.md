@@ -11,7 +11,7 @@
 | Area | Modules | Purpose |
 | --- | --- | --- |
 | OpenXR 1.1 ABI | [`openxr/types.blood`](openxr/types.blood), [`openxr/constants.blood`](openxr/constants.blood), [`openxr/layout.blood`](openxr/layout.blood), [`openxr/dispatch.blood`](openxr/dispatch.blood) | Struct layouts, constants, 64-bit graphics/action ABI + C11 header emitter, checked core dispatch |
-| Loader and runtime host | [`loader.blood`](loader.blood), [`runtime/host.blood`](runtime/host.blood), [`backend.blood`](backend.blood), [`negotiation.blood`](negotiation.blood), [`resource_calls.blood`](resource_calls.blood) | SHA-256-verified dynamic loader (`load_xr_library`), `open_d3d11`, D3D11 backend, linear `PendingClose`/`PendingUnload` retry owners |
+| Loader and runtime host | [`loader.blood`](loader.blood), [`runtime/host.blood`](runtime/host.blood), [`backend.blood`](backend.blood), [`negotiation.blood`](negotiation.blood), [`resource_calls.blood`](resource_calls.blood) | SHA-256-verified dynamic loader (`load_xr_library`), `open_d3d11`, D3D11 backend with null-checked `SlabArena` FFI scratch allocations, linear `PendingClose`/`PendingUnload` retry owners |
 | Session and stereo rendering | [`swapchains.blood`](swapchains.blood), [`frame_dispatch.blood`](frame_dispatch.blood), [`actions.blood`](actions.blood), [`stereo_foveated.blood`](stereo_foveated.blood), [`session/driver.blood`](session/driver.blood), [`session/state.blood`](session/state.blood), [`session/hand.blood`](session/hand.blood) | `StereoRenderer` trait, single-layer per-eye swapchains, haptics/hand tracking, `FoveationMode`, incremental BLAKE3 telemetry |
 
 ## Renderer wiring and session lifecycle

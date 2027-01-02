@@ -2,7 +2,8 @@
 
 `floki_film_gpu` is Floki's show-neutral Windows Direct3D 12, DXR 1.1, F5 compute, and NVENC film backend (F1-F5). It executes [`floki_ink.CompiledScene`](../ink/README.md) opcodes `0..=10`, Pass 1 3D visibility with covered ink evidence, resident/stateless F5 compute passes, a 6-slot zero-readback D3D12-to-NVENC ring, and the Windows `FilmInkDevice`, `FilmRooflineDevice`, and `FilmPassDevice` host layers.
 
-- **Capabilities (`package.blood`):** `caps: []`. Links only `kernel32` on Windows (`@indirect` + Win32 loader/heap/event/QPC); every Windows FFI path guards behind `std.os.target() is .Windows`.
+- **Capabilities (`package.blood`):** `caps: []`. Links only `kernel32` on Windows (`@indirect` + Win32 loader/event/QPC); every Windows FFI path guards behind `std.os.target() is .Windows`.
+- **FFI & Memory Hardening:** Session state (`WinD3d12Context`, `WinFrameSlot`, `WinVis3dState`, plates, work surfaces, retirement ring, plate pool) lives in a thread-pinned, generation-tagged `std.hot` `BoxLease` with zero Win32 heap allocations (`0` `win_alloc_zero`/`win_free`) and zero raw union word-copy loops. Short-lived C descriptors and NVENC wrapper tables use scoped `std.arena.SlabArena` + `defer`, shader compilation passes `@ptr [u8]` directly to `D3DCompile`, readbacks stream row-by-row directly into caller slices via `RtlMoveMemory`, and NVENC 12.2 ABI offsets are verified safely with `std.mem.offset_of`.
 - **Zero-FFI show seam:** External Git shows target [`floki_film_pass`](../film_pass/README.md#render-one-independent-ink-frame) with zero FFI; `floki_film_gpu` stays in the local Windows host, while Apple Silicon uses standalone [`floki_film_metal`](../film_metal/README.md) (test-only dependency here).
 
 ## Module map

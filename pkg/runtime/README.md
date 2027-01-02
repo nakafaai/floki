@@ -4,7 +4,7 @@
 
 - **Capabilities ([`package.blood`](package.blood)):** `caps: [.Fs, .Stdio, .Env]` (no `.Process`, no `.Net`).
 - **Windows shipping PE configuration:** native Blood 0.0.30 PE `VERSIONINFO` (`windows: Windows { ... }`), `-Wl,/SUBSYSTEM:WINDOWS` (no console window flash), and static `libvcruntime` linking (eliminating `VCRUNTIME140.dll` from the PE import table so only Windows 10/11 OS system DLLs and UCRT remain).
-- **FFI boundary ([`win_os.blood`](win_os.blood)):** System32-pinned (`LOAD_LIBRARY_SEARCH_SYSTEM32`) dynamic lookups for `SHGetKnownFolderPath(FOLDERID_LocalAppData)` (`shell32.dll`), `CoTaskMemFree` (`ole32.dll`), and headless-guarded `MessageBoxW` (`user32.dll`).
+- **FFI boundary ([`win_os.blood`](win_os.blood)):** System32-pinned (`LOAD_LIBRARY_SEARCH_SYSTEM32`) dynamic lookups for `SHGetKnownFolderPath(FOLDERID_LocalAppData)` (`shell32.dll`), `CoTaskMemFree` (`ole32.dll`), and headless-guarded `MessageBoxW` (`user32.dll`), with hoisted null/alignment/overflow guards in bounded `UTF-16LE` string decoding.
 
 ## Module map
 
