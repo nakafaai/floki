@@ -117,7 +117,9 @@ Use the [offline comparator](linear/comparison.blood) once per rendering scene i
 
 For `coated-glass`, use the [glass CPU exporter](../film_host/README.md#publish-a-coated-glass-cpu-reference) with independently reviewed prism inputs. The comparator reconstructs the offline DXR plan and checks the canonical scene and path digests, backend, four shutter intervals and full AOV order. Even a matching pair of digests from a different scene or camera fails. The workload command takes the approved manifest pin. Keep the reviewed glass input pin and source revision with the export record.
 
-The other scene IDs are `skin-wax`, `macro-hair` and `simulation-volume`. Each needs its own capture, CPU reference and pins. The plan fixes frame 12 at tick 96, 1920 × 1080 at 30 fps, 64 candidate samples and 4096 CPU samples per pixel. Seeds in scene order are 1101, 1102, 1103 and 1104. The editorial scene has a [separate measurement](#measure-an-editorial-round-trip).
+For [skin-wax](../../docs/skin-wax.md), the comparator also checks the two solids, lights, camera and reviewed shader. Add `--benchmark-sha256 HEX` to verify the optional timing, replay and peak process memory receipt against this exact capture.
+
+The other scene IDs are `macro-hair` and `simulation-volume`. Each needs its own capture, CPU reference and pins. The plan fixes frame 12 at tick 96, 1920 × 1080 at 30 fps, 64 candidate samples and 4096 CPU samples per pixel. Seeds in scene order are 1101, 1102, 1103 and 1104. The editorial scene has a [separate measurement](#measure-an-editorial-round-trip).
 
 Use the [film host exporter](../film_host/README.md#export-a-raw-linear-candidate) to publish the three candidate files in a new directory. Add the two approved reference files there. Both JSON files use Blood 0.0.30 `std.json.encode` in declaration order, without a trailing newline. Keep the three planes in the same scene-linear RGB space and exposure, in raster order with no headers, row padding, tags, view transform or denoising. Each pixel has three little-endian binary32 values, so each file is exactly 24,883,200 bytes.
 
@@ -131,7 +133,7 @@ Use the [film host exporter](../film_host/README.md#export-a-raw-linear-candidat
 
 The reader checks the plan and coverage, then streams up to 4096 pixels per plane at once. It reconstructs both [FilmPath plane digests](../gpu/film_path/aov.blood) and checks the CPU digest over the same bytes used for measurement. Invalid metadata, mismatched pins, wrong lengths, non-finite values or invalid readback ranges fail with exit 1. Usage errors exit 2.
 
-On success stdout contains one JSON measurement. `rgb_mae`, `rgb_rmse` and `rgb_max_abs` use all RGB components at equal weight. `luminance_noise_rms` is the square root of the pixel average of the [denoiser variance estimate](../denoise/aov.blood), `max(second - mean², 0) / (samples - 1)`. This estimates noise in the fixed-budget luminance mean using pooled moments. It cannot isolate variation between shutter strata. A single comparison supplies no temporal variance, timing, memory, replay, cross-backend verdict or scene approval. Independently verify how the host produced both captures.
+On success stdout contains one JSON measurement. `rgb_mae`, `rgb_rmse` and `rgb_max_abs` use all RGB components at equal weight. `luminance_variance` averages the [denoiser variance estimate](../denoise/aov.blood) across pixels. Its square root is `luminance_noise_rms`. These pooled moments measure noise in the fixed-budget mean. Temporal variance, cross-backend parity and scene approval require separate evidence.
 
 For an emissive chart from the [CPU chart writer](../film_host/README.md#publish-a-cpu-calibration-reference), use the explicit calibration command. Obtain the third pin from the reviewer's original [LinearChartInputs](../film/linear.blood) record before rendering.
 
