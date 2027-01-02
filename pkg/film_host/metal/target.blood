@@ -1,0 +1,176 @@
+namespace floki_film_host
+
+// One film owns its queue, program and three raster-sized buffers. One
+// stratum owns its vertex data, acceleration structure and build scratch.
+priv linear struct FilmTarget {
+    memory: floki_mtl.MetalMemory
+    queue: floki_mtl.Object
+    pipeline: floki_mtl.Object
+    sum: floki_mtl.Object
+    rgba: floki_mtl.Object
+    evidence: floki_mtl.Object
+    extent: floki_core.Extent
+    registry: u64
+    ray: bool
+    cost: floki_mtl.Reservation
+    producer: Option<floki_mtl.Object> = .None
+}
+
+priv fn open_film_target(options: floki_pass.MetalOptions, extent: floki_core.Extent, ray: bool)
+    -> FilmTarget needs { floki_gpu.GpuHost } fails { floki_pass.MetalError } {
+    options.validate()?
+    floki_mtl.render_owner()?
+    let .Some(pool) = floki_mtl.Runtime.push() else { fail .Missing { at: .Pool } }
+    defer floki_mtl.Runtime.pop(pool)
+    let .Some(device) = floki_mtl.Metal.device() else { fail .UnsupportedDevice }
+    errdefer floki_mtl.Runtime.release(device)
+    floki_mtl.selectors(device, [
+        c"supportsFamily:", c"registryID", c"supportsRaytracing", c"maxThreadsPerThreadgroup",
+        c"maxBufferLength", c"currentAllocatedSize", c"recommendedMaxWorkingSetSize", c"newCommandQueue",
+        c"newBufferWithLength:options:", c"newLibraryWithSource:options:error:",
+        c"newComputePipelineStateWithFunction:error:",
+    ])?
+    if !floki_mtl.Metal.supports(device, floki_mtl.METAL_3) { fail .UnsupportedDevice }
+    if ray {
+        if !floki_mtl.RayMetal.ray_tracing(device) { fail .UnsupportedDevice }
+        floki_mtl.selectors(device, [c"accelerationStructureSizesWithDescriptor:", c"newAccelerationStructureWithSize:"])?
+    }
+    let registry = floki_mtl.Metal.registry_id(device)
+    if registry == 0 { fail .Invalid { at: .Device } }
+    if options.registry_id is .Some(expected) && expected != registry { fail .Registry { expected, actual: registry } }
+    let .Some(queue) = floki_mtl.Metal.queue(device) else { fail .Missing { at: .Queue } }
+    errdefer floki_mtl.Runtime.release(queue)
+    floki_mtl.selectors(queue, [c"commandBuffer"])?
+    let library = floki_mtl.metal_compile(device, floki_film_metal.radiance_program(ray), .Precise)?
+    defer floki_mtl.Runtime.release(library)
+    let pipeline = floki_mtl.metal_pipeline(device, library, floki_film_metal.RADIANCE_ENTRY)?
+    errdefer floki_mtl.Runtime.release(pipeline)
+    let memory = floki_mtl.MetalMemory { device, cap: options.working_set_cap }
+    let sample = floki_mtl.memory_sample(memory)
+    let cost = floki_mtl.Reservation { baseline: sample.current, peak: sample.current }
+    let bytes = extent.width.to_u64() * extent.height.to_u64() * 4
+    let sum = floki_mtl.metal_buffer(memory, mut cost, bytes * 4, floki_mtl.QUERY_PRIVATE, .Buffer)?
+    errdefer floki_mtl.Runtime.release(sum.object)
+    let rgba = floki_mtl.metal_buffer(memory, mut cost, bytes, floki_mtl.QUERY_PRIVATE, .Output)?
+    errdefer floki_mtl.Runtime.release(rgba.object)
+    let evidence = floki_mtl.metal_buffer(memory, mut cost, bytes, floki_mtl.SHARED, .Output)?
+    FilmTarget { memory, queue, pipeline, sum: sum.object, rgba: rgba.object, evidence: evidence.object,
+        extent, registry, ray, cost }
+}
+
+priv fn close_film_target(move target: FilmTarget) needs { floki_gpu.GpuHost } {
+    let FilmTarget { memory, queue, pipeline, sum, rgba, evidence, producer, .. } = move target
+    if producer is .Some(command) { floki_mtl.Runtime.release(command) }
+    floki_mtl.Runtime.release(evidence)
+    floki_mtl.Runtime.release(rgba)
+    floki_mtl.Runtime.release(sum)
+    floki_mtl.Runtime.release(pipeline)
+    floki_mtl.Runtime.release(queue)
+    floki_mtl.Runtime.release(memory.device)
+}
+
+priv fn film_geometry(memory: floki_mtl.MetalMemory, mut cost: floki_mtl.Reservation,
+    command: floki_mtl.Object, vertices: floki_mtl.Object, count: u64)
+    -> floki_mtl.Object needs { floki_gpu.GpuHost } fails { floki_pass.MetalError } {
+    let descriptor = floki_mtl.bottom_descriptor(vertices, count, true)?
+    let sizes = floki_mtl.RayMetal.sizes(memory.device, descriptor)
+    let bytes = floki_mtl.admit_build(cost, floki_mtl.memory_sample(memory), .BottomLevel, sizes)?
+    let .Some(scene) = floki_mtl.RayMetal.allocate(memory.device, sizes.storage) else {
+        fail .Missing { at: .BottomLevel }
+    }
+    errdefer floki_mtl.Runtime.release(scene)
+    floki_mtl.selectors(scene, [c"size"])?
+    if floki_mtl.RayMetal.size(scene) < sizes.storage { fail .Invalid { at: .BottomLevel } }
+    let _ = floki_mtl.charge(memory, mut cost, scene, sizes.storage, .BottomLevel)?
+    let scratch = floki_mtl.metal_buffer(memory, mut cost, bytes, floki_mtl.QUERY_PRIVATE, .Scratch)?
+    defer floki_mtl.Runtime.release(scratch.object)
+    floki_mtl.encode_build(command, scene, descriptor, scratch.object)?
+    scene
+}
+
+priv fn encode_lens_rays(target: FilmTarget, command: floki_mtl.Object, input: floki_film_metal.RadianceInput,
+    mut cost: floki_mtl.Reservation) needs { floki_gpu.GpuHost, std.Unsafe } fails { floki_pass.MetalError } {
+    input.validate(target.extent.width, target.extent.height)?
+    let memory = target.memory
+    let vertices = floki_gpu.apple_probe.upload_film_buffer(memory, mut cost, input.positions.view_of())?
+    defer floki_mtl.Runtime.release(vertices)
+    let faces = floki_gpu.apple_probe.upload_film_buffer(memory, mut cost, input.faces.view_of())?
+    defer floki_mtl.Runtime.release(faces)
+    let camera = floki_gpu.apple_probe.upload_film_buffer(memory, mut cost, input.camera.view_of())?
+    defer floki_mtl.Runtime.release(camera)
+    let volume = floki_gpu.apple_probe.upload_film_buffer(memory, mut cost, input.medium.view_of())?
+    defer floki_mtl.Runtime.release(volume)
+    let scene = if target.ray {
+        film_geometry(memory, mut cost, command, vertices, input.positions.len() / 36)?
+    } else { floki_mtl.Runtime.retain(vertices) }
+    defer floki_mtl.Runtime.release(scene)
+    floki_mtl.selectors(command, [c"computeCommandEncoder"])?
+    let .Some(enc) = floki_mtl.RayMetal.compute_encoder(command) else { fail .Missing { at: .Encoder } }
+    floki_mtl.selectors(enc, [c"endEncoding"])?
+    defer floki_mtl.Metal.end(enc)
+    floki_mtl.selectors(enc, [c"setComputePipelineState:", c"setBuffer:offset:atIndex:",
+        c"dispatchThreadgroups:threadsPerThreadgroup:"])?
+    floki_mtl.RayMetal.bind_pipeline(enc, target.pipeline)
+    if target.ray {
+        floki_mtl.selectors(enc, [c"setAccelerationStructure:atBufferIndex:"])?
+        floki_mtl.RayMetal.bind_scene(enc, scene, 0)
+    } else { floki_mtl.RayMetal.bind_buffer(enc, scene, 0, 0) }
+    let buffers = [faces, camera, volume, target.sum, target.rgba]
+    for i in 0..5 { floki_mtl.RayMetal.bind_buffer(enc, buffers[i], 0, i + 1) }
+    let grid = floki_mtl.Size {
+        width: (target.extent.width.to_u64() + 7) / 8, height: (target.extent.height.to_u64() + 7) / 8, depth: 1,
+    }
+    floki_mtl.RayMetal.dispatch(enc, move grid, floki_mtl.Size { width: 8, height: 8, depth: 1 })
+}
+
+priv fn FilmTarget.expose(mut target: FilmTarget, input: floki_film_metal.RadianceInput,
+    reserved: u64, last: bool) needs { floki_gpu.GpuHost, std.Unsafe } fails { floki_pass.MetalError } {
+    let .Some(pool) = floki_mtl.Runtime.push() else { fail .Missing { at: .Pool } }
+    defer floki_mtl.Runtime.pop(pool)
+    let cost = target.cost
+    floki_mtl.account(mut cost, floki_mtl.memory_sample(target.memory), .Allocation, reserved)?
+    let command = floki_mtl.owned_command(target.queue)?
+    defer floki_mtl.Runtime.release(command)
+    encode_lens_rays(target, command, input, mut cost)?
+    if last {
+        let bytes = target.extent.width.to_u64() * target.extent.height.to_u64() * 4
+        floki_gpu.apple_probe.stage_film_pixels(command, target.rgba, target.evidence, bytes)?
+    }
+    floki_mtl.sample_usage(mut cost, floki_mtl.memory_sample(target.memory), .Dispatch)?
+    floki_mtl.Metal.commit(command)
+    floki_mtl.render_wait(command)?
+    target.cost.peak = std.num.max(target.cost.peak, cost.peak)
+    if last { target.producer = .Some(floki_mtl.Runtime.retain(command)) }
+}
+
+// The paired scheduler has retired both consumers before the next acquire.
+priv fn render_film_picture(mut target: FilmTarget, host: floki_film_show.FilmPlan, absolute: u64,
+    index: u32, reserved: u64, mut pins: Vec<str>) -> floki_gpu.AppleMetalFrame
+    needs { floki_gpu.GpuHost, std.Unsafe, floki_film_show.FilmShow } fails { floki_core.FlokiError } {
+    if target.producer is .Some(old) {
+        floki_mtl.Runtime.release(old)
+        target.producer = .None
+    }
+    let plan = host.frame_plan(absolute)?
+    let available = floki_mtl.available(target.cost, floki_mtl.memory_sample(target.memory), .Allocation) catch {
+        error => fail metal_error_to_floki(error),
+    }
+    if reserved >= available { fail .Unsupported { feature: "film.metal.budget" } }
+    for phase in 0..plan.strata {
+        let at = host.clock().instant(absolute, plan.shutter_angle_mdeg, plan.strata, phase)?
+        let exposure = floki_film_show.FilmShow.exposure(at)?
+        let input = film_scene_to_metal(exposure.scene, target.extent, host.params().view, plan, phase, available - reserved)?
+        target.expose(input, reserved + metal_scene_bytes(exposure.scene), phase + 1 == plan.strata) catch {
+            error => fail metal_error_to_floki(error),
+        }
+    }
+    let bytes = target.extent.width.to_u64() * target.extent.height.to_u64() * 4
+    let pin = floki_gpu.apple_probe.film_pixel_digest(target.evidence, bytes) catch {
+        floki_pass.MetalError.Invalid { at: .Sample } => fail .Invalid { field: "film.metal.nonfinite" },
+        error => fail metal_error_to_floki(error),
+    }
+    pins.push(move pin)
+    floki_gpu.AppleMetalFrame {
+        buffer: .Some(target.rgba), producer: target.producer, extent: target.extent, frame: index,
+    }
+}

@@ -1,0 +1,263 @@
+namespace floki_film_metal
+
+/// Nonindexed float3 positions, seven float4 attribute records per face,
+/// camera and lamp constants, and the x-fastest medium. Both the reflected
+/// still pass and the resident video pass consume this exact ABI.
+pub struct RadianceInput {
+    pub positions: Vec<u8>
+    pub faces: Vec<u8>
+    pub camera: Vec<u8>
+    pub medium: Vec<u8>
+}
+
+pub const RADIANCE_ENTRY: str = "film_expose"
+
+pub fn radiance_program(ray: bool) -> str {
+    let source = if ray { "#define FILM_RT 1\n" } else { "#define FILM_RT 0\n" }
+    source.push(RADIANCE_MSL)
+    source.push(DISPLAY_MSL)
+    source.push(EXPOSE_MSL)
+    source
+}
+
+/// A stratum reads and updates the previous FP32 sum. Only the final
+/// dispatch divides by the full sample count and produces a display image.
+pub fn Take.expose(mut take: Take, move input: RadianceInput, width: u32, height: u32,
+    ray: bool, move accumulation: Vec<u8>) -> floki_metal.SequenceReport
+    needs { floki_metal.PassHost } fails { floki_pass.MetalError } {
+    let count = width.to_u64() * height.to_u64()
+    input.validate(width, height)?
+    if accumulation.len() != count * 16 { fail .Invalid { at: .Size } }
+    let plan = floki_metal.Sequence { sources: [radiance_program(ray)] }
+    let vertices = buffer(mut plan, move input.positions, 12)
+    let faces = buffer(mut plan, move input.faces, 16)
+    let camera = buffer(mut plan, move input.camera, 16)
+    let volume = buffer(mut plan, move input.medium, 16)
+    let sum = buffer(mut plan, move accumulation, 16, true)
+    let output = buffer(mut plan, Vec.filled<u8>(count * 4, 0), 4, true)
+    plan.steps.push(floki_metal.SequenceStep {
+        source: 0, entry: RADIANCE_ENTRY, edge: 8, columns: (width + 7) / 8, rows: (height + 7) / 8,
+        triangles: ray, buffers: [read(vertices), read(faces), read(camera), read(volume), update(sum), write(output)],
+        textures: [],
+    })
+    take.session.run(plan)?
+}
+
+pub fn RadianceInput.validate(input: RadianceInput, width: u32, height: u32) fails { floki_pass.MetalError } {
+    let count = input.positions.len() / 36
+    if width == 0 || height == 0 || width > 8192 || height > 8192 || count == 0 || count > 524288 ||
+        input.positions.len() != count * 36 || input.faces.len() != count * 112 ||
+        input.camera.len() < 25 * 16 { fail .Invalid { at: .Geometry } }
+    let c = input.camera.view_of()
+    let samples = std.bytes.load_u32_le(c, 8)
+    let phase = std.bytes.load_u32_le(c, 16)
+    let phases = std.bytes.load_u32_le(c, 20)
+    let lamps = std.bytes.load_u32_le(c, 28).to_u64()
+    if std.bytes.load_u32_le(c, 0) != width || std.bytes.load_u32_le(c, 4) != height ||
+        samples == 0 || samples > 128 || phases > 16 || phase >= phases ||
+        lamps == 0 || (21 + 4 * lamps) * 16 != c.len() ||
+        std.bytes.load_u32_le(c, 188).to_u64() != count {
+        fail .Invalid { at: .Shape }
+    }
+    let voxels = 1u64
+    for i in 0..3 {
+        let n = std.bytes.load_u32_le(c, 176 + i * 4).to_u64()
+        if n < 2 || n > 256 { fail .Invalid { at: .Shape } }
+        voxels *= n
+    }
+    if voxels * 16 != input.medium.len() { fail .Invalid { at: .Shape } }
+}
+
+priv const RADIANCE_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+#if FILM_RT
+#include <metal_raytracing>
+using namespace metal::raytracing;
+#define FILM_SCENE primitive_acceleration_structure
+#else
+#define FILM_SCENE device const packed_float3 *
+#endif
+
+struct SurfaceHit { uint face; float distance; float2 uv; };
+inline SurfaceHit closest(FILM_SCENE geometry, uint count, float3 o, float3 d, float limit) {
+    SurfaceHit hit = {0xffffffffu, limit, float2(0)};
+#if FILM_RT
+    ray r(o, d, 0.00005f, limit);
+    intersector<triangle_data> tracer;
+    tracer.assume_geometry_type(geometry_type::triangle);
+    tracer.force_opacity(forced_opacity::opaque);
+    auto h = tracer.intersect(r, geometry);
+    if (h.type == intersection_type::triangle) {
+        hit.face = h.primitive_id;
+        hit.distance = h.distance;
+        hit.uv = h.triangle_barycentric_coord;
+    }
+#else
+    for (uint i = 0; i < count; ++i) {
+        float3 a = geometry[3*i];
+        float3 e = float3(geometry[3*i+1])-a, f = float3(geometry[3*i+2])-a;
+        float3 p = cross(d,f), s = o-a, q = cross(s,e);
+        float det = dot(e,p);
+        if (abs(det) < 1e-12f) continue;
+        float2 uv = float2(dot(s,p), dot(d,q))/det;
+        float t = dot(f,q)/det;
+        if (all(uv >= 0.0f) && uv.x+uv.y <= 1.0f && t > 0.00005f && t < hit.distance)
+            hit = SurfaceHit{i,t,uv};
+    }
+#endif
+    return hit;
+}
+
+inline float random01(thread uint &s) {
+    s = s * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return float(((w >> 22u) ^ w) >> 8u) * (1.0f/16777216.0f);
+}
+inline float2 disk(thread uint &s) {
+    float a = 6.28318530718f*random01(s);
+    return sqrt(random01(s))*float2(cos(a),sin(a));
+}
+inline float3 spread(float3 d, float radius, thread uint &s) {
+    float3 t = normalize(cross(d, abs(d.y)<0.99f ? float3(0,1,0) : float3(1,0,0)));
+    float2 p = disk(s)*radius;
+    return normalize(d + p.x*t + p.y*cross(d,t));
+}
+inline float3 basis(device const float4 *m, float3 c) {
+    return float3(dot(m[0].xyz,c), dot(m[1].xyz,c), dot(m[2].xyz,c));
+}
+inline float3 sky(device const float4 *c, float3 d) {
+    return mix(c[7].xyz, c[6].xyz, saturate(d.y));
+}
+
+// Integrate emission and extinction between the lens and the nearest surface.
+// Each step covers at most one cell along the ray.
+inline float3 medium(device const float4 *c, device const float4 *v, float3 o, float3 d,
+                     float distance, float3 behind) {
+    if (c[7].w == 0.0f) return behind;
+    uint3 size = as_type<uint4>(c[11]).xyz;
+    float cell = c[10].w;
+    float3 lo = c[10].xyz-o, hi = lo + float3(size)*cell;
+    float3 inv = 1.0f / select(d, float3(1e-12f), abs(d)<1e-12f);
+    float3 a = min(lo*inv, hi*inv), b = max(lo*inv, hi*inv);
+    float t = max(0.0f, max(a.x,max(a.y,a.z)));
+    float end = min(distance, min(b.x,min(b.y,b.z)));
+    float3 sum = 0;
+    float tr = 1.0f;
+    for (uint k = 0; t < end && k < 445u; ++k) {
+        float step = min(cell,end-t);
+        uint3 p = uint3(clamp((d*(t+step*0.5f)-lo)/cell, 0.0f, float3(size-1u)));
+        float4 m = v[p.x+size.x*(p.y+size.y*p.z)];
+        float tau = exp(-step*m.w);
+        sum += tr*m.xyz*(m.w*step > 1e-5f ? (1.0f-tau)/m.w : step);
+        tr *= tau;
+        t += step;
+    }
+    return sum + tr*behind;
+}
+
+inline float3 traceFilm(FILM_SCENE geometry, device const float4 *f, device const float4 *c,
+                        device const float4 *v, float3 o, float3 d, thread uint &rng) {
+    uint count = as_type<uint4>(c[11]).w;
+    float3 start = o, initial = d;
+    float3 throughput = 1, result = 0;
+    float distance = 1e20f;
+    for (uint bounce = 0; bounce < 5; ++bounce) {
+        SurfaceHit h = closest(geometry,count,o,d,1e20f);
+        if (bounce == 0) distance = h.distance;
+        if (h.face == 0xffffffffu) { result += throughput*sky(c,d); break; }
+        device const float4 *a = f + 7u*h.face;
+        float3 w = float3(1.0f-h.uv.x-h.uv.y,h.uv);
+        float4 color = w.x*a[0]+w.y*a[2]+w.z*a[4];
+        float4 normal = w.x*a[1]+w.y*a[3]+w.z*a[5];
+        uint kind = uint(a[6].x);
+        float3 pos = o + h.distance*d;
+        float tr = exp(-c[6].w*h.distance);
+        result += throughput*(1.0f-tr)*sky(c,d);
+        throughput *= tr;
+        if (kind == 4u) { result += throughput*color.xyz; break; }
+        float3 n = length_squared(normal.xyz)>1e-12f ? normalize(normal.xyz) : -d;
+        bool inside = dot(n,d)>0;
+        if (inside) n = -n;
+        float3 base = color.xyz;
+        float roughness = color.w;
+        if (kind == 5u) base *= 0.85f+0.15f*cos(a[6].z*dot(pos,float3(1,3,7)));
+        if (kind == 1u || kind == 2u || kind == 3u) {
+            float3 reflected = reflect(d,n);
+            float3 next = reflected;
+            if (kind == 1u) throughput *= base;
+            else {
+                float eta = inside ? a[6].y : 1.0f/a[6].y;
+                float r = (1-eta)/(1+eta);
+                float fresnel = r*r+(1-r*r)*pow(saturate(1+dot(n,d)),5.0f);
+                float3 transmitted = kind == 3u ? d : refract(d,n,eta);
+                if (random01(rng) >= fresnel && length_squared(transmitted)>0) {
+                    next = transmitted;
+                    throughput *= base;
+                }
+            }
+            d = spread(next,roughness*roughness,rng);
+            o = pos + d*0.0001f;
+            continue;
+        }
+        float3 illumination = 0.5f*mix(c[7].xyz,c[6].xyz,saturate(n.y));
+        uint lamps = as_type<uint4>(c[1]).w;
+        for (uint j = 0; j <= lamps; ++j) {
+            float3 l, power;
+            float limit = 1e20f;
+            if (j == 0) {
+                l = spread(c[8].xyz,c[8].w,rng);
+                power = c[9].xyz*normal.w;
+            } else {
+                device const float4 *light = c+21+4*(j-1);
+                float3 delta = light[0].xyz-pos;
+                float dist = max(length(delta),0.0002f);
+                if (length_squared(delta)<1e-10f) continue;
+                l = spread(normalize(delta),light[0].w/dist,rng);
+                limit = max(0.0001f,dist-0.0001f);
+                float cone = light[2].w == -1 ? 1.0f : smoothstep(light[3].x,light[2].w,dot(light[2].xyz,-l));
+                power = light[1].xyz*cone/max(dist*dist,light[0].w*light[0].w);
+            }
+            float cosine = dot(n,l);
+            if (cosine <= 0) continue;
+            SurfaceHit blocker = closest(geometry,count,pos+n*0.0001f,l,limit);
+            if (blocker.face != 0xffffffffu &&
+                !(j==0 && c[9].w>0 && f[7*blocker.face+6].x==2.0f)) continue;
+            illumination += power*cosine*0.318309886f;
+        }
+        result += throughput*base*illumination;
+        break;
+    }
+    return basis(c+12,medium(c,v,start,initial,distance,result));
+}
+"#
+
+priv const EXPOSE_MSL: str = r#"
+kernel void film_expose(FILM_SCENE geometry [[buffer(0)]],
+    device const float4 *faces [[buffer(1)]], device const float4 *c [[buffer(2)]],
+    device const float4 *volume [[buffer(3)]], device float4 *sum [[buffer(4)]],
+    device uint *output [[buffer(5)]], uint2 xy [[thread_position_in_grid]]) {
+    uint4 shape = as_type<uint4>(c[0]), shutter = as_type<uint4>(c[1]);
+    if (any(xy >= shape.xy)) return;
+    uint i = xy.y*shape.x+xy.x;
+    uint rng = (i*0x9e3779b9u) ^ shape.w ^ (shutter.x*0x85ebca6bu);
+    float3 total = shutter.x == 0 ? float3(0) : sum[i].xyz;
+    for (uint k = 0; k < shape.z; ++k) {
+        float2 jitter;
+        jitter.x = (float(k)+random01(rng))/float(shape.z);
+        jitter.y = random01(rng);
+        float2 p = (float2(xy)+jitter-0.5f*float2(shape.xy))*(2.0f*c[2].w/float(shape.y));
+        float3 dir = c[3].xyz+p.x*c[4].xyz-p.y*c[5].xyz;
+        float2 aperture = disk(rng)*c[4].w;
+        float3 offset = c[4].xyz*aperture.x+c[5].xyz*aperture.y;
+        total += traceFilm(geometry,faces,c,volume,c[2].xyz+offset,normalize(dir*c[3].w-offset),rng);
+    }
+    if (shutter.x+1u == shutter.y) {
+        total /= float(shape.z*shutter.y);
+        float3 encoded = displayFilm(c,total,shutter.z);
+        bool valid = all(isfinite(total)) && all(isfinite(encoded));
+        output[i] = valid ? as_type<uint>(uchar4(uchar3(saturate(encoded)*255.0f+0.5f),255)) : 0u;
+    }
+    sum[i] = float4(total,1.0f);
+}
+"#

@@ -647,6 +647,10 @@ The [DXGI and NVENC diagnostic](../../docs/windows-probe.md) opens a D3D12 devic
 
 Use the [Apple diagnostic](../../docs/apple-probe.md) for a Metal transfer and a separate H.264 sample encode. The [CLI](../cli/README.md#inspect-an-apple-device) can then check the ray calibration on that same registry ID. CPU callback tests and offline shader inspection open no device.
 
+Use `apple_probe.encode_surface_pair` when a synchronous producer needs to borrow a live renderer. Metal pairs accept exact rational rates, including 24000/1001 and 30000/1001. `apple_probe.encode_upload_pair` prepares both sessions before borrowing one RGBA vector for the two ordered callbacks.
+
+An explicit film `qp` in 0 through 51 selects VideoToolbox compression quality `1 - qp / 51`. VideoToolbox chooses the actual picture quantizers. Low-level clients that omit the optional request retain quality 0.9. The [configuration](apple_encode_config.blood) sets the rational expected frame rate and verifies hardware acceleration on both prepared sessions. The film adapter checks the registry ID and requested quality in `AppleEncoderMetadata`. The legacy packet projection leaves NVENC version and fence values at zero for Apple devices. Windows receipts still require the NVENC ABI and fences.
+
 [Paired VideoToolbox encoding](../../docs/videotoolbox.md) has two explicit inputs. Use [`encode_apple_metal`](apple_encode_host.blood) with `.MetalPair` for two hardware encodes of one renderer-owned private RGBA8 buffer. The [Metal transfer](apple_encode_metal.blood) waits for the producer, writes one BGRA IOSurface and shares it between sessions. Check `report.matches_metal(request)`. The [hardware test](apple_surface_device_tests.blood) supplies staged scanlines on a separate queue.
 
 Use `encode_apple` with `.Nv12Upload` for independent camera clocks and dimensions. It packs BT.709 RGBA8 on the CPU and uploads NV12. Each slot can use H.264 or HEVC. Both entry points default to disabled hardware and require a fresh main-thread process for each enabled job.
