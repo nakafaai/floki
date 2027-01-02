@@ -70,7 +70,7 @@ The [six simulations](../pkg/cli/showcase/physics/contacts.blood) supply 960 con
 | Time | Recording | Picture and sound |
 | --- | --- | --- |
 | 0:00 | [First-person horror](../pkg/cli/proof/harbor.blood) | A flashlight searches a flooded motel lobby. A latch clicks and the glazed door rises as the TV flickers. |
-| 0:05 | [Action RPG](../pkg/cli/proof/warden.blood) | The masked courier ducks the travelling weight and strikes the spring ferry’s brake. A metal hit, a key and the sound of the winch mark the route across. |
+| 0:05 | [Action RPG](../pkg/cli/proof/warden/play.blood) | The masked courier ducks the travelling weight and strikes the spring ferry’s brake. A metal hit, a key and the sound of the winch mark the route across. |
 | 0:10 | [Metroidvania](../pkg/cli/proof/aqueduct.blood) | A runner finds the boots, vaults a moving gate, lights the beacon and returns. Knocks mark the landings. |
 | 0:15 | [Strategy](../pkg/cli/proof/delta.blood) | A bridge closes. The workforce changes course and construction starts on the far side. A chain pulls against the wind. |
 | 0:20 | [Vehicles and flight](../pkg/cli/proof/convoy.blood) | A trainer takes off and banks over a glacial reservoir to meet its escort. The propeller rises above the wind. |

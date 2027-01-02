@@ -2,7 +2,7 @@
 
 The [manifest](package.blood) forwards `allow_ffi` to the GPU package that defines the render records. The renderer prepares the scene and checks its target without opening a native device. See [the dependency contract](../../docs/source-boundary.md) for Git consumers.
 
-The film studies build [`floki_film.FilmScene`](../film/scene.blood) values directly. Use [the film material types](../film/material.blood) for finishes and relief. The [GPU camera](../gpu/film.blood) consumes those same values when planning a transfer or exposing a strip.
+The film studies build [`floki_film.FilmScene`](../film/scene.blood) values directly. Use [the film material types](../film/material.blood) for finishes and relief. The [GPU camera](../gpu/film/host/camera.blood) consumes those same values when planning a transfer or exposing a strip.
 
 The [scene builder](scene_builder.blood) accepts [`floki_graph.world.RoomGeometry`](../graph/README.md#build-a-room) and checks its surfaces and clutter against the set recipe before dressing the scene.
 
@@ -48,7 +48,7 @@ The [ash flakes](studies/cinder/peel.blood) curl away from the crown along the g
 
 Run `blood --frozen --read-only-store bench pkg/cli/film/scene_bench.blood -k bench_cinder_scene --samples 5` on a checked snapshot to [measure Cinder scene construction](../cli/film/scene_bench.blood). Each iteration builds the entire host scene at frame 66. Device upload, ray queries and image processing require separate measurements.
 
-[Rainlight](studies/rainlight/scene.blood) assembles the lamp, a continuous water mesh, submerged stones, refractive droplets, foliage and a participating medium in world metres. Pass the scene to the [film interface](../gpu/film.blood). Average the shutter samples and their raw moments with the same weights. Run [resolve_film](film_resolve.blood) in linear light before calling [rainlight_print](studies/rainlight/print.blood). The print pass expects even dimensions and produces display RGBA8.
+[Rainlight](studies/rainlight/scene.blood) assembles the lamp, a continuous water mesh, submerged stones, refractive droplets, foliage and a participating medium in world metres. Pass the scene to the [film interface](../gpu/film/host/camera.blood). Average the shutter samples and their raw moments with the same weights. Run [resolve_film](film_resolve.blood) in linear light before calling [rainlight_print](studies/rainlight/print.blood). The print pass expects even dimensions and produces display RGBA8.
 
 [Measure foliage generation](../cli/film/scene_bench.blood) with `blood --frozen --read-only-store bench pkg/cli/film/scene_bench.blood -k bench_rainlight_foliage --samples 5`. The scene and benchmark both call [`append_rainlight_foliage`](studies/rainlight/bank.blood) with a preallocated triangle stream and physical time in seconds. Each iteration builds 82 trees and twelve emitters using a temporary arena. The [heap budget test](studies/rainlight/scene_tests.blood) checks that the reserved path performs no heap allocations or buffer copies. The complete scene and device upload require additional storage.
 
@@ -272,7 +272,7 @@ Run the [geometry, optical and sample indexing controls](transport/glass_tests.b
 
 ## Trace the simulation and volume benchmark
 
-[SimulationVolume](transport/sim_volume.blood) advances four smoke and fuel jets through 96 steps at 240 Hz. At frame 12 the camera sees the hot source, rising smoke and its shadow on a diffuse floor. All four shutter strata use this frozen state. The [thermal snapshot](../physics/pyro_thermal.blood) assigns the burn energy a Planck spectrum before conversion to scene-linear AP1. Each of the 16 × 16 × 16 cells spans 6.25 cm.
+[SimulationVolume](transport/sim_volume.blood) advances four smoke and fuel jets through 96 steps at 240 Hz. At frame 12 the camera sees the hot source, rising smoke and its shadow on a diffuse floor. All four shutter strata use this frozen state. The [thermal snapshot](../physics/pyro/thermal.blood) assigns the burn energy a Planck spectrum before conversion to scene-linear AP1. Each of the 16 × 16 × 16 cells spans 6.25 cm.
 
 ```blood
 let volume = floki_render.transport.SimulationVolume.new(.Dxr)?

@@ -500,7 +500,7 @@ Run `floki proof run fps-horror --seed 4197 --out escape` in a directory where `
 
 Run `floki proof replay escape --plan-sha256 SHA256` using that value in place of `SHA256`. The [replay command](proof/command.blood) reads both input logs, runs each simulation again and compares every recorded byte, including events, checkpoint, frame states and final result. An extra file, changed input, missing sample or outdated plan fails the replay. The wall time includes verification and file access.
 
-Choose `fps-horror`, `action-rpg`, `metroidvania`, `rts-city`, `vehicle-flight-marine`, `online-coop` or `cinema`. Each [take](proof/take.blood) records one scene state every eight simulation ticks at 240 Hz. The [input log](proof/command.blood) retains every command, including controls that start and end between two frames. The cooperative replay uses the deterministic packet simulation. No replay opens a socket or renders images.
+Choose `fps-horror`, `action-rpg`, `metroidvania`, `rts-city`, `vehicle-flight-marine`, `online-coop` or `cinema`. Each [take](proof/contract/take.blood) records one scene state every eight simulation ticks at 240 Hz. The [input log](proof/command.blood) retains every command, including controls that start and end between two frames. The cooperative replay uses the deterministic packet simulation. No replay opens a socket or renders images.
 
 ## Sparse continuum tests
 
@@ -852,7 +852,7 @@ Use the package-private [two-camera sharding helpers](../../docs/shards.md) insi
 
 ## Stop the ferry winch
 
-At the [ferry winch](proof/warden.blood), duck under the counterweight, strike the brass pin and reach for the key. Stopping the drum lets the pilot offer a crossing. Raise the gate or hold the ferry in shelter. Delay only the strike by 144 ticks and the pin sweeps past the glove. The [interlock](proof/warden_story.blood) rejects the key script, leaving the gate locked and only the shelter choice available. Both routes restore the same mid-dodge save and reproduce every remaining scene and event.
+At the [ferry winch](proof/warden/play.blood), duck under the counterweight, strike the brass pin and reach for the key. Stopping the drum lets the pilot offer a crossing. Raise the gate or hold the ferry in shelter. Delay only the strike by 144 ticks and the pin sweeps past the glove. The [interlock](proof/warden/story.blood) rejects the key script, leaving the gate locked and only the shelter choice available. Both routes restore the same mid-dodge save and reproduce every remaining scene and event.
 
 ## Check spray, ribbons and decals
 
@@ -1111,7 +1111,7 @@ The [aqueduct](showcase/play/vault/arcade.blood) places the player between a nea
 
 The [spring ferry](showcase/play/warden/court.blood) uses the recorded deck, water and lifting gate in an inked sandstone basin. The [courier’s mantle](showcase/play/warden/mantle.blood) follows the spine through the dodge. The [gauntlet](showcase/play/warden/mask.blood) places the tip of its striking plate on the collision sphere. The [brake pin and semaphore](showcase/play/warden/winch.blood) follow the successful or missed contact through the same interval.
 
-The first-person take supplies the eye, aim, latch, pursuer and flood height for a [motel at night](showcase/play/harbor/house.blood). The [flashlight](showcase/play/harbor/watch.blood) follows the sight line. A [curved CRT](showcase/play/harbor/motel_tv.blood) loses sync above the register. The amber pilot and brass lever follow the release, and the glazed sash rises to the height of the moving collision plane. The camera looks through the blinds and the next room to the [flooded street](showcase/play/harbor/motel_street.blood).
+The first-person take supplies the eye, aim, latch, pursuer and flood height for a [motel at night](showcase/play/harbor/house.blood). The [flashlight](showcase/play/harbor/watch.blood) follows the sight line. A [curved CRT](showcase/play/harbor/motel/tv.blood) loses sync above the register. The amber pilot and brass lever follow the release, and the glazed sash rises to the height of the moving collision plane. The camera looks through the blinds and the next room to the [flooded street](showcase/play/harbor/motel/street.blood).
 
 The [edit](showcase/story.blood) selects a lighting model and print response for each cut. The game reel moves through tape, ink, gouache, winter, daylight, engraving and a silver print. Both co-op views use the same print with separate exposure and development buffers. The physical experiments use individual responses for textile, press, water, tire, impact and spray. The continuous cinema reel uses natural lighting and emulsion. The [frame verifier](showcase/review.blood) derives the expected stock from the edit and checks the development record before replaying the shutter.
 
@@ -1308,9 +1308,9 @@ Run `./floki check-standards tree.txt` from the same clean checkout. The [source
 
 Each module gets up to 800 lines. Blank lines and ordinary comments count. Lines that start with `///` after spaces or tabs are documentation. Each folder gets up to 25 production modules. Package manifests and `*_tests.blood` files count toward the line limit only. Declare test helpers and fields `priv` so only the tests can use them.
 
-To compare a change with its base, pass [the previous table](standards/limits.blood) as the second file. For example, use `git show origin/main:pkg/cli/standards/limits.blood > previous.blood` and `./floki check-standards tree.txt previous.blood`. Existing exceptions must equal their measured sizes. Lower an entry when its module or folder shrinks and remove it once it meets the regular limit. The comparison rejects new or higher ceilings. When moving a module, count both its old and new folders and check the new path against the regular limits. Extract shared record layouts when two solvers need the same data. The [tetrahedral packer](../deformable/tet_kernels_pack.blood) emits one element format and one corner order for both integration methods.
+To compare a change with its base, pass [the previous table](standards/limits.blood) as the second file. For example, use `git show origin/main:pkg/cli/standards/limits.blood > previous.blood` and `./floki check-standards tree.txt previous.blood`. Existing exceptions must equal their measured sizes. Lower an entry when its module or folder shrinks and remove it once it meets the regular limit. The comparison rejects new or higher ceilings. When moving a module, count both its old and new folders and check the new path against the regular limits. Extract shared record layouts when two solvers need the same data. The [tetrahedral packer](../deformable/tet/pack.blood) emits one element format and one corner order for both integration methods.
 
-For example, the [cloth crossing audit](../deformable/crossings.blood) moved out of [the cloth solver](../deformable/ipc_cloth.blood). Separating [sweep tests for moving features](../deformable/contact/sweep.blood), [contact energy](../deformable/cloth_energy.blood) and [fracture](../deformable/cloth_fracture.blood) brought the solver below the regular 800-line limit. The audit and its [tests](../deformable/crossings_tests.blood) meet the same limit. The [XPBD oracle](../cloth_xpbd/cpu_oracle.blood) and [kernel headers](../cloth_xpbd/shaders.blood) also meet that limit after separating the [packed batch](../cloth_xpbd/packed.blood) and device kernels.
+For example, the [cloth crossing audit](../deformable/ipc/crossings.blood) moved out of [the cloth solver](../deformable/ipc/cloth.blood). Separating [sweep tests for moving features](../deformable/contact/sweep.blood), [contact energy](../deformable/ipc/energy.blood) and [fracture](../deformable/ipc/fracture.blood) brought the solver below the regular 800-line limit. The audit and its [tests](../deformable/ipc/crossings_tests.blood) meet the same limit. The [XPBD oracle](../cloth_xpbd/cpu_oracle.blood) and [kernel headers](../cloth_xpbd/shaders.blood) also meet that limit after separating the [packed batch](../cloth_xpbd/packed.blood) and device kernels.
 
 The six legacy ceilings for `pkg/assets` (`ktx2`, `meshlet`, `pcg`), `pkg/scripting` (`compiler`, `vm`), and `pkg/vfx` (`particles`) have been retired after decomposing those modules under the regular 800-line limit.
 
@@ -1355,7 +1355,7 @@ The [CPU comparison](dx/compare.blood) takes the independently recorded capture 
 
 ### Review a Windows v1 video plan
 
-Use the [video subcommand](dx/video.blood) for the eight-shot NVENC schedule (`views-start`, `views-next`, `views-key`, `single`, `pair-start`, `pair-short`, `pair-retry`, `pair-reopen`) across the 3870 by 2700 wide gate and 1080 by 1920 portrait gate. Generate and pin the plan offline before opening hardware, then audit the saved archive independently and decode the stored `.h264` and `.hevc` access units with an external software decoder.
+Use the [video subcommand](dx/video/command.blood) for the eight-shot NVENC schedule (`views-start`, `views-next`, `views-key`, `single`, `pair-start`, `pair-short`, `pair-retry`, `pair-reopen`) across the 3870 by 2700 wide gate and 1080 by 1920 portrait gate. Generate and pin the plan offline before opening hardware, then audit the saved archive independently and decode the stored `.h264` and `.hevc` access units with an external software decoder.
 
 ```sh
 "$OUT/floki.exe" dx-frame video plan "$OUT/video-plan" "$INDEX" "$LUID"
@@ -1363,7 +1363,7 @@ Use the [video subcommand](dx/video.blood) for the eight-shot NVENC schedule (`v
 "$OUT/floki.exe" dx-frame video audit "$OUT/video-run" "$VIDEO_SHA256"
 ```
 
-The [archive audit](dx/video_audit.blood) verifies the plan chain, compiled render and NV12 shaders, adapter LUID, per-slot clocks, short-buffer partial drain, IDR recovery, untouched guard bytes and Annex B payloads without opening a device.
+The [archive audit](dx/video/audit.blood) verifies the plan chain, compiled render and NV12 shaders, adapter LUID, per-slot clocks, short-buffer partial drain, IDR recovery, untouched guard bytes and Annex B payloads without opening a device.
 
 ## Check contact between folded panels
 
@@ -1421,6 +1421,6 @@ Pass a UTF-8 path list from `git diff --name-only --no-renames BASE HEAD` to `./
 Production modules under `pkg/cli/` are organized into acyclic domain subfolders so every directory holds at most 25 non-test `.blood` modules and the legacy `pkg/cli 390` ceiling is retired from [limits.blood](standards/limits.blood):
 
 - [dispatch/entrypoint.blood](dispatch/entrypoint.blood) replaces `cli.blood` and hosts `pub fn main()`, command dispatch, and top-level shader routing ([dispatch/shader.blood](dispatch/shader.blood), [dispatch/abba.blood](dispatch/abba.blood)).
-- Shared CLI output, usage, hints, export, inspection, and mux helpers live in [io/](io/output.blood) alongside leaf domain folders ([device/](device/probe.blood), [shader/](shader/records.blood), [ray/](ray/command.blood), [direct/](direct/command.blood), [vk/](vk/frame_command.blood), [dx/](dx/candidate.blood), [provenance/](provenance/audit.blood), [planner/](planner/core.blood), [shard/](shard/core.blood), [station/](station/core.blood), [helio/](helio/demo.blood), [studio/](studio/bridge.blood), [solar/](solar/check.blood)).
+- Shared CLI output, usage, hints, export, inspection, and mux helpers live in [io/](io/output.blood) alongside leaf domain folders ([device/](device/probe.blood), [shader/](shader/records.blood), [ray/](ray/command.blood), [direct/](direct/command.blood), [vk/](vk/frame/command.blood), [dx/](dx/candidate.blood), [provenance/](provenance/audit.blood), [planner/](planner/core.blood), [shard/](shard/core.blood), [station/](station/core.blood), [helio/](helio/demo.blood), [studio/](studio/bridge.blood), [solar/](solar/check.blood)).
 - Session, preview, and MCP transport form a one-way stack ([session/](session/core.blood) <- [preview/](preview/agent.blood) <- [mcp/](mcp/protocol.blood)), and [candidate/](candidate/command.blood), [rainlight/](rainlight/command.blood), [study/](study/command.blood), and [proof/](proof/command.blood) sit cleanly above the root audit and camera files.
 - Physics torture suites live under [torture/](torture/command.blood) (`cloth/`, `continuum/`, `drape/`, `fracture/`, `impact/`, `islands/`, `layer/`, `ocean/`, `pile/`, `soft/`, `tear/`, `vehicle/`), and showcase scenes live under [showcase/](showcase/command.blood) (`phase/`, `physics/`, `play/`, `beacon/`, `loop/`, `sound/`, `delivery/`).

@@ -80,7 +80,7 @@ On the RTX 4070 Ti, the [resident tests](../pkg/cli/torture/resident_tests.blood
 | C43, weaker seam | 2,400 | 19 | Seam opens on tick 106. Peak position error 2.783 µm |
 | C43, stronger seam | 2,400 | 19 | Seam remains intact. Peak position error 0.0763 µm |
 
-An earlier intact-seam run failed at substep 897. Using 28 cells per metre and 480 substeps per second directly in the [shader](../pkg/deformable/ipc_kernels.blood) avoided reciprocals of rounded intervals. The corrected run passed the same 0.30 µm position limit.
+An earlier intact-seam run failed at substep 897. Using 28 cells per metre and 480 substeps per second directly in the [shader](../pkg/deformable/ipc/kernels.blood) avoided reciprocals of rounded intervals. The corrected run passed the same 0.30 µm position limit.
 
 The [independent comparison protocol](benchmark.md) requires paired runs, an idle host and review of the outputs. The [internal candidate audit](candidate.md) remains on hold. It requires four reviewed comparisons, a compatible rollback installation and access to a private asset destination. The source and film release documents the observed results without claiming a deployment or a speedup.
 
