@@ -95,6 +95,7 @@ priv linear struct MetalSessionSlot {
     take: Take
     has_resident: bool = false
     has_resident_vis: bool = false
+    retained_vis: Option<MetalFrame> = .None
     timing_active: bool = false
     timing: floki_film_pass.InkDeviceTiming = floki_film_pass.InkDeviceTiming {}
     roofline_stages: Vec<floki_film_pass.StageTelemetry> = []
@@ -218,11 +219,11 @@ priv fn slot_render_frame(
     let overhead = rendered.wait_ns + rendered.readback_ns
     let submit_ns = if host_elapsed > overhead { host_elapsed - overhead } else { 0u64 }
     let total_gpu = rendered.timing.pass1_ns + rendered.timing.pass2_ns
-    let cmds = if rendered.timing.pass1_ns > 0u64 { 2u64 } else { 1u64 }
     if rendered.rgba.len() != dst_bytes { fail .Evidence }
     slot.has_resident = true
     slot.has_resident_vis = has_vis
-    record_session_timing(mut slot, total_gpu, submit_ns, rendered.wait_ns, rendered.readback_ns, cmds, dst_bytes)
+    slot.retained_vis = .None
+    record_session_timing(mut slot, total_gpu, submit_ns, rendered.wait_ns, rendered.readback_ns, 1u64, dst_bytes)
     if slot.timing_active {
         let frame_rgba = target.width.to_u64() * target.height.to_u64() * 4u64
         if rendered.timing.pass1_ns > 0u64 {
@@ -254,8 +255,9 @@ priv fn slot_render_frame(
         .Some(frame.samples(target.probe) catch { error => fail metal_error_to_ink(error) })
     } else { .None }
     let evidence = floki_film_pass.InkEvidence {
-        timing: frame.timing, counts, samples, feeds: frame.feeds,
+        timing: frame.timing, counts, samples, feeds: frame.feeds.clone(),
     }
+    if target.retain_visibility { slot.retained_vis = .Some(move frame) }
     (move rendered.rgba, .Some(move evidence))
 }
 
@@ -275,6 +277,7 @@ priv fn slot_submit_scene(mut slot: MetalSessionSlot, scene: floki_ink.CompiledS
     let submit_ns = if host_elapsed > rendered.wait_ns { host_elapsed - rendered.wait_ns } else { 0u64 }
     slot.has_resident = true
     slot.has_resident_vis = false
+    slot.retained_vis = .None
     record_session_timing(mut slot, rendered.timing.pass2_ns, submit_ns, rendered.wait_ns, 0u64, 1u64, 0u64)
     if slot.timing_active {
         let frame_rgba = slot.config.width.to_u64() * slot.config.height.to_u64() * 4u64
@@ -287,6 +290,58 @@ priv fn slot_submit_scene(mut slot: MetalSessionSlot, scene: floki_ink.CompiledS
             vram_write_bytes: frame_rgba,
             dispatches: 1u64,
             pso_compiles: pso_delta,
+        })
+    }
+}
+
+priv fn slot_submit_vis_scene(
+    mut slot: MetalSessionSlot,
+    ray_enabled: bool,
+    scene: floki_ink.CompiledScene,
+    geometry: floki_visibility.Vis3dScene,
+    feeds: [floki_film_pass.CameraFeed],
+) needs { floki_metal.PassHost } fails { floki_film_pass.InkError } {
+    floki_film_pass.validate_ink_scene(slot.config.width, slot.config.height, scene, feeds)?
+    if scene.ops.is_empty() { fail .Scene }
+    let ray = ray_enabled && !geometry.is_empty()
+    let opts = ExposureOptions {
+        retain_plates: true, retain_resident: true, readback_color: false, readback_visibility: false, split_post: false,
+    }
+    let compiled_before = slot.take.stats().compiled
+    let host_before = std.perf.now_ns()
+    let rendered = slot.take.render_post(
+        scene, geometry, ray, opts, PostPass {}, floki_visibility.Probe {}, feeds,
+    ) catch { error => fail metal_error_to_ink(error) }
+    let host_elapsed = std.perf.now_ns() - host_before
+    let pso_delta = slot.take.stats().compiled - compiled_before
+    let submit_ns = if host_elapsed > rendered.wait_ns { host_elapsed - rendered.wait_ns } else { 0u64 }
+    let total_gpu = rendered.timing.pass1_ns + rendered.timing.pass2_ns
+    slot.has_resident = true
+    slot.has_resident_vis = true
+    slot.retained_vis = .None
+    record_session_timing(mut slot, total_gpu, submit_ns, rendered.wait_ns, 0u64, 1u64, 0u64)
+    if slot.timing_active {
+        let frame_rgba = slot.config.width.to_u64() * slot.config.height.to_u64() * 4u64
+        if rendered.timing.pass1_ns > 0u64 {
+            slot.roofline_stages.push(floki_film_pass.StageTelemetry {
+                stage: .F2Visibility3d,
+                label: if ray { floki_visibility.MSL_RAYQUERY_ENTRY } else { floki_visibility.MSL_FALLBACK_ENTRY },
+                gpu_ns: rendered.timing.pass1_ns,
+                submit_ns,
+                vram_write_bytes: frame_rgba * 14u64,
+                dispatches: 1u64,
+                pso_compiles: if pso_delta > 0u64 { 1u64 } else { 0u64 },
+            })
+        }
+        slot.roofline_stages.push(floki_film_pass.StageTelemetry {
+            stage: .F1InkRaster,
+            label: floki_film_pass.VECTOR_ENTRY_RASTER,
+            gpu_ns: rendered.timing.pass2_ns,
+            submit_ns: if rendered.timing.pass1_ns > 0u64 { 0u64 } else { submit_ns },
+            wait_ns: rendered.wait_ns,
+            vram_write_bytes: frame_rgba,
+            dispatches: 1u64,
+            pso_compiles: if rendered.timing.pass1_ns > 0u64 && pso_delta > 0u64 { pso_delta - 1u64 } else { pso_delta },
         })
     }
 }
@@ -422,6 +477,30 @@ pub fn MetalInkRuntime.submit_scene(
     })?
 }
 
+/// Submit a covered 3D-visibility ink scene and camera feeds on GPU with zero CPU
+/// RGBA or visibility readback (`0 B`), keeping resident color, depth/things, and plates.
+pub fn MetalInkRuntime.submit_vis_scene(
+    runtime: MetalInkRuntime,
+    id: floki_film_pass.InkSessionId,
+    scene: floki_ink.CompiledScene,
+    geometry: floki_visibility.Vis3dScene,
+    feeds: [floki_film_pass.CameraFeed] = [],
+) -> () needs { floki_metal.PassHost } fails { floki_film_pass.InkError } {
+    std.sync.Shared.with_mutex(runtime.state, { mut st =>
+        let res: Result<(), floki_film_pass.InkError> = try {
+            let ray_enabled = st.options.ray_tracing
+            let slot = take_session_slot(mut st, id)?
+            let result = try slot_submit_vis_scene(mut slot, ray_enabled, scene, geometry, feeds)
+            st.sessions.push_linear(move slot)
+            match move result {
+                .Ok(_) => (),
+                .Err(err) => fail err,
+            }
+        }
+        res
+    })?
+}
+
 /// Read back the GPU-resident RGBA8 render target for session `id`.
 pub fn MetalInkRuntime.readback_rgba(
     runtime: MetalInkRuntime, id: floki_film_pass.InkSessionId, mut dst: [u8],
@@ -440,7 +519,7 @@ pub fn MetalInkRuntime.readback_rgba(
                 let host_elapsed = std.perf.now_ns() - host_before
                 let overhead = wait_ns + readback_ns
                 let submit_ns = if host_elapsed > overhead { host_elapsed - overhead } else { 0u64 }
-                record_session_timing(mut slot, gpu_ns, submit_ns, wait_ns, readback_ns, 1u64, dst_bytes)
+                record_session_timing(mut slot, gpu_ns, submit_ns, wait_ns, readback_ns, 0u64, dst_bytes)
                 move bytes
             }
             st.sessions.push_linear(move slot)
@@ -477,7 +556,9 @@ pub fn MetalInkRuntime.device_timing(runtime: MetalInkRuntime, id: floki_film_pa
     std.sync.Shared.with_mutex(runtime.state, { mut st =>
         let res: Result<floki_film_pass.InkDeviceTiming, floki_film_pass.InkError> = try {
             let .Some(idx) = find_session_index(st, id) else { fail floki_film_pass.InkError.Driver { code: -1i32 } }
-            if !st.sessions[idx].timing_active { fail floki_film_pass.InkError.Driver { code: -65i32 } }
+            if !st.sessions[idx].timing_active || st.sessions[idx].timing.commands == 0u64 {
+                fail floki_film_pass.InkError.Driver { code: -65i32 }
+            }
             st.sessions[idx].timing
         }
         res
@@ -584,8 +665,26 @@ pub layer FilmInkDeviceMetal(runtime: MetalInkRuntime): floki_film_pass.FilmInkD
         -> () fails { floki_film_pass.InkError } {
         runtime.submit_scene(id, scene)?
     }
+    fn submit_vis_scene(
+        id: floki_film_pass.InkSessionId,
+        scene: floki_ink.CompiledScene,
+        geometry: floki_visibility.Vis3dScene,
+        feeds: [floki_film_pass.CameraFeed],
+    ) -> () fails { floki_film_pass.InkError } {
+        runtime.submit_vis_scene(id, scene, geometry, feeds)?
+    }
     fn readback_rgba(id: floki_film_pass.InkSessionId, mut dst: [u8]) -> () fails { floki_film_pass.InkError } {
         runtime.readback_rgba(id, mut dst)?
+    }
+    fn readback_visibility_samples(
+        id: floki_film_pass.InkSessionId,
+        probe: floki_visibility.Probe,
+        include_paths: bool,
+    ) -> floki_visibility.Samples fails { floki_film_pass.InkError } {
+        runtime.readback_visibility_samples(id, probe, include_paths)?
+    }
+    fn clear_visibility(id: floki_film_pass.InkSessionId) -> () fails { floki_film_pass.InkError } {
+        runtime.clear_visibility(id)?
     }
     fn begin_timing(id: floki_film_pass.InkSessionId) -> () fails { floki_film_pass.InkError } {
         runtime.begin_timing(id)?

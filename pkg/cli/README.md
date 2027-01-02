@@ -40,12 +40,12 @@ A film project holds one `caps: []` `show` package pinned to `floki_core`, `flok
 
 ```sh
 floki film new starter && cd starter && blood pkg lock && blood pkg fetch
-floki film check . [--sdk-dir /abs/floki] [--entry MEMBER]
-floki film build . [--sdk-dir /abs/floki --target macos-arm64|windows-x64|linux-x64] [--entry MEMBER]
+floki film check . [--sdk-dir /abs/floki] [--entry MEMBER] [--run FN]
+floki film build . [--sdk-dir /abs/floki --target macos-arm64|windows-x64|linux-x64] [--entry MEMBER] [--run FN]
 out/film --lint
 ```
 
-Single-file shows use `floki film check|build|run FILE.blood` ([quick.blood](film/quick.blood)); multi-package `caps: []` show workspaces stage directly via [workspace_stage.blood](film/workspace_stage.blood) (`--entry MEMBER`), wiring live Windows F1-F5 (`floki_film_gpu.FilmInkDeviceWindows`/`FilmPassDeviceWindows` + NVENC ring, [film_gpu](../film_gpu/README.md)) and macOS Metal (`floki_film_metal.FilmInkDeviceMetal`/`FilmPassDeviceMetal`, [film_metal](../film_metal/README.md)) into `film/main.blood`. `verify|render|deliver|serve|watch` forward to the binary ([film_host](../film_host/README.md), [ADR 0008](../../docs/adr/0008-film-runtime-show-boundary.md)).
+Single-file shows use `floki film check|build|run FILE.blood` ([quick.blood](film/quick.blood)). Multi-package zero-FFI show workspaces stage directly via [workspace_stage.blood](film/workspace_stage.blood) and [stage_entry.blood](film/stage_entry.blood) (`--entry MEMBER`, optional operational `--run QUALIFIED_FN` calling `<qualified_fn>(std.os.args().view_of())` inside the live OS/GPU `provide` stack including `std.tasks.PoolTasks`). Staging admits explicit non-FFI host caps (`.Clock`, `.Env`, `.Fs`, `.Net`, `.Process`, `.Random`, `.Scheduler`, `.Stdio`) while rejecting `ffi: .Some`, `allow_ffi: true`, `allow_callbacks`, `std.Unsafe`, `extern service`, `@c_fn`, `@export`, and native Floki GPU deps; rewrites pure Floki SDK deps (including `floki_engine2d`) to local SDK members; merges missing verified `.Blood` registry lock entries; skips dot-metadata tooling dirs (`.claude`, `.agents`, `.vscode`, `.zed`, `.github`, `.t3`) while enforcing symlink rejection on `.blood` trees; and wires nested `provide` scopes for macOS (`FilmInkDeviceAppleHost(runtime)` + `FilmRooflineDeviceMetal(runtime)` + `FilmPassDeviceMetal(runtime)` inside `floki_metal.PassHost`, [film_metal](../film_metal/README.md)) and Windows (`FilmInkDeviceWindows` + `FilmPassDeviceWindows` inside `floki_gpu.GpuHost` + `floki_film_gpu.FilmGpuHost`, [film_gpu](../film_gpu/README.md)). `verify|render|deliver|serve|watch` forward to the binary ([film_host](../film_host/README.md), [ADR 0008](../../docs/adr/0008-film-runtime-show-boundary.md)).
 
 ## Make a fast-start MP4 from an approved MOV
 

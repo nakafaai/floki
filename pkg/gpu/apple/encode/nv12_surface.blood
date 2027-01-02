@@ -192,3 +192,239 @@ pub fn encode_nv12_surface_pair(r: floki_gpu.AppleEncodeRequest,
         fail floki_gpu.AppleEncodeFailure { cause: video_error(VIDEO_FIRST, .Unsupported, 0) }
     }
 }
+
+/// Configuration for a persistent single-stream Apple Silicon VideoToolbox
+/// `420v` NV12 IOSurface hardware encoder sharing a caller's `MTLDevice`.
+@derive(Copy, Eq)
+pub struct AppleNv12StreamConfig {
+    pub allow_hardware: bool = false
+    pub expected_registry_id: Option<u64> = .None
+    pub extent: floki_core.Extent
+    pub codec: u32 = floki_gpu.H264
+    pub fps: u32 = 30
+    pub gop: u32 = 30
+    pub qp: u32 = 18
+    pub frame_limit: u32 = 100000
+    pub working_limit_bytes: u64 = 536870912
+}
+
+/// One completed Annex-B H.264/HEVC access unit retired from `AppleNv12Stream`.
+pub struct AppleNv12Unit {
+    pub annex_b: Vec<u8>
+    pub is_keyframe: bool
+    pub surface_id: u32
+}
+
+/// Persistent single-stream Apple Silicon Metal 3 -> `420v` NV12 IOSurface ->
+/// VideoToolbox encoder for frame-by-frame zero-copy encoding (`0 B` CPU pixel copy).
+pub linear struct AppleNv12Stream {
+    priv host: VideoDevice
+    priv registry_id: u64
+    priv lane: VideoLane
+    priv spare: u64
+    priv output_limit: u64
+    priv quarantined: bool = false
+}
+
+priv fn validate_nv12_stream_config(config: AppleNv12StreamConfig) -> u64 fails { floki_gpu.AppleEncodeFault } {
+    let pic = VIDEO_FIRST
+    if !config.allow_hardware { fail video_error(pic, .Disabled, 0) }
+    if config.qp > 51 || config.expected_registry_id == .Some(0) { fail video_error(pic, .Request, 0) }
+    if config.codec != floki_gpu.H264 && config.codec != floki_gpu.HEVC {
+        fail video_error(pic, .Codec, config.codec.to_i64())
+    }
+    let planes = video_planes(pic, config.extent)?
+    if config.frame_limit == 0 || config.frame_limit > 1000000 || config.gop == 0 || config.gop > 10000 ||
+        config.fps == 0 || config.fps > 240 {
+        fail video_error(pic, .Clock, 0)
+    }
+    if !video_layout() { fail video_error(pic, .Layout, 0) }
+    let reserved = planes.bytes * VIDEO_DEPTH + mailbox_bytes(config.frame_limit)
+    if reserved > config.working_limit_bytes { fail video_error(pic, .Budget, 0) }
+    reserved
+}
+
+priv fn nv12_stream_open_macos(config: AppleNv12StreamConfig, reserved: u64) -> AppleNv12Stream
+    needs { Runtime, Metal, Video, RayMetal, Compression, std.Unsafe } fails { floki_gpu.AppleEncodeFailure } {
+    let pic = VIDEO_FIRST
+    if std.os.host_arch_raw() != .Some(.Aarch64) {
+        fail floki_gpu.AppleEncodeFailure { cause: video_error(pic, .Unsupported, 0) }
+    }
+    if floki_mtl.Runtime.main_thread() == 0 {
+        fail floki_gpu.AppleEncodeFailure { cause: video_error(pic, .Owner, 0) }
+    }
+    let .Some(pool) = floki_mtl.Runtime.push() else {
+        fail floki_gpu.AppleEncodeFailure { cause: video_error(pic, .Pool, 0) }
+    }
+    defer floki_mtl.Runtime.pop(pool)
+    check_video_clock() catch {
+        _ => fail floki_gpu.AppleEncodeFailure { cause: video_error(pic, .Clock, 0) },
+    }
+    let .Some(device) = floki_mtl.Metal.device() else {
+        fail floki_gpu.AppleEncodeFailure { cause: video_error(pic, .Device, 0) }
+    }
+    errdefer floki_mtl.Runtime.release(device)
+    floki_mtl.selectors(device, [
+        c"supportsFamily:", c"registryID", c"recommendedMaxWorkingSetSize", c"currentAllocatedSize",
+        c"maxBufferLength", c"newCommandQueue",
+    ]) catch { _ => fail floki_gpu.AppleEncodeFailure { cause: video_error(pic, .Device, 0) } }
+    if !floki_mtl.Metal.supports(device, floki_mtl.METAL_3) {
+        fail floki_gpu.AppleEncodeFailure { cause: video_error(pic, .Device, 0) }
+    }
+    let id = floki_mtl.Metal.registry_id(device)
+    if id == 0 || (config.expected_registry_id.is_some() && config.expected_registry_id != .Some(id)) {
+        fail floki_gpu.AppleEncodeFailure { cause: video_error(pic, .Device, 0) }
+    }
+    let recommended = floki_mtl.RayMetal.recommended(device)
+    let current = floki_mtl.RayMetal.current(device)
+    if current > recommended || reserved > recommended - current {
+        fail floki_gpu.AppleEncodeFailure { cause: video_error(pic, .Budget, 0) }
+    }
+    let spare = std.num.min(recommended - current, config.working_limit_bytes) - reserved
+    let .Some(queue) = floki_mtl.Metal.queue(device) else {
+        fail floki_gpu.AppleEncodeFailure { cause: video_error(pic, .Queue, 0) }
+    }
+    errdefer floki_mtl.Runtime.release(queue)
+    floki_mtl.selectors(queue, [c"commandBuffer"]) catch {
+        _ => fail floki_gpu.AppleEncodeFailure { cause: video_error(pic, .Queue, 0) },
+    }
+    let cache = video_cache(device, .MetalPair) catch { cause => fail floki_gpu.AppleEncodeFailure { cause } }
+    errdefer Darwin.cf_release(cache)
+    let host = VideoDevice { device, queue, cache, pipeline: .None }
+    let view = floki_gpu.AppleView {
+        extent: config.extent, frames: config.frame_limit,
+        fps_num: config.fps, fps_den: 1, gop: config.gop,
+    }
+    let lane = VideoLane {
+        qp: .Some(config.qp), index: 0, view, codec: config.codec, input: .Nv12Upload,
+    }
+    provide { Nv12SurfaceVideo(host) } {
+        let opened = try VideoPort.open(mut lane)
+        if opened is .Err(error) {
+            let progress = VideoProgress { limit: 0, spare, cause: .Some(error) }
+            video_complete(mut progress, mut lane, false, .Final)
+            video_retire(mut progress, mut lane, true)
+            fail floki_gpu.AppleEncodeFailure {
+                cause: progress.cause ?? error,
+                drain: progress.drain,
+                cleanup: move progress.cleanup,
+                retained_in_flight: progress.retained,
+            }
+        }
+    }
+    AppleNv12Stream {
+        host, registry_id: id, lane: move lane, spare, output_limit: VIDEO_PACKET_LIMIT,
+    }
+}
+
+/// Open a persistent single-stream Apple Silicon VideoToolbox `420v` NV12 IOSurface encoder.
+pub fn AppleNv12Stream.open(config: AppleNv12StreamConfig) -> AppleNv12Stream
+    needs { Runtime, Metal, Video, RayMetal, Compression, std.Unsafe }
+    fails { floki_gpu.AppleEncodeFailure } {
+    let reserved = validate_nv12_stream_config(config) catch {
+        cause => fail floki_gpu.AppleEncodeFailure { cause },
+    }
+    if std.os.target() is .MacOs {
+        nv12_stream_open_macos(config, reserved)?
+    } else {
+        fail floki_gpu.AppleEncodeFailure { cause: video_error(VIDEO_FIRST, .Unsupported, 0) }
+    }
+}
+
+/// Acquire one pooled `420v` NV12 IOSurface, invoke `render` to write shader-writable
+/// Metal luma (`R8Unorm`) and chroma (`RG8Unorm`) textures directly on GPU (`0 B` CPU
+/// pixel copy), hardware-encode via VideoToolbox, and return the Annex-B access unit.
+pub fn AppleNv12Stream.encode_frame(
+    mut stream: AppleNv12Stream,
+    force_keyframe: bool,
+    render: AppleNv12Target -> Result<bool, floki_gpu.AppleEncodeFault>,
+) -> AppleNv12Unit
+    needs { Runtime, Metal, Video, RayMetal, Compression, std.Unsafe }
+    fails { floki_gpu.AppleEncodeFailure } {
+    if !(std.os.target() is .MacOs) {
+        fail floki_gpu.AppleEncodeFailure { cause: video_error(VIDEO_FIRST, .Unsupported, 0) }
+    }
+    if stream.quarantined || stream.lane.closed || stream.lane.next >= stream.lane.view.frames {
+        fail floki_gpu.AppleEncodeFailure { cause: video_error(VIDEO_FIRST, .Request, 0) }
+    }
+    if floki_mtl.Runtime.main_thread() == 0 {
+        fail floki_gpu.AppleEncodeFailure { cause: video_error(VIDEO_FIRST, .Owner, 0) }
+    }
+    let .Some(pool) = floki_mtl.Runtime.push() else {
+        fail floki_gpu.AppleEncodeFailure { cause: video_error(VIDEO_FIRST, .Pool, 0) }
+    }
+    defer floki_mtl.Runtime.pop(pool)
+    let host = stream.host
+    let registry_id = stream.registry_id
+    let pic = Picture { stream: 0, frame: stream.lane.next }
+    let progress = VideoProgress { limit: stream.output_limit, spare: stream.spare }
+    let unit: Option<AppleNv12Unit> = .None
+    provide { Nv12SurfaceVideo(host) } {
+        let sent: Result<u32, floki_gpu.AppleEncodeFault> = try {
+            let input = VideoPort.acquire(stream.lane, pic)?
+            let sid = input.surface_id
+            stream.lane.pending.push(input)
+            if input.pic != pic || sid == 0 { fail video_error(pic, .Surface, 0) }
+            let produced = nv12_render_frame(host, registry_id, input, stream.lane.view.extent, render)?
+            if !produced { fail video_error(pic, .Cancelled, 0) }
+            stream.lane.pending[0].force_key = force_keyframe || (pic.frame % stream.lane.view.gop == 0)
+            stream.lane.drained = false
+            stream.lane.next += 1
+            VideoPort.submit(stream.lane, stream.lane.pending[0])?
+            sid
+        }
+        let sid = match move sent {
+            .Ok(v) => v,
+            .Err(error) => {
+                video_note(mut progress, error)
+                0u32
+            },
+        }
+        video_complete(mut progress, mut stream.lane, true, .Batch)
+        if progress.cause.is_none() && !stream.lane.pending.is_empty() {
+            let collected: Result<DeliveredPacket, floki_gpu.AppleEncodeFault> = try {
+                let input = stream.lane.pending[0]
+                let output = VideoPort.read(stream.lane, input.pic)?
+                video_access(mut stream.lane, input, move output, 0, stream.output_limit)?
+            }
+            match move collected {
+                .Ok(packet) => {
+                    unit = .Some(AppleNv12Unit {
+                        annex_b: move packet.bytes,
+                        is_keyframe: packet.metadata.idr,
+                        surface_id: sid,
+                    })
+                },
+                .Err(error) => video_note(mut progress, error),
+            }
+        }
+        video_retire(mut progress, mut stream.lane, false)
+    }
+    if progress.retained { stream.quarantined = true }
+    if progress.cause is .Some(cause) {
+        fail floki_gpu.AppleEncodeFailure {
+            cause, drain: progress.drain, cleanup: move progress.cleanup, retained_in_flight: progress.retained,
+        }
+    }
+    let .Some(ready) = move unit else {
+        fail floki_gpu.AppleEncodeFailure { cause: video_error(pic, .Missing, 0) }
+    }
+    move ready
+}
+
+/// Drain, invalidate, and release the persistent VideoToolbox session and Metal cache.
+pub fn AppleNv12Stream.close(move stream: AppleNv12Stream)
+    needs { Runtime, Metal, Video, RayMetal, Compression, std.Unsafe } {
+    let AppleNv12Stream { host, registry_id: _, lane, spare, output_limit: _, quarantined: _ } = move stream
+    if !(std.os.target() is .MacOs) { return }
+    let pool = floki_mtl.Runtime.push()
+    defer { if pool is .Some(value) { floki_mtl.Runtime.pop(value) } }
+    defer video_release_device(host)
+    let progress = VideoProgress { limit: 0, spare }
+    provide { Nv12SurfaceVideo(host) } {
+        if !lane.closed {
+            video_complete(mut progress, mut lane, true, .Final)
+            video_retire(mut progress, mut lane, true)
+        }
+    }
+}

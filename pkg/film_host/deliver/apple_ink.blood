@@ -1,0 +1,328 @@
+/// Apple Silicon host-backed `floki_film_pass.FilmInkDevice` combining
+/// `floki_film_metal.MetalInkRuntime` (Metal 3 ink, 3D visibility, F5 custom
+/// compute, and timing/roofline) with native VideoToolbox `420v` NV12 IOSurface
+/// hardware encoding (`0 B` CPU pixel copy) and AudioToolbox PCM playback.
+/// Uses zero new FFI symbols and zero additional capability grants.
+namespace floki_film_host
+
+priv const APPLE_AUDIO_RATE: u32 = 48_000u32
+priv const APPLE_AUDIO_PACKET_FLOATS: u64 = 9600u64
+
+priv fn apple_ink_codec_id(codec: floki_film_pass.InkVideoCodec) -> u32 {
+    match codec {
+        .H264 => floki_gpu.H264,
+        .Hevc => floki_gpu.HEVC,
+    }
+}
+
+priv fn apple_ink_map_encode_error(failure: floki_gpu.AppleEncodeFailure) -> floki_film_pass.InkError {
+    match failure.cause.step {
+        .Disabled => .Driver { code: floki_film_metal.METAL_ERR_DISABLED },
+        .Unsupported => .Driver { code: floki_film_metal.METAL_ERR_UNSUPPORTED_HOST },
+        .Extent => .Extent,
+        .Codec | .Clock | .Request => .Scene,
+        .Budget => .Driver { code: -2i32 },
+        _ => .Driver { code: -93i32 },
+    }
+}
+
+/// Normalize validated mono/stereo float32 PCM into bounded 48 kHz stereo float32
+/// samples in `[-1.0, 1.0]` for macOS AudioToolbox playback (exact parity with Windows).
+priv fn apple_ink_prepare_audio_stereo(pcm: floki_film_pass.InkAudioPcm) -> Vec<f32>
+    fails { floki_film_pass.InkError } {
+    floki_film_pass.validate_audio_pcm(pcm)?
+    if pcm.channels != 1u32 && pcm.channels != 2u32 { fail .Scene }
+    for sample in pcm.samples {
+        if !(std.f32.abs(sample) <= 1.0f32) { fail .Scene }
+    }
+    if pcm.samples.is_empty() { return [] }
+    let ch = pcm.channels.to_u64()
+    let in_frames = pcm.samples.len() / ch
+    if pcm.sample_rate == APPLE_AUDIO_RATE && pcm.channels == 2u32 {
+        return pcm.samples.clone()
+    }
+    if pcm.sample_rate == APPLE_AUDIO_RATE && pcm.channels == 1u32 {
+        let out = Vec.with_capacity<f32>(in_frames * 2u64)
+        for i in 0u64..in_frames {
+            let s = pcm.samples[i]
+            out.push(s)
+            out.push(s)
+        }
+        return out
+    }
+    let ratio = pcm.sample_rate.to_f64() / APPLE_AUDIO_RATE.to_f64()
+    let out_frames = std.num.max(
+        1u64,
+        std.f64.ceil(in_frames.to_f64() * APPLE_AUDIO_RATE.to_f64() / pcm.sample_rate.to_f64()).to_u64(),
+    )
+    let out = Vec.with_capacity<f32>(out_frames * 2u64)
+    let last_frame = in_frames - 1u64
+    for i in 0u64..out_frames {
+        let src_pos = i.to_f64() * ratio
+        let idx0 = std.num.min(std.f64.floor(src_pos).to_u64(), last_frame)
+        let idx1 = std.num.min(idx0 + 1u64, last_frame)
+        let frac = (src_pos - idx0.to_f64()).to_f32()
+        let l0 = pcm.samples[idx0 * ch]
+        let l1 = pcm.samples[idx1 * ch]
+        let r0 = if ch == 2u64 { pcm.samples[idx0 * ch + 1u64] } else { l0 }
+        let r1 = if ch == 2u64 { pcm.samples[idx1 * ch + 1u64] } else { l1 }
+        out.push(std.f32.clamp(l0 + (l1 - l0) * frac, -1.0f32, 1.0f32))
+        out.push(std.f32.clamp(r0 + (r1 - r0) * frac, -1.0f32, 1.0f32))
+    }
+    out
+}
+
+priv linear struct AppleEncoderSlot {
+    id: u64
+    codec: floki_film_pass.InkVideoCodec
+    fps: u32
+    qp: u32
+    stream: floki_gpu.apple_probe.AppleNv12Stream
+}
+
+priv fn apple_encoder_slot_close(move slot: AppleEncoderSlot) needs { std.Unsafe, floki_gpu.GpuHost } {
+    let AppleEncoderSlot { id: _, codec: _, fps: _, qp: _, stream } = move slot
+    floki_gpu.apple_probe.AppleNv12Stream.close(move stream)
+}
+
+priv fn apple_encoder_table_new() -> std.sync.Shared<std.sync.Mutex<Vec<AppleEncoderSlot>>> {
+    std.sync.Shared.new_mutex<Vec<AppleEncoderSlot>>(Vec.new_linear<AppleEncoderSlot>())
+}
+
+priv fn apple_encoder_table_drop(move table: std.sync.Shared<std.sync.Mutex<Vec<AppleEncoderSlot>>>)
+    needs { std.Unsafe, floki_gpu.GpuHost } {
+    std.sync.Shared.release_mutex_with<Vec<AppleEncoderSlot>>(move table, { move active =>
+        active.drain_with({ move slot => apple_encoder_slot_close(move slot) })
+    })
+}
+
+priv fn apple_encoder_table_take(
+    table: view std.sync.Shared<std.sync.Mutex<Vec<AppleEncoderSlot>>>, target_id: u64,
+) -> Option<AppleEncoderSlot> needs { std.Unsafe, floki_gpu.GpuHost } {
+    std.sync.Shared.with_mutex(table, { mut active =>
+        let found: Option<AppleEncoderSlot> = .None
+        let rest = Vec.new_linear<AppleEncoderSlot>()
+        while !active.is_empty() {
+            let .Ok(item) = try active.pop_linear() else { break }
+            if item.id == target_id && found.is_none() {
+                let prev = std.mem.replace<Option<AppleEncoderSlot>>(mut found, .Some(move item))
+                if move prev is .Some(dup) { apple_encoder_slot_close(move dup) }
+            } else {
+                rest.push_linear(move item)
+            }
+        }
+        rest.drain_with({ move item => active.push_linear(move item) })
+        move found
+    })
+}
+
+priv fn apple_encoder_table_put(
+    table: view std.sync.Shared<std.sync.Mutex<Vec<AppleEncoderSlot>>>, move slot: AppleEncoderSlot,
+) {
+    std.sync.Shared.with_mutex(table, { mut active =>
+        active.push_linear(move slot)
+    })
+}
+
+priv fn apple_ink_encode_resident(
+    runtime: floki_film_metal.MetalInkRuntime,
+    encoders: view std.sync.Shared<std.sync.Mutex<Vec<AppleEncoderSlot>>>,
+    id: floki_film_pass.InkSessionId,
+    request: floki_film_pass.InkEncodeRequest,
+) -> Option<floki_film_pass.InkEncodedUnit>
+    needs { std.Unsafe, floki_metal.PassHost, floki_gpu.GpuHost }
+    fails { floki_film_pass.InkError } {
+    let config = runtime.session_config(id)?
+    if config.mode != .Video { fail .Scene }
+    floki_film_pass.validate_encode_request(request)?
+    if !(std.os.target() is .MacOs) || std.os.host_arch_raw() != .Some(.Aarch64) {
+        fail .Driver { code: floki_film_metal.METAL_ERR_UNSUPPORTED_HOST }
+    }
+    let existing = apple_encoder_table_take(encoders, id.raw)
+    let slot = match move existing {
+        .Some(open) => {
+            if open.codec != request.codec || open.fps != request.fps || open.qp != request.qp {
+                apple_encoder_table_put(encoders, move open)
+                fail .Scene
+            }
+            move open
+        },
+        .None => {
+            let binding = runtime.session_device(id)?
+            let gop = if request.gop == 0u32 { request.fps } else { request.gop }
+            let stream = floki_gpu.apple_probe.AppleNv12Stream.open(floki_gpu.apple_probe.AppleNv12StreamConfig {
+                allow_hardware: true,
+                expected_registry_id: .Some(binding.registry_id),
+                extent: floki_core.Extent { width: config.width, height: config.height },
+                codec: apple_ink_codec_id(request.codec),
+                fps: request.fps,
+                gop,
+                qp: request.qp,
+            }) catch { err => fail apple_ink_map_encode_error(err) }
+            AppleEncoderSlot {
+                id: id.raw, codec: request.codec, fps: request.fps, qp: request.qp, stream: move stream,
+            }
+        },
+    }
+    let render_err: Option<floki_film_pass.InkError> = .None
+    let before_ns = std.perf.now_ns()
+    let encoded = try slot.stream.encode_frame(request.force_keyframe) { target =>
+        let luma_ext = floki_metal.ExternalTexture {
+            texture: target.luma, format: .R8Unorm,
+            width: target.extent.width, height: target.extent.height, usage: 2,
+        }
+        let chroma_ext = floki_metal.ExternalTexture {
+            texture: target.chroma, format: .Rg8Unorm,
+            width: target.extent.width / 2u32, height: target.extent.height / 2u32, usage: 2,
+        }
+        match try runtime.dispatch_nv12_external(id, request.custom_finish, luma_ext, chroma_ext) {
+            .Ok(()) => .Ok(true),
+            .Err(err) => {
+                render_err = .Some(err)
+                .Err(floki_gpu.AppleEncodeFault { step: .Producer, stream: 0u32, frame: target.frame })
+            },
+        }
+    }
+    let elapsed_ns = std.perf.now_ns() - before_ns
+    apple_encoder_table_put(encoders, move slot)
+    let unit = match move encoded {
+        .Ok(u) => move u,
+        .Err(failure) => {
+            if render_err is .Some(err) && !failure.retained_in_flight { fail err }
+            fail apple_ink_map_encode_error(failure)
+        },
+    }
+    runtime.record_encode_telemetry(id, request.codec, elapsed_ns, unit.annex_b.len())
+    .Some(floki_film_pass.InkEncodedUnit {
+        annex_b: move unit.annex_b,
+        is_keyframe: unit.is_keyframe,
+    })
+}
+
+/// Complete Apple Silicon `floki_film_pass.FilmInkDevice` combining Metal 3
+/// rendering (`MetalInkRuntime`) with zero-copy VideoToolbox `420v` NV12
+/// IOSurface hardware encoding and AudioToolbox PCM playback.
+pub layer FilmInkDeviceAppleHost(runtime: floki_film_metal.MetalInkRuntime): floki_film_pass.FilmInkDevice
+    needs {
+        std.Unsafe,
+        floki_metal.PassHost,
+        floki_gpu.GpuHost,
+        floki_gpu.DesktopAudioCalls,
+        floki_gpu.AppleAudioCalls,
+    } {
+    let encoders: std.sync.Shared<std.sync.Mutex<Vec<AppleEncoderSlot>>> = apple_encoder_table_new()
+    defer apple_encoder_table_drop(move encoders)
+
+    fn open(config: floki_film_pass.InkSessionConfig) -> floki_film_pass.InkSessionId
+        fails { floki_film_pass.InkError } {
+        runtime.open_session(config)?
+    }
+
+    fn close(id: floki_film_pass.InkSessionId) -> () fails { floki_film_pass.InkError } {
+        if apple_encoder_table_take(encoders, id.raw) is .Some(slot) {
+            apple_encoder_slot_close(move slot)
+        }
+        runtime.close_session(id)?
+    }
+
+    fn render_frame(
+        id: floki_film_pass.InkSessionId,
+        target: floki_film_pass.InkFrameTarget,
+        scene: floki_ink.CompiledScene,
+        geometry: Option<floki_visibility.Vis3dScene>,
+        mut dst: [u8],
+        feeds: [floki_film_pass.CameraFeed],
+    ) -> Option<floki_film_pass.InkEvidence> fails { floki_film_pass.InkError } {
+        runtime.render_frame(id, target, scene, geometry, mut dst, feeds)?
+    }
+
+    fn submit_scene(id: floki_film_pass.InkSessionId, scene: floki_ink.CompiledScene) -> ()
+        fails { floki_film_pass.InkError } {
+        runtime.submit_scene(id, scene)?
+    }
+
+    fn submit_vis_scene(
+        id: floki_film_pass.InkSessionId,
+        scene: floki_ink.CompiledScene,
+        geometry: floki_visibility.Vis3dScene,
+        feeds: [floki_film_pass.CameraFeed],
+    ) -> () fails { floki_film_pass.InkError } {
+        runtime.submit_vis_scene(id, scene, geometry, feeds)?
+    }
+
+    fn readback_rgba(id: floki_film_pass.InkSessionId, mut dst: [u8]) -> ()
+        fails { floki_film_pass.InkError } {
+        runtime.readback_rgba(id, mut dst)?
+    }
+
+    fn readback_visibility_samples(
+        id: floki_film_pass.InkSessionId,
+        probe: floki_visibility.Probe,
+        include_paths: bool,
+    ) -> floki_visibility.Samples fails { floki_film_pass.InkError } {
+        runtime.readback_visibility_samples(id, probe, include_paths)?
+    }
+
+    fn clear_visibility(id: floki_film_pass.InkSessionId) -> () fails { floki_film_pass.InkError } {
+        runtime.clear_visibility(id)?
+    }
+
+    fn begin_timing(id: floki_film_pass.InkSessionId) -> () fails { floki_film_pass.InkError } {
+        runtime.begin_timing(id)?
+    }
+
+    fn device_timing(id: floki_film_pass.InkSessionId) -> floki_film_pass.InkDeviceTiming
+        fails { floki_film_pass.InkError } {
+        runtime.device_timing(id)?
+    }
+
+    fn dispatch_custom(
+        id: floki_film_pass.InkSessionId, request: floki_film_pass.CustomDispatchRequest,
+    ) -> floki_film_pass.CustomPassResult fails { floki_film_pass.InkError } {
+        runtime.dispatch_custom(id, request)?
+    }
+
+    fn encode_scene_async(
+        id: floki_film_pass.InkSessionId,
+        scene: floki_ink.CompiledScene,
+        request: floki_film_pass.InkEncodeRequest,
+    ) -> Option<floki_film_pass.InkEncodedUnit> fails { floki_film_pass.InkError } {
+        let config = runtime.session_config(id)?
+        if config.mode != .Video { fail .Scene }
+        floki_film_pass.validate_encode_request(request)?
+        runtime.submit_scene(id, scene)?
+        apple_ink_encode_resident(runtime, encoders, id, request)?
+    }
+
+    fn encode_resident_async(
+        id: floki_film_pass.InkSessionId,
+        request: floki_film_pass.InkEncodeRequest,
+    ) -> Option<floki_film_pass.InkEncodedUnit> fails { floki_film_pass.InkError } {
+        apple_ink_encode_resident(runtime, encoders, id, request)?
+    }
+
+    fn flush_async(id: floki_film_pass.InkSessionId) -> Option<floki_film_pass.InkEncodedUnit>
+        fails { floki_film_pass.InkError } {
+        let config = runtime.session_config(id)?
+        if config.mode != .Video { fail .Scene }
+        .None
+    }
+
+    fn play_audio(pcm: floki_film_pass.InkAudioPcm) -> () fails { floki_film_pass.InkError } {
+        let stereo = apple_ink_prepare_audio_stereo(pcm)?
+        if stereo.is_empty() { return }
+        if !(std.os.target() is .MacOs) || std.os.host_arch_raw() != .Some(.Aarch64) {
+            fail .Driver { code: floki_film_metal.METAL_ERR_UNSUPPORTED_HOST }
+        }
+        let view_pcm = stereo.view_of()
+        let played = try floki_gpu.with_desktop_audio(.Local, true, { mut audio =>
+            let pos = 0u64
+            while pos < view_pcm.len() {
+                let end = std.num.min(pos + APPLE_AUDIO_PACKET_FLOATS, view_pcm.len())
+                audio.submit(view_pcm[pos..end])?
+                pos = end
+            }
+        })
+        if played.is_err() { fail .Driver { code: -97i32 } }
+    }
+}

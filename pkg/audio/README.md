@@ -50,7 +50,7 @@ blood --frozen test pkg/audio/dsp
 
 ## QOA codec and real-time polyphonic spatial engine
 
-The `qoa/` ([`qoa/format.blood`](qoa/format.blood), [`qoa/codec.blood`](qoa/codec.blood), [`qoa/bench.blood`](qoa/bench.blood)) and `realtime/` ([`realtime/queue.blood`](realtime/queue.blood), [`realtime/occlusion.blood`](realtime/occlusion.blood), [`realtime/buses.blood`](realtime/buses.blood), [`realtime/music_deck.blood`](realtime/music_deck.blood), [`realtime/voice.blood`](realtime/voice.blood), [`realtime/engine.blood`](realtime/engine.blood), [`realtime/bench.blood`](realtime/bench.blood)) modules add a Pure Blood QOA codec and a lock-free 48 kHz real-time game audio mixer with `caps: []`.
+The `qoa/` ([`qoa/format.blood`](qoa/format.blood), [`qoa/codec.blood`](qoa/codec.blood), [`qoa/bench_tests.blood`](qoa/bench_tests.blood)) and `realtime/` ([`realtime/queue.blood`](realtime/queue.blood), [`realtime/occlusion.blood`](realtime/occlusion.blood), [`realtime/buses.blood`](realtime/buses.blood), [`realtime/music_deck.blood`](realtime/music_deck.blood), [`realtime/voice.blood`](realtime/voice.blood), [`realtime/engine.blood`](realtime/engine.blood), [`realtime/bench_tests.blood`](realtime/bench_tests.blood)) modules add a Pure Blood QOA codec and a lock-free 48 kHz real-time game audio mixer with `caps: []`. Hot-path benchmark tests live in `*_tests.blood` so external `.Git` consumers importing `floki_audio` compile zero host-timing code.
 
 - **QOA codec (`qoa/`):** implements the `qoaf` wire format (5,120-sample frames, 20-sample slices at 3.2 bits/sample, 4-tap integer LMS prediction, 16-entry quantization/dequantization tables). `QoaEncoder`, `encode_qoa`, and `encode_qoa_pcm` produce validated `QoaClip` assets; `QoaDecoder` and `QoaStream` provide header/stream validation, O(1) sample-accurate frame seeks, and zero-heap-allocation frame and block decode into caller-owned `[i16]` and `[f32]` buffers.
 - **Wait-free command queue (`AudioCommandQueue`):** power-of-two SPSC ring buffer with cache-line-padded atomic cursors (`CachePadded<Atomic<u64>>`), transferring compact `AudioCommand` entries (`PlayVoice`, `StopVoice`, `SetEmitterPose`, `SetListenerPose`, `SetBusGain`, `SetBusFilter`, `SetAcousticOcclusion` via `AudioCommand.emitter_occlusion` and `AcousticOcclusionParams`, `TriggerMusicSection`, `SetMusicLayerWeights`, `TriggerMusicStinger`, `SetReverbPreset`) with zero locks and zero heap allocations on `try_push` and `try_pop`.
@@ -60,6 +60,4 @@ The `qoa/` ([`qoa/format.blood`](qoa/format.blood), [`qoa/codec.blood`](qoa/code
 
 ```sh
 blood --frozen test pkg/audio/qoa pkg/audio/realtime --release --engine native
-blood --frozen bench -k qoa_decode
-blood --frozen bench -k realtime_64voice
 ```
