@@ -1,0 +1,241 @@
+/// QOA (Quite OK Audio) wire format constants, LMS predictor state, quantization tables,
+/// header parsing, and full-stream validation following the `phoboslab/qoa` specification.
+namespace floki_audio
+
+pub const QOA_MAGIC: u32 = 0x716f6166
+pub const QOA_MIN_FILESIZE: u64 = 16
+pub const QOA_MAX_CHANNELS: u32 = 8
+pub const QOA_SLICE_LEN: u64 = 20
+pub const QOA_SLICES_PER_FRAME: u64 = 256
+pub const QOA_FRAME_LEN: u64 = 5120
+pub const QOA_LMS_LEN: u64 = 4
+pub const QOA_HEADER_SIZE: u64 = 8
+pub const QOA_FRAME_HEADER_SIZE: u64 = 8
+pub const QOA_LMS_BYTES_PER_CHANNEL: u64 = 16
+
+/// Descriptor parsed from a QOA file header and first frame header.
+@derive(Copy, Eq)
+pub struct QoaDesc {
+    pub channels: u32
+    pub sample_rate: u32
+    pub samples: u32
+}
+
+/// Decoded metadata for a single QOA frame.
+@derive(Copy, Eq)
+pub struct QoaFrameInfo {
+    pub channels: u32
+    pub sample_rate: u32
+    pub samples: u32
+    pub frame_bytes: u32
+}
+
+/// 4-tap integer Least Mean Squares adaptive predictor state for one channel.
+@derive(Copy, Eq)
+pub struct QoaLms {
+    pub history: [i32; 4]
+    pub weights: [i32; 4]
+}
+
+/// Validated immutable QOA compressed audio clip ready for O(1) seek and zero-alloc streaming.
+pub struct QoaClip {
+    priv desc: QoaDesc
+    priv bytes: Vec<u8>
+}
+
+priv const QOA_QUANT_TAB: [u32; 17] = [
+    7, 7, 7, 5, 5, 3, 3, 1,
+    0,
+    0, 2, 2, 4, 4, 6, 6, 6,
+]
+
+priv const QOA_RECIP_TAB: [i32; 16] = [
+    65536, 9363, 3121, 1457, 781, 475, 311, 216,
+    156, 117, 90, 71, 57, 47, 39, 32,
+]
+
+priv const QOA_DEQUANT_TAB: [[i32; 8]; 16] = [
+    [1, -1, 3, -3, 5, -5, 7, -7],
+    [5, -5, 18, -18, 32, -32, 49, -49],
+    [16, -16, 53, -53, 95, -95, 147, -147],
+    [34, -34, 113, -113, 203, -203, 315, -315],
+    [63, -63, 210, -210, 378, -378, 588, -588],
+    [104, -104, 345, -345, 621, -621, 966, -966],
+    [158, -158, 528, -528, 950, -950, 1477, -1477],
+    [228, -228, 760, -760, 1368, -1368, 2128, -2128],
+    [316, -316, 1053, -1053, 1895, -1895, 2947, -2947],
+    [422, -422, 1405, -1405, 2529, -2529, 3934, -3934],
+    [548, -548, 1828, -1828, 3290, -3290, 5117, -5117],
+    [696, -696, 2320, -2320, 4176, -4176, 6496, -6496],
+    [868, -868, 2893, -2893, 5207, -5207, 8099, -8099],
+    [1064, -1064, 3548, -3548, 6386, -6386, 9933, -9933],
+    [1286, -1286, 4288, -4288, 7718, -7718, 12005, -12005],
+    [1536, -1536, 5120, -5120, 9216, -9216, 14336, -14336],
+]
+
+/// Initial LMS predictor state per the QOA specification.
+pub fn QoaLms.initial() -> QoaLms {
+    QoaLms {
+        history: [0, 0, 0, 0],
+        weights: [0, 0, -8192, 16384],
+    }
+}
+
+priv fn qoa_clamp_i16(v: i32) -> i32 {
+    if v < -32768 { -32768 } else if v > 32767 { 32767 } else { v }
+}
+
+priv fn qoa_clamp_quant(v: i32) -> u64 {
+    let clamped = if v < -8 { -8 } else if v > 8 { 8 } else { v }
+    (clamped + 8).to_u64()
+}
+
+priv fn qoa_div(v: i32, scalefactor: u64) -> i32 {
+    let reciprocal = QOA_RECIP_TAB[scalefactor]
+    let n = ((v.to_i64() * reciprocal.to_i64() + 32768i64) >> 16).to_i32()
+    let sign_v: i32 = if v > 0 { 1 } else if v < 0 { -1 } else { 0 }
+    let sign_n: i32 = if n > 0 { 1 } else if n < 0 { -1 } else { 0 }
+    n + sign_v - sign_n
+}
+
+priv fn qoa_lms_predict(lms: QoaLms) -> i32 {
+    let pred: i64 = 0
+    for i in 0u64..4 {
+        pred += lms.weights[i].to_i64() * lms.history[i].to_i64()
+    }
+    (pred >> 13).to_i32()
+}
+
+priv fn qoa_lms_update(mut lms: QoaLms, sample: i32, residual: i32) {
+    let delta = residual >> 4
+    for i in 0u64..4 {
+        lms.weights[i] += if lms.history[i] < 0 { -delta } else { delta }
+    }
+    lms.history[0] = lms.history[1]
+    lms.history[1] = lms.history[2]
+    lms.history[2] = lms.history[3]
+    lms.history[3] = sample
+}
+
+/// Exact encoded byte size of a QOA frame with `channels` and `frame_samples` per channel.
+pub fn qoa_frame_size(channels: u32, frame_samples: u64) -> u64 fails { floki_core.FlokiError } {
+    if channels == 0 || channels > QOA_MAX_CHANNELS || frame_samples == 0 || frame_samples > QOA_FRAME_LEN {
+        fail .Invalid { field: "qoa.frame_shape" }
+    }
+    let ch = channels.to_u64()
+    let slices = (frame_samples + QOA_SLICE_LEN - 1) / QOA_SLICE_LEN
+    QOA_FRAME_HEADER_SIZE + ch * QOA_LMS_BYTES_PER_CHANNEL + slices * ch * 8
+}
+
+/// Exact encoded byte size of a complete QOA stream described by `desc`.
+pub fn qoa_encoded_size(desc: QoaDesc) -> u64 fails { floki_core.FlokiError } {
+    validate_qoa_desc(desc)?
+    let total = desc.samples.to_u64()
+    let full_frames = total / QOA_FRAME_LEN
+    let rem = total % QOA_FRAME_LEN
+    let full_size = qoa_frame_size(desc.channels, QOA_FRAME_LEN)?
+    let bytes = QOA_HEADER_SIZE + full_frames * full_size
+    if rem > 0 {
+        bytes += qoa_frame_size(desc.channels, rem)?
+    }
+    bytes
+}
+
+priv fn validate_qoa_desc(desc: QoaDesc) -> () fails { floki_core.FlokiError } {
+    if desc.channels == 0 || desc.channels > QOA_MAX_CHANNELS {
+        fail .Invalid { field: "qoa.channels" }
+    }
+    if desc.sample_rate == 0 || desc.sample_rate > 0x00ffffff {
+        fail .Invalid { field: "qoa.sample_rate" }
+    }
+    if desc.samples == 0 {
+        fail .Invalid { field: "qoa.samples" }
+    }
+}
+
+priv fn parse_frame_header(data: [u8], offset: u64) -> QoaFrameInfo fails { floki_core.FlokiError } {
+    if offset > data.len() || data.len() - offset < QOA_FRAME_HEADER_SIZE {
+        fail .Invalid { field: "qoa.frame_truncated" }
+    }
+    let word = std.bytes.load_u64_be(data, offset)
+    let channels = ((word >> 56) & 0xff).to_u32()
+    let sample_rate = ((word >> 32) & 0x00ffffff).to_u32()
+    let samples = ((word >> 16) & 0xffff).to_u32()
+    let frame_bytes = (word & 0xffff).to_u32()
+    if channels == 0 || channels > QOA_MAX_CHANNELS || sample_rate == 0 ||
+        samples == 0 || samples.to_u64() > QOA_FRAME_LEN {
+        fail .Invalid { field: "qoa.frame_header" }
+    }
+    let expected_bytes = qoa_frame_size(channels, samples.to_u64())?
+    if frame_bytes.to_u64() != expected_bytes || data.len() - offset < expected_bytes {
+        fail .Invalid { field: "qoa.frame_size" }
+    }
+    QoaFrameInfo { channels, sample_rate, samples, frame_bytes }
+}
+
+/// Parse the 8-byte QOA file header and first frame header without decoding audio slices.
+priv fn parse_qoa_header(data: [u8]) -> QoaDesc fails { floki_core.FlokiError } {
+    if data.len() < QOA_MIN_FILESIZE {
+        fail .Invalid { field: "qoa.header_truncated" }
+    }
+    let magic = std.bytes.load_u32_be(data, 0)
+    if magic != QOA_MAGIC {
+        fail .Invalid { field: "qoa.magic" }
+    }
+    let samples = std.bytes.load_u32_be(data, 4)
+    if samples == 0 {
+        fail .Invalid { field: "qoa.samples" }
+    }
+    let first = parse_frame_header(data, QOA_HEADER_SIZE)?
+    let desc = QoaDesc {
+        channels: first.channels,
+        sample_rate: first.sample_rate,
+        samples,
+    }
+    validate_qoa_desc(desc)?
+    desc
+}
+
+/// Validate the complete QOA file header and every frame header for O(1) seek safety.
+priv fn validate_qoa(data: [u8]) -> QoaDesc fails { floki_core.FlokiError } {
+    let desc = parse_qoa_header(data)?
+    let expected_total_bytes = qoa_encoded_size(desc)?
+    if data.len() != expected_total_bytes {
+        fail .Invalid { field: "qoa.length" }
+    }
+    let offset = QOA_HEADER_SIZE
+    let remaining = desc.samples.to_u64()
+    while remaining > 0 {
+        let info = parse_frame_header(data, offset)?
+        let expected_samples = std.num.min(remaining, QOA_FRAME_LEN)
+        if info.channels != desc.channels || info.sample_rate != desc.sample_rate ||
+            info.samples.to_u64() != expected_samples {
+            fail .Invalid { field: "qoa.frame_mismatch" }
+        }
+        offset += info.frame_bytes.to_u64()
+        remaining -= expected_samples
+    }
+    if offset != data.len() {
+        fail .Invalid { field: "qoa.trailing_bytes" }
+    }
+    desc
+}
+
+/// Construct a validated `QoaClip` from compressed QOA wire bytes.
+pub fn QoaClip.from_bytes(move bytes: Vec<u8>) -> QoaClip fails { floki_core.FlokiError } {
+    let desc = validate_qoa(bytes.view_of())?
+    QoaClip { desc, bytes }
+}
+
+pub fn QoaClip.desc(clip: QoaClip) -> QoaDesc { clip.desc }
+
+pub fn QoaClip.bytes_view(clip: QoaClip) -> [u8] { clip.bytes.view_of() }
+
+pub fn QoaClip.frame_count(clip: QoaClip) -> u64 {
+    (clip.desc.samples.to_u64() + QOA_FRAME_LEN - 1) / QOA_FRAME_LEN
+}
+
+pub fn QoaClip.full_frame_bytes(clip: QoaClip) -> u64 {
+    let ch = clip.desc.channels.to_u64()
+    QOA_FRAME_HEADER_SIZE + ch * QOA_LMS_BYTES_PER_CHANNEL + QOA_SLICES_PER_FRAME * ch * 8
+}

@@ -1,0 +1,408 @@
+/// Hierarchical mixing buses (`Master -> { Sfx, Music, Voice, Ambience, Ui }`) with live
+/// gain smoothing, per-bus biquad filtering, sidechain ducking, shared FDN reverb presets,
+/// and a soft-knee master limiter. Zero heap allocations per render block.
+namespace floki_audio
+
+/// Configuration for automatic sidechain ducking (for example `Voice` ducking `Music`).
+@derive(Copy, Eq)
+pub struct SidechainDuckConfig {
+    pub enabled: bool = true
+    pub source_bus: MixerBus = .Voice
+    pub target_bus: MixerBus = .Music
+    pub threshold_db: f64 = -24.0
+    pub duck_db: f64 = -12.0
+    pub attack_ms: f64 = 10.0
+    pub release_ms: f64 = 250.0
+}
+
+/// Return the FDN reverb parameters for a named acoustic environment preset.
+pub fn reverb_preset_config(preset: ReverbPreset) -> FdnReverbConfig {
+    match preset {
+        .SmallHallway => FdnReverbConfig {
+            rt60_s: 0.45,
+            damping_hz: 7500.0,
+            pre_delay_ms: 8.0,
+            wet: 1.0,
+            dry: 0.0,
+        },
+        .WoodenRoom => FdnReverbConfig {
+            rt60_s: 0.95,
+            damping_hz: 4200.0,
+            pre_delay_ms: 14.0,
+            wet: 1.0,
+            dry: 0.0,
+        },
+        .Cavern => FdnReverbConfig {
+            rt60_s: 4.20,
+            damping_hz: 2600.0,
+            pre_delay_ms: 35.0,
+            wet: 1.0,
+            dry: 0.0,
+        },
+        .Outdoor => FdnReverbConfig {
+            rt60_s: 0.25,
+            damping_hz: 9500.0,
+            pre_delay_ms: 25.0,
+            wet: 1.0,
+            dry: 0.0,
+        },
+    }
+}
+
+priv struct BusChannelState {
+    priv current_gain: f64 = 1.0
+    priv target_gain: f64 = 1.0
+    priv ramp_step: f64 = 0.0
+    priv ramp_remaining: u32 = 0
+    priv filter_enabled: bool = false
+    priv filter: BiquadState
+}
+
+priv struct SidechainDuckState {
+    priv cfg: SidechainDuckConfig
+    priv att_coeff: f64
+    priv rel_coeff: f64
+    priv duck_lin: f64
+    priv threshold_lin: f64
+    priv detector_env: f64 = 0.0
+    priv duck_gain: f64 = 1.0
+}
+
+@derive(Copy)
+priv struct SoftKneeLimiterState {
+    priv ceiling_db: f64
+    priv ceiling_lin: f64
+    priv knee_db: f64
+    priv knee_start_lin: f64
+    priv rel_coeff: f64
+    priv env: f64 = 0.0
+}
+
+priv struct BusRack {
+    priv buses: Vec<BusChannelState>
+    priv bus_active: [bool; 5] = [false; 5]
+    priv sub_l: Vec<Vec<f64>>
+    priv sub_r: Vec<Vec<f64>>
+    priv reverb_send_l: Vec<f64>
+    priv reverb_send_r: Vec<f64>
+    priv reverb_has_input: bool = false
+    priv reverb_presets: Vec<FdnReverbState>
+    priv active_reverb: ReverbPreset = .WoodenRoom
+    priv reverb_wet_current: f64 = 0.35
+    priv reverb_wet_target: f64 = 0.35
+    priv reverb_wet_step: f64 = 0.0
+    priv reverb_wet_ramp: u32 = 0
+    priv duck: SidechainDuckState
+    priv limiter: SoftKneeLimiterState
+}
+
+priv fn make_duck_state(cfg: SidechainDuckConfig) -> SidechainDuckState fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(cfg.threshold_db) || !std.f64.is_finite(cfg.duck_db) ||
+        !std.f64.is_finite(cfg.attack_ms) || !std.f64.is_finite(cfg.release_ms) ||
+        cfg.threshold_db < -96.0 || cfg.threshold_db > 0.0 ||
+        cfg.duck_db < -60.0 || cfg.duck_db > 0.0 ||
+        cfg.attack_ms < 0.2 || cfg.attack_ms > 2000.0 ||
+        cfg.release_ms < 1.0 || cfg.release_ms > 5000.0 ||
+        cfg.source_bus == .Master || cfg.target_bus == .Master ||
+        cfg.source_bus == cfg.target_bus {
+        fail .Invalid { field: "realtime.ducking" }
+    }
+    SidechainDuckState {
+        cfg,
+        att_coeff: std.f64.exp(-1.0 / (cfg.attack_ms * 0.001 * FS)),
+        rel_coeff: std.f64.exp(-1.0 / (cfg.release_ms * 0.001 * FS)),
+        duck_lin: db_to_lin(cfg.duck_db),
+        threshold_lin: db_to_lin(cfg.threshold_db),
+    }
+}
+
+priv fn make_soft_knee_limiter(ceiling_db: f64, knee_db: f64, release_ms: f64)
+    -> SoftKneeLimiterState fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(ceiling_db) || !std.f64.is_finite(knee_db) || !std.f64.is_finite(release_ms) ||
+        ceiling_db < -24.0 || ceiling_db > 0.0 ||
+        knee_db < 0.0 || knee_db > 18.0 ||
+        release_ms < 1.0 || release_ms > 2000.0 {
+        fail .Invalid { field: "realtime.limiter" }
+    }
+    SoftKneeLimiterState {
+        ceiling_db,
+        ceiling_lin: db_to_lin(ceiling_db),
+        knee_db,
+        knee_start_lin: db_to_lin(ceiling_db - 0.5 * knee_db),
+        rel_coeff: std.f64.exp(-1.0 / (release_ms * 0.001 * FS)),
+    }
+}
+
+priv fn make_bus_rack(
+    max_block_frames: u64,
+    duck_cfg: SidechainDuckConfig,
+    ceiling_db: f64,
+    knee_db: f64,
+    release_ms: f64,
+) -> BusRack fails { floki_core.FlokiError } {
+    let buses = Vec.with_capacity<BusChannelState>(MIXER_BUS_COUNT)
+    for _ in 0u64..MIXER_BUS_COUNT {
+        let filter = make_biquad_state(BiquadConfig { mode: .LowPass, freq_hz: 20000.0, q: INV_SQRT2 })?
+        buses.push(BusChannelState { filter })
+    }
+    let sub_l = Vec.with_capacity<Vec<f64>>(5)
+    let sub_r = Vec.with_capacity<Vec<f64>>(5)
+    for _ in 0u64..5 {
+        sub_l.push(Vec.filled<f64>(max_block_frames, 0.0))
+        sub_r.push(Vec.filled<f64>(max_block_frames, 0.0))
+    }
+    let presets: [ReverbPreset; 4] = [.SmallHallway, .WoodenRoom, .Cavern, .Outdoor]
+    let reverb_presets = Vec.with_capacity<FdnReverbState>(REVERB_PRESET_COUNT)
+    for p in presets {
+        reverb_presets.push(make_fdn_state(reverb_preset_config(p))?)
+    }
+    BusRack {
+        buses,
+        sub_l,
+        sub_r,
+        reverb_send_l: Vec.filled<f64>(max_block_frames, 0.0),
+        reverb_send_r: Vec.filled<f64>(max_block_frames, 0.0),
+        reverb_presets,
+        duck: make_duck_state(duck_cfg)?,
+        limiter: make_soft_knee_limiter(ceiling_db, knee_db, release_ms)?,
+    }
+}
+
+priv fn bus_rack_clear(mut rack: BusRack, frames: u64) {
+    for b in 0u64..5 {
+        rack.bus_active[b] = false
+        for i in 0u64..frames {
+            rack.sub_l[b][i] = 0.0
+            rack.sub_r[b][i] = 0.0
+        }
+    }
+    rack.reverb_has_input = false
+    for i in 0u64..frames {
+        rack.reverb_send_l[i] = 0.0
+        rack.reverb_send_r[i] = 0.0
+    }
+}
+
+priv fn bus_rack_set_gain(mut rack: BusRack, bus: MixerBus, gain: f32, ramp_samples: u32) {
+    if !std.f32.is_finite(gain) { return }
+    let idx = bus.index()
+    let target = std.f64.clamp(gain.to_f64(), 0.0, 4.0)
+    // Always smooth at least 64 samples (~1.33 ms) to avoid zipper noise clicks.
+    let ramp = if ramp_samples == 0 { 64u32 } else { ramp_samples }
+    rack.buses[idx].target_gain = target
+    rack.buses[idx].ramp_step = (target - rack.buses[idx].current_gain) / ramp.to_f64()
+    rack.buses[idx].ramp_remaining = ramp
+}
+
+priv fn bus_rack_set_filter(
+    mut rack: BusRack,
+    bus: MixerBus,
+    enabled: bool,
+    mode: BiquadMode,
+    freq_hz: f32,
+    q: f32,
+) {
+    let idx = bus.index()
+    rack.buses[idx].filter_enabled = enabled
+    if !enabled || !std.f32.is_finite(freq_hz) || !std.f32.is_finite(q) { return }
+    let clamped_hz = std.f64.clamp(freq_hz.to_f64(), 20.0, 22000.0)
+    let clamped_q = std.f64.clamp(q.to_f64(), 0.1, 20.0)
+    let next = make_biquad_state(BiquadConfig { mode, freq_hz: clamped_hz, q: clamped_q }) catch {
+        floki_core.FlokiError.Invalid { .. } | floki_core.FlokiError.OutOfRange | floki_core.FlokiError.Unsupported { .. } => return
+    }
+    // Preserve filter delay state to avoid clicks when sweeping cutoff frequency.
+    rack.buses[idx].filter.b0 = next.b0
+    rack.buses[idx].filter.b1 = next.b1
+    rack.buses[idx].filter.b2 = next.b2
+    rack.buses[idx].filter.a1 = next.a1
+    rack.buses[idx].filter.a2 = next.a2
+}
+
+priv fn bus_rack_set_reverb(mut rack: BusRack, preset: ReverbPreset, wet_gain: f32) {
+    rack.active_reverb = preset
+    if !std.f32.is_finite(wet_gain) { return }
+    let target = std.f64.clamp(wet_gain.to_f64(), 0.0, 2.0)
+    let ramp: u32 = 240
+    rack.reverb_wet_target = target
+    rack.reverb_wet_step = (target - rack.reverb_wet_current) / ramp.to_f64()
+    rack.reverb_wet_ramp = ramp
+}
+
+priv fn step_bus_gain(mut ch: BusChannelState) -> f64 {
+    if ch.ramp_remaining > 0 {
+        ch.current_gain += ch.ramp_step
+        ch.ramp_remaining -= 1
+        if ch.ramp_remaining == 0 {
+            ch.current_gain = ch.target_gain
+            ch.ramp_step = 0.0
+        }
+    }
+    ch.current_gain
+}
+
+priv fn step_reverb_wet(mut rack: BusRack) -> f64 {
+    if rack.reverb_wet_ramp > 0 {
+        rack.reverb_wet_current += rack.reverb_wet_step
+        rack.reverb_wet_ramp -= 1
+        if rack.reverb_wet_ramp == 0 {
+            rack.reverb_wet_current = rack.reverb_wet_target
+            rack.reverb_wet_step = 0.0
+        }
+    }
+    rack.reverb_wet_current
+}
+
+priv fn advance_bus_gain_silent(mut ch: BusChannelState, frames: u64) {
+    if ch.ramp_remaining == 0 { return }
+    let rem = ch.ramp_remaining.to_u64()
+    if frames >= rem {
+        ch.current_gain = ch.target_gain
+        ch.ramp_step = 0.0
+        ch.ramp_remaining = 0
+    } else {
+        ch.current_gain += ch.ramp_step * frames.to_f64()
+        ch.ramp_remaining -= frames.to_u32()
+    }
+}
+
+priv fn soft_knee_limiter_step(mut st: SoftKneeLimiterState, xl: f64, xr: f64) -> (f64, f64) {
+    let peak = std.f64.max(std.f64.abs(xl), std.f64.abs(xr))
+    if peak > st.env {
+        st.env = peak
+    } else {
+        st.env = st.rel_coeff * st.env + (1.0 - st.rel_coeff) * peak
+    }
+    // Fast path below soft-knee threshold: skip log10 and pow completely.
+    if st.env <= st.knee_start_lin {
+        return (xl, xr)
+    }
+    let env_db = lin_to_db(st.env)
+    let over = env_db - st.ceiling_db
+    let gr_db: f64 = 0.0
+    if st.knee_db > 1e-9 && 2.0 * std.f64.abs(over) <= st.knee_db {
+        let x = over + 0.5 * st.knee_db
+        gr_db = -(x * x) / (2.0 * st.knee_db)
+    } else if 2.0 * over > st.knee_db {
+        gr_db = -over
+    }
+    let gain = db_to_lin(gr_db)
+    let ol = std.f64.clamp(xl * gain, -st.ceiling_lin, st.ceiling_lin)
+    let or = std.f64.clamp(xr * gain, -st.ceiling_lin, st.ceiling_lin)
+    (ol, or)
+}
+
+priv fn bus_rack_mix_to_output(mut rack: BusRack, frames: u64, mut out_interleaved: [f32]) {
+    // 1. Apply per-bus biquad filter and de-zippered gain smoothing to active sub-buses.
+    for sub in 0u64..5 {
+        let bus_idx = sub + 1
+        let has_filter = rack.buses[bus_idx].filter_enabled
+        let has_tail = has_filter && (std.f64.abs(rack.buses[bus_idx].filter.zl1) > 1e-12 ||
+            std.f64.abs(rack.buses[bus_idx].filter.zl2) > 1e-12 ||
+            std.f64.abs(rack.buses[bus_idx].filter.zr1) > 1e-12 ||
+            std.f64.abs(rack.buses[bus_idx].filter.zr2) > 1e-12)
+        if !rack.bus_active[sub] && !has_tail {
+            advance_bus_gain_silent(mut rack.buses[bus_idx], frames)
+            continue
+        }
+        rack.bus_active[sub] = true
+        if !has_filter && rack.buses[bus_idx].ramp_remaining == 0 {
+            let g = rack.buses[bus_idx].current_gain
+            if g != 1.0 {
+                for i in 0u64..frames {
+                    rack.sub_l[sub][i] *= g
+                    rack.sub_r[sub][i] *= g
+                }
+            }
+            continue
+        }
+        for i in 0u64..frames {
+            let sl = rack.sub_l[sub][i]
+            let sr = rack.sub_r[sub][i]
+            if has_filter {
+                let (fl, fr) = biquad_step_stereo(mut rack.buses[bus_idx].filter, sl, sr)
+                sl = fl
+                sr = fr
+            }
+            let g = step_bus_gain(mut rack.buses[bus_idx])
+            rack.sub_l[sub][i] = sl * g
+            rack.sub_r[sub][i] = sr * g
+        }
+    }
+
+    // 2. Apply sidechain ducking (e.g. Voice bus smoothly ducking Music bus).
+    if rack.duck.cfg.enabled {
+        let src_sub = rack.duck.cfg.source_bus.index() - 1
+        let dst_sub = rack.duck.cfg.target_bus.index() - 1
+        let duck_active = rack.bus_active[src_sub] || rack.duck.detector_env > 1e-9 || rack.duck.duck_gain < 0.9999
+        if duck_active {
+            let att = rack.duck.att_coeff
+            let rel = rack.duck.rel_coeff
+            let one_att = 1.0 - att
+            let one_rel = 1.0 - rel
+            let thresh = rack.duck.threshold_lin
+            let duck_lin = rack.duck.duck_lin
+            let det_env = rack.duck.detector_env
+            let dgain = rack.duck.duck_gain
+            let apply_dst = rack.bus_active[dst_sub]
+            for i in 0u64..frames {
+                let det = if rack.bus_active[src_sub] {
+                    std.f64.max(std.f64.abs(rack.sub_l[src_sub][i]), std.f64.abs(rack.sub_r[src_sub][i]))
+                } else {
+                    0.0
+                }
+                if det > det_env {
+                    det_env = att * det_env + one_att * det
+                } else {
+                    det_env = rel * det_env + one_rel * det
+                }
+                let target_duck = if det_env > thresh { duck_lin } else { 1.0 }
+                if target_duck < dgain {
+                    dgain = att * dgain + one_att * target_duck
+                } else {
+                    dgain = rel * dgain + one_rel * target_duck
+                }
+                if apply_dst {
+                    rack.sub_l[dst_sub][i] *= dgain
+                    rack.sub_r[dst_sub][i] *= dgain
+                }
+            }
+            rack.duck.detector_env = det_env
+            rack.duck.duck_gain = dgain
+        }
+    }
+
+    // 3. Process shared FDN reverb bus, sum active sub-buses into Master, filter, and soft-knee limit.
+    let rev_idx = rack.active_reverb.index()
+    let master_filter = rack.buses[0].filter_enabled
+    let active_subs: [u64; 5] = [0; 5]
+    let active_sub_count: u64 = 0
+    for sub in 0u64..5 {
+        if rack.bus_active[sub] {
+            active_subs[active_sub_count] = sub
+            active_sub_count += 1
+        }
+    }
+    for i in 0u64..frames {
+        let ml: f64 = 0.0
+        let mr: f64 = 0.0
+        for s in 0u64..active_sub_count {
+            let sub = active_subs[s]
+            ml += rack.sub_l[sub][i]
+            mr += rack.sub_r[sub][i]
+        }
+        let (wl, wr) = fdn_step_stereo(mut rack.reverb_presets[rev_idx], rack.reverb_send_l[i], rack.reverb_send_r[i])
+        let wet = step_reverb_wet(mut rack)
+        ml += wl * wet
+        mr += wr * wet
+
+        if master_filter {
+            let (fl, fr) = biquad_step_stereo(mut rack.buses[0].filter, ml, mr)
+            ml = fl
+            mr = fr
+        }
+        let mg = step_bus_gain(mut rack.buses[0])
+        let (ol, or) = soft_knee_limiter_step(mut rack.limiter, ml * mg, mr * mg)
+        out_interleaved[i * 2] = ol.to_f32()
+        out_interleaved[i * 2 + 1] = or.to_f32()
+    }
+}

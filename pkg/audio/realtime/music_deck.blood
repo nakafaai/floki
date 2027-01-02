@@ -1,0 +1,459 @@
+/// Zero-allocation beat/bar/phrase-synced multi-stem interactive music deck supporting
+/// synchronized `Ambient`, `Tension`, `Chase`, and `Stinger` stems backed by PCM or QOA assets.
+namespace floki_audio
+
+/// Asset bindings for one interactive music section. Each stem may reference a PCM or QOA asset.
+@derive(Copy, Eq)
+pub struct MusicSectionAssets {
+    pub id: u32
+    pub ambient_asset: u32
+    pub tension_asset: u32
+    pub chase_asset: u32
+    pub stinger_asset: Option<u32> = .None
+}
+
+priv struct RealtimeMusicDeck {
+    priv enabled: bool = false
+    priv clock: MusicClockConfig = MusicClockConfig {}
+    priv sections: Vec<MusicSectionAssets> = []
+    priv active_slot: u64 = 0
+    priv outgoing_slot: Option<u64> = .None
+    priv outgoing_gains: [f64; 3] = [0.0; 3]
+    priv section_fade_start: u64 = 0
+    priv section_fade_samples: u64 = 0
+    priv section_fade_curve: CrossfadeCurve = .EqualPower
+    priv current_sample: u64 = 0
+    priv ramps: [LayerRamp; 4]
+    priv pending: Option<PendingTransition> = .None
+    priv stinger_active: bool = false
+    priv stinger_asset: u32 = 0
+    priv stinger_trigger: u64 = 0
+    priv stinger_frames: u64 = 0
+    priv stinger_gain: f64 = 1.0
+    priv last_executed_transition: Option<u64> = .None
+    priv active_streams: Vec<QoaStream>
+    priv outgoing_streams: Vec<QoaStream>
+    priv stinger_stream: QoaStream
+    priv bound_assets: [Option<u32>; 7]
+}
+
+priv fn make_empty_music_deck() -> RealtimeMusicDeck fails { floki_core.FlokiError } {
+    let active_streams = Vec.with_capacity<QoaStream>(3)
+    let outgoing_streams = Vec.with_capacity<QoaStream>(3)
+    for _ in 0u64..3 {
+        active_streams.push(QoaStream.with_max_channels(2)?)
+        outgoing_streams.push(QoaStream.with_max_channels(2)?)
+    }
+    let stinger_stream = QoaStream.with_max_channels(2)?
+    let default_ramp = LayerRamp {
+        start_weight: 0.0,
+        target_weight: 0.0,
+        start_sample: 0,
+        fade_samples: 0,
+        curve: .EqualPower,
+    }
+    RealtimeMusicDeck {
+        ramps: [default_ramp; 4],
+        active_streams,
+        outgoing_streams,
+        stinger_stream,
+        bound_assets: [.None; 7],
+    }
+}
+
+priv fn asset_frame_count(asset: AudioAsset) -> u64 {
+    match asset {
+        .Pcm(pcm) => {
+            if pcm.channels == 0 { 0 } else { pcm.samples.len() / pcm.channels.to_u64() }
+        },
+        .Qoa(clip) => clip.desc().samples.to_u64(),
+    }
+}
+
+priv fn validate_music_asset(assets: [AudioAsset], id: u32) -> u64 fails { floki_core.FlokiError } {
+    if id.to_u64() >= assets.len() {
+        fail .Invalid { field: "realtime.music_asset" }
+    }
+    let frames = asset_frame_count(assets[id.to_u64()])
+    if frames == 0 {
+        fail .Invalid { field: "realtime.music_empty" }
+    }
+    frames
+}
+
+priv fn music_deck_configure(
+    mut deck: RealtimeMusicDeck,
+    assets: [AudioAsset],
+    clock: MusicClockConfig,
+    sections: [MusicSectionAssets],
+    initial_section: u32,
+    initial_weights: [f64; 4],
+) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(clock.bpm) || clock.bpm < 20.0 || clock.bpm > 400.0 ||
+        clock.beats_per_bar == 0 || clock.bars_per_phrase == 0 {
+        fail .Invalid { field: "realtime.music_clock" }
+    }
+    if sections.is_empty() {
+        fail .Invalid { field: "realtime.music_sections" }
+    }
+    validate_weights(initial_weights)?
+
+    let owned = Vec.with_capacity<MusicSectionAssets>(sections.len())
+    let found: Option<u64> = .None
+    for s in sections {
+        let _ = validate_music_asset(assets, s.ambient_asset)?
+        let _ = validate_music_asset(assets, s.tension_asset)?
+        let _ = validate_music_asset(assets, s.chase_asset)?
+        if s.stinger_asset is .Some(sid) {
+            let _ = validate_music_asset(assets, sid)?
+        }
+        if s.id == initial_section && found.is_none() {
+            found = .Some(owned.len())
+        }
+        owned.push(s)
+    }
+    let .Some(active_slot) = found else {
+        fail .Invalid { field: "realtime.music_initial_section" }
+    }
+
+    deck.enabled = true
+    deck.clock = clock
+    deck.sections = owned
+    deck.active_slot = active_slot
+    deck.outgoing_slot = .None
+    deck.outgoing_gains = [0.0; 3]
+    deck.section_fade_start = 0
+    deck.section_fade_samples = 0
+    deck.section_fade_curve = .EqualPower
+    deck.current_sample = 0
+    deck.pending = .None
+    deck.stinger_active = false
+    deck.last_executed_transition = .None
+    deck.bound_assets = [.None; 7]
+    for i in 0u64..4 {
+        deck.ramps[i] = LayerRamp {
+            start_weight: initial_weights[i],
+            target_weight: initial_weights[i],
+            start_sample: 0,
+            fade_samples: 0,
+            curve: .EqualPower,
+        }
+    }
+}
+
+/// Zero-allocation sample-accurate grid boundary computation at 48 kHz without cumulative drift.
+priv fn realtime_next_boundary(clock: MusicClockConfig, grid: QuantizeGrid, now: u64) -> u64 {
+    let beats: u64 = match grid {
+        .Immediate => return now,
+        .NextBeat => 1,
+        .NextBar => clock.beats_per_bar.to_u64(),
+        .NextPhrase => clock.beats_per_bar.to_u64() * clock.bars_per_phrase.to_u64(),
+    }
+    let period = FS * 60.0 * beats.to_f64() / clock.bpm
+    let idx = std.f64.floor((now.to_f64() + 0.5) / period).to_u64() + 1
+    let boundary = std.f64.floor(idx.to_f64() * period + 0.5).to_u64()
+    while boundary <= now {
+        idx += 1
+        boundary = std.f64.floor(idx.to_f64() * period + 0.5).to_u64()
+    }
+    boundary
+}
+
+priv fn deck_section_slot(deck: RealtimeMusicDeck, id: u32) -> Option<u64> {
+    for i in 0u64..deck.sections.len() {
+        if deck.sections[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn deck_queue_section(
+    mut deck: RealtimeMusicDeck,
+    section_id: u32,
+    grid: QuantizeGrid,
+    curve: CrossfadeCurve,
+    fade_samples: u32,
+    weights: [f64; 4],
+) {
+    if !deck.enabled { return }
+    let .Some(target_slot) = deck_section_slot(deck, section_id) else { return }
+    let clamped: [f64; 4] = [0.0; 4]
+    for i in 0u64..4 {
+        if !std.f64.is_finite(weights[i]) { return }
+        clamped[i] = std.f64.clamp(weights[i], 0.0, 2.0)
+    }
+    let trigger_sample = realtime_next_boundary(deck.clock, grid, deck.current_sample)
+    deck.pending = .Some(PendingTransition {
+        target_slot,
+        target_weights: clamped,
+        trigger_sample,
+        fade_samples: fade_samples.to_u64(),
+        curve,
+    })
+}
+
+priv fn deck_set_layer_weights(
+    mut deck: RealtimeMusicDeck,
+    weights: [f64; 4],
+    fade_samples: u32,
+    curve: CrossfadeCurve,
+) {
+    if !deck.enabled { return }
+    let now = deck.current_sample
+    for i in 0u64..4 {
+        if !std.f64.is_finite(weights[i]) { return }
+        let target = std.f64.clamp(weights[i], 0.0, 2.0)
+        let cur = eval_ramp(deck.ramps[i], now)
+        deck.ramps[i] = LayerRamp {
+            start_weight: cur,
+            target_weight: target,
+            start_sample: now,
+            fade_samples: fade_samples.to_u64(),
+            curve,
+        }
+    }
+}
+
+priv fn deck_trigger_stinger(
+    mut deck: RealtimeMusicDeck,
+    assets: [AudioAsset],
+    asset_id: u32,
+    grid: QuantizeGrid,
+    gain: f32,
+) {
+    if !deck.enabled || asset_id.to_u64() >= assets.len() || !std.f32.is_finite(gain) { return }
+    let frames = asset_frame_count(assets[asset_id.to_u64()])
+    if frames == 0 { return }
+    deck.stinger_active = true
+    deck.stinger_asset = asset_id
+    deck.stinger_trigger = realtime_next_boundary(deck.clock, grid, deck.current_sample)
+    deck.stinger_frames = frames
+    deck.stinger_gain = std.f64.clamp(gain.to_f64(), 0.0, 2.0)
+}
+
+priv fn sample_music_asset_pair(
+    assets: [AudioAsset],
+    asset_id: u32,
+    sample: u64,
+    mut stream: QoaStream,
+    mut bound: Option<u32>,
+) -> (f64, f64) {
+    if asset_id.to_u64() >= assets.len() { return (0.0, 0.0) }
+    match assets[asset_id.to_u64()] {
+        .Pcm(pcm) => {
+            let ch = pcm.channels.to_u64()
+            if ch == 0 { return (0.0, 0.0) }
+            let frames = pcm.samples.len() / ch
+            if frames == 0 { return (0.0, 0.0) }
+            let idx = sample % frames
+            if ch == 1 {
+                let v = pcm.samples[idx].to_f64()
+                (v, v)
+            } else {
+                (pcm.samples[idx * 2].to_f64(), pcm.samples[idx * 2 + 1].to_f64())
+            }
+        },
+        .Qoa(clip) => {
+            let frames = clip.desc().samples.to_u64()
+            if frames == 0 { return (0.0, 0.0) }
+            if bound != .Some(asset_id) {
+                let ok = try stream.bind(clip.desc())
+                if ok.is_err() { return (0.0, 0.0) }
+                bound = .Some(asset_id)
+            }
+            let idx = sample % frames
+            qoa_sample_pair_at(mut stream, clip.bytes_view(), idx) catch {
+                floki_core.FlokiError.Invalid { .. } | floki_core.FlokiError.OutOfRange | floki_core.FlokiError.Unsupported { .. } => (0.0f64, 0.0f64)
+            }
+        },
+    }
+}
+
+priv fn deck_section_env(deck: RealtimeMusicDeck) -> (f64, f64) {
+    if deck.outgoing_slot.is_none() || deck.section_fade_samples == 0 {
+        return (0.0, 1.0)
+    }
+    let elapsed = deck.current_sample - deck.section_fade_start
+    if elapsed >= deck.section_fade_samples {
+        return (0.0, 1.0)
+    }
+    let u = elapsed.to_f64() / deck.section_fade_samples.to_f64()
+    match deck.section_fade_curve {
+        .Linear => (1.0 - u, u),
+        .EqualPower => {
+            let (sn, cs) = std.f64.sin_cos(0.5 * std.f64.PI * u)
+            (cs, sn)
+        },
+    }
+}
+
+priv fn deck_render_section(
+    assets: [AudioAsset],
+    sec: MusicSectionAssets,
+    sample: u64,
+    weights: [f64; 3],
+    mut streams: Vec<QoaStream>,
+    mut bound: [Option<u32>; 7],
+    bound_offset: u64,
+) -> (f64, f64) {
+    let ml: f64 = 0.0
+    let mr: f64 = 0.0
+    let ids: [u32; 3] = [sec.ambient_asset, sec.tension_asset, sec.chase_asset]
+    for k in 0u64..3 {
+        if weights[k] > 1e-9 {
+            let (sl, sr) = sample_music_asset_pair(
+                assets,
+                ids[k],
+                sample,
+                mut streams[k],
+                mut bound[bound_offset + k],
+            )
+            ml += sl * weights[k]
+            mr += sr * weights[k]
+        }
+    }
+    (ml, mr)
+}
+
+/// Render `frames` stereo samples of beat/bar-synced interactive music directly into `music_l`/`music_r`
+/// with zero heap allocations. Returns `true` when music output is enabled.
+priv fn music_deck_render(
+    mut deck: RealtimeMusicDeck,
+    assets: [AudioAsset],
+    frames: u64,
+    mut music_l: [f64],
+    mut music_r: [f64],
+) -> bool {
+    if !deck.enabled || deck.sections.is_empty() { return false }
+
+    // Steady-state fast path: no pending transition, no crossfading outgoing section,
+    // no active stinger, and all 3 stem ramps already settled.
+    let now0 = deck.current_sample
+    let ramps_flat = (deck.ramps[0].fade_samples == 0 || now0 >= deck.ramps[0].start_sample + deck.ramps[0].fade_samples) &&
+        (deck.ramps[1].fade_samples == 0 || now0 >= deck.ramps[1].start_sample + deck.ramps[1].fade_samples) &&
+        (deck.ramps[2].fade_samples == 0 || now0 >= deck.ramps[2].start_sample + deck.ramps[2].fade_samples)
+    if deck.pending.is_none() && deck.outgoing_slot.is_none() && !deck.stinger_active && ramps_flat {
+        let w: [f64; 3] = [
+            deck.ramps[0].target_weight,
+            deck.ramps[1].target_weight,
+            deck.ramps[2].target_weight,
+        ]
+        let sec = deck.sections[deck.active_slot]
+        for i in 0u64..frames {
+            let (al, ar) = deck_render_section(
+                assets,
+                sec,
+                deck.current_sample,
+                w,
+                mut deck.active_streams,
+                mut deck.bound_assets,
+                0,
+            )
+            music_l[i] += al
+            music_r[i] += ar
+            deck.current_sample += 1
+        }
+        return true
+    }
+
+    for i in 0u64..frames {
+        let now = deck.current_sample
+        if deck.pending is .Some(tr) {
+            if now >= tr.trigger_sample {
+                let horizontal = tr.target_slot != deck.active_slot
+                if horizontal {
+                    if tr.fade_samples > 0 {
+                        deck.outgoing_slot = .Some(deck.active_slot)
+                        deck.outgoing_gains = [
+                            eval_ramp(deck.ramps[0], now),
+                            eval_ramp(deck.ramps[1], now),
+                            eval_ramp(deck.ramps[2], now),
+                        ]
+                    } else {
+                        deck.outgoing_slot = .None
+                    }
+                    deck.active_slot = tr.target_slot
+                    deck.section_fade_start = now
+                    deck.section_fade_samples = tr.fade_samples
+                    deck.section_fade_curve = tr.curve
+                }
+                for k in 0u64..4 {
+                    let cur = eval_ramp(deck.ramps[k], now)
+                    let is_stem = horizontal && k != MusicLayerKind.Stinger.index()
+                    deck.ramps[k] = LayerRamp {
+                        start_weight: cur,
+                        target_weight: tr.target_weights[k],
+                        start_sample: now,
+                        fade_samples: if is_stem { 0 } else { tr.fade_samples },
+                        curve: tr.curve,
+                    }
+                }
+                deck.last_executed_transition = .Some(now)
+                deck.pending = .None
+            }
+        }
+
+        let (old_gain, active_gain) = deck_section_env(deck)
+        if old_gain == 0.0 {
+            deck.outgoing_slot = .None
+        }
+
+        let active_weights: [f64; 3] = [
+            eval_ramp(deck.ramps[0], now) * active_gain,
+            eval_ramp(deck.ramps[1], now) * active_gain,
+            eval_ramp(deck.ramps[2], now) * active_gain,
+        ]
+        let (al, ar) = deck_render_section(
+            assets,
+            deck.sections[deck.active_slot],
+            now,
+            active_weights,
+            mut deck.active_streams,
+            mut deck.bound_assets,
+            0,
+        )
+        let mix_l = al
+        let mix_r = ar
+
+        if deck.outgoing_slot is .Some(out_slot) {
+            let out_weights: [f64; 3] = [
+                deck.outgoing_gains[0] * old_gain,
+                deck.outgoing_gains[1] * old_gain,
+                deck.outgoing_gains[2] * old_gain,
+            ]
+            let (ol, or) = deck_render_section(
+                assets,
+                deck.sections[out_slot],
+                now,
+                out_weights,
+                mut deck.outgoing_streams,
+                mut deck.bound_assets,
+                3,
+            )
+            mix_l += ol
+            mix_r += or
+        }
+
+        if deck.stinger_active {
+            if now >= deck.stinger_trigger && now < deck.stinger_trigger + deck.stinger_frames {
+                let st_w = eval_ramp(deck.ramps[3], now) * deck.stinger_gain
+                let off = now - deck.stinger_trigger
+                let (stl, str_) = sample_music_asset_pair(
+                    assets,
+                    deck.stinger_asset,
+                    off,
+                    mut deck.stinger_stream,
+                    mut deck.bound_assets[6],
+                )
+                mix_l += stl * st_w
+                mix_r += str_ * st_w
+            } else if now >= deck.stinger_trigger + deck.stinger_frames {
+                deck.stinger_active = false
+            }
+        }
+
+        music_l[i] += mix_l
+        music_r[i] += mix_r
+        deck.current_sample += 1
+    }
+    true
+}

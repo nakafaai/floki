@@ -1,0 +1,576 @@
+/// Voice state, audio assets, 3D distance rolloff, clamped Doppler shift, physics-coupled
+/// wall transmission occlusion, and zero-allocation HRTF/stereo spatial voice rendering.
+namespace floki_audio
+
+/// Audio asset stored in the mixer bank (uncompressed 48 kHz PCM or streaming QOA clip).
+pub enum AudioAsset {
+    Pcm(Pcm),
+    Qoa(QoaClip),
+}
+
+/// Initialization parameters for `RealtimeAudioMixer`. All pools and buffers are sized up front.
+@derive(Eq)
+pub struct MixerConfig {
+    pub max_active_voices: u32 = 64
+    pub max_virtual_voices: u32 = 128
+    pub max_block_frames: u32 = 1024
+    pub command_queue_capacity: u32 = 256
+    pub seed: u64 = 0x517cc1b727220a95
+    pub sound_speed_mps: f64 = 343.0
+    pub max_doppler_shift: f64 = 1.5
+    pub reference_distance_m: f64 = 1.0
+    pub max_distance_m: f64 = 100.0
+    pub rolloff_model: DistanceRolloff = .InverseDistance
+    pub air_absorption_db_per_m: f64 = 0.05
+    pub hrtf: HrtfConfig = HrtfConfig {}
+    pub ducking: SidechainDuckConfig = SidechainDuckConfig {}
+    pub limiter_ceiling_db: f64 = -0.3
+    pub limiter_knee_db: f64 = 3.0
+    pub limiter_release_ms: f64 = 50.0
+}
+
+/// Read-only inspection snapshot for one live voice slot (`<= 64 B`).
+@derive(Copy, Eq)
+pub struct VoiceSnapshot {
+    pub voice_id: u32
+    pub asset_id: u32
+    pub playhead: f64
+    pub effective_pitch: f32
+    pub effective_gain: f32
+    pub audible_score: f32
+    pub priority: u8
+    pub active: bool
+    pub virtualized: bool
+}
+
+@derive(Copy)
+priv struct ListenerKinematics {
+    priv pose: HrtfListenerPose
+    priv vel: SoundPoint
+}
+
+@derive(Copy)
+priv struct VoiceReadWindow {
+    priv looping: bool
+    priv loop_start: u64
+    priv loop_end: u64
+    priv total: u64
+    priv unity_aligned: bool
+}
+
+priv struct VoiceState {
+    priv active: bool = false
+    priv virtualized: bool = false
+    priv voice_id: u32 = 0
+    priv asset_id: u32 = 0
+    priv bus: MixerBus = .Sfx
+    priv spatial_mode: SpatialMode = .StereoPan
+    priv priority: u8 = 128
+    priv start_order: u64 = 0
+    priv looping: bool = false
+    priv loop_start: u64 = 0
+    priv loop_end: u64 = 0
+    priv playhead: f64 = 0.0
+    priv base_gain: f64 = 1.0
+    priv base_pitch: f64 = 1.0
+    priv effective_gain: f64 = 1.0
+    priv effective_pitch: f64 = 1.0
+    priv pos: SoundPoint = SoundPoint { x: 0.0, y: 0.0, z: 0.0 }
+    priv vel: SoundPoint = SoundPoint { x: 0.0, y: 0.0, z: 0.0 }
+    priv occlusion: f64 = 0.0
+    priv transmission_lp_hz: f64 = 20000.0
+    priv reverb_send: f64 = 0.0
+    priv stopping: bool = false
+    priv fade_gain: f64 = 1.0
+    priv fade_step: f64 = 0.0
+    priv wake_fade_remaining: u32 = 0
+    priv audible_score: f64 = 0.0
+    priv air_lp: f64 = 0.0
+    priv occlusion_filter: BiquadState
+    priv hrtf_slot: Option<u32> = .None
+    priv qoa_slot: Option<u32> = .None
+}
+
+priv fn make_empty_voice() -> VoiceState fails { floki_core.FlokiError } {
+    let filter = make_biquad_state(BiquadConfig { mode: .LowPass, freq_hz: 20000.0, q: INV_SQRT2 })?
+    VoiceState { occlusion_filter: filter }
+}
+
+priv fn voice_update_occlusion_filter(mut v: VoiceState) {
+    if v.occlusion <= 1e-6 { return }
+    let target_hz = std.f64.clamp(v.transmission_lp_hz, 120.0, 20000.0)
+    // Logarithmic frequency interpolation from 20 kHz (open) to wall transmission cutoff.
+    let eff_hz = std.f64.clamp(20000.0 * std.f64.pow(target_hz / 20000.0, v.occlusion), 120.0, 20000.0)
+    let next = make_biquad_state(BiquadConfig { mode: .LowPass, freq_hz: eff_hz, q: INV_SQRT2 }) catch {
+        floki_core.FlokiError.Invalid { .. } | floki_core.FlokiError.OutOfRange | floki_core.FlokiError.Unsupported { .. } => return
+    }
+    v.occlusion_filter.b0 = next.b0
+    v.occlusion_filter.b1 = next.b1
+    v.occlusion_filter.b2 = next.b2
+    v.occlusion_filter.a1 = next.a1
+    v.occlusion_filter.a2 = next.a2
+}
+
+priv fn distance_attenuation(
+    dist: f64,
+    ref_dist: f64,
+    max_dist: f64,
+    model: DistanceRolloff,
+) -> f64 {
+    if dist >= max_dist { return 0.0 }
+    let d = std.f64.max(ref_dist, dist)
+    let base = match model {
+        .InverseDistance => ref_dist / d,
+        .Logarithmic => 1.0 / (1.0 + std.f64.ln(std.f64.max(1.0, d / ref_dist))),
+    }
+    let fade_start = max_dist * 0.9
+    if dist > fade_start && max_dist > fade_start {
+        let t = (dist - fade_start) / (max_dist - fade_start)
+        return std.f64.clamp(base * (1.0 - t), 0.0, 1.0)
+    }
+    std.f64.clamp(base, 0.0, 1.0)
+}
+
+priv fn compute_doppler_ratio(
+    emitter_pos: SoundPoint,
+    emitter_vel: SoundPoint,
+    listener: ListenerKinematics,
+    sound_speed: f64,
+    max_shift: f64,
+) -> f64 {
+    let dx = emitter_pos.x - listener.pose.position.x
+    let dy = emitter_pos.y - listener.pose.position.y
+    let dz = emitter_pos.z - listener.pose.position.z
+    let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if dist < 1e-5 { return 1.0 }
+    let inv_d = 1.0 / dist
+    let ux = dx * inv_d
+    let uy = dy * inv_d
+    let uz = dz * inv_d
+    let v_e = emitter_vel.x * ux + emitter_vel.y * uy + emitter_vel.z * uz
+    let v_l = listener.vel.x * ux + listener.vel.y * uy + listener.vel.z * uz
+    let denom = std.f64.max(sound_speed * 0.25, sound_speed + v_e)
+    let numer = std.f64.max(sound_speed * 0.25, sound_speed + v_l)
+    std.f64.clamp(numer / denom, 1.0 / max_shift, max_shift)
+}
+
+/// Reset a pooled `HrtfSpatializer` cleanly before reassigning it to another voice.
+priv fn hrtf_reset_state(mut sp: HrtfSpatializer) {
+    for i in 0u64..sp.delay_buf.len() {
+        sp.delay_buf[i] = 0.0
+    }
+    sp.write_pos = 0
+    sp.shadow_l = HeadShadowState {}
+    sp.shadow_r = HeadShadowState {}
+    sp.air_lp = 0.0
+    sp.pinna_notch.zl1 = 0.0
+    sp.pinna_notch.zl2 = 0.0
+    sp.pinna_notch.zr1 = 0.0
+    sp.pinna_notch.zr2 = 0.0
+    sp.pinna_shelf.zl1 = 0.0
+    sp.pinna_shelf.zl2 = 0.0
+    sp.pinna_shelf.zr1 = 0.0
+    sp.pinna_shelf.zr2 = 0.0
+}
+
+priv fn ring_sub(pos: u64, d: u64, n: u64) -> u64 {
+    if pos >= d { pos - d } else { pos + n - d }
+}
+
+priv fn ring_hermite_fast(buf: [f64], write_pos: u64, d_int: u64, t: f64, n: u64) -> f64 {
+    let i0 = ring_sub(write_pos, d_int, n)
+    let im1 = if i0 + 1 < n { i0 + 1 } else { 0 }
+    let i1 = if i0 > 0 { i0 - 1 } else { n - 1 }
+    let i2 = if i1 > 0 { i1 - 1 } else { n - 1 }
+    let y0 = buf[im1]
+    let y1 = buf[i0]
+    let y2 = buf[i1]
+    let y3 = buf[i2]
+    let c0 = y1
+    let c1 = 0.5 * (y2 - y0)
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
+/// Zero-allocation division-free binaural HRTF rendering reusing `HrtfSpatializer` state,
+/// hoisting delay fractions, pinna coefficients, and head-shadow filter coefficients per block.
+priv fn hrtf_accumulate_mono(
+    mut sp: HrtfSpatializer,
+    mono: [f64],
+    frames: u64,
+    listener: HrtfListenerPose,
+    source_pos: SoundPoint,
+    dist_gain: f64,
+    rsend: f64,
+    sub: u64,
+    mut rack: BusRack,
+) -> () fails { floki_core.FlokiError } {
+    let cues = sp.inspect_cues(listener, source_pos)?
+    let elev_sin = std.f64.sin(cues.elevation_rad)
+    let notch_hz = std.f64.clamp(6500.0 + 3500.0 * elev_sin, 3500.0, 12000.0)
+    let notch_db = -5.5 * (1.0 - 0.6 * std.f64.abs(elev_sin))
+    let shelf_db = 2.5 * elev_sin
+    let next_notch = make_biquad_state(BiquadConfig { mode: .PeakEq, freq_hz: notch_hz, q: 3.0, gain_db: notch_db })?
+    let next_shelf = make_biquad_state(BiquadConfig { mode: .HighShelf, freq_hz: 7500.0, q: 0.707, gain_db: shelf_db })?
+    let nb0 = next_notch.b0
+    let nb1 = next_notch.b1
+    let nb2 = next_notch.b2
+    let na1 = next_notch.a1
+    let na2 = next_notch.a2
+    let sb0 = next_shelf.b0
+    let sb1 = next_shelf.b1
+    let sb2 = next_shelf.b2
+    let sa1 = next_shelf.a1
+    let sa2 = next_shelf.a2
+
+    let air_fc = std.f64.clamp(
+        22000.0 * std.f64.exp(-cues.distance_m * sp.cfg.air_absorption_db_per_m * 0.25),
+        1500.0,
+        22000.0,
+    )
+    let air_coeff = std.f64.exp(-std.f64.TAU * air_fc / FS)
+    let one_air = 1.0 - air_coeff
+    let t_fac = (sp.cfg.sound_speed_mps / sp.cfg.head_radius_m) / (2.0 * FS)
+    let inv_t = 1.0 / (1.0 + t_fac)
+    let bl0 = (cues.left_shadow_alpha + t_fac) * inv_t
+    let bl1 = (t_fac - cues.left_shadow_alpha) * inv_t
+    let br0 = (cues.right_shadow_alpha + t_fac) * inv_t
+    let br1 = (t_fac - cues.right_shadow_alpha) * inv_t
+    let sh_a1 = (t_fac - 1.0) * inv_t
+
+    let n = sp.delay_buf.len()
+    let d_int_l = std.f64.floor(cues.left_delay_samples).to_u64()
+    let t_l = cues.left_delay_samples - d_int_l.to_f64()
+    let d_int_r = std.f64.floor(cues.right_delay_samples).to_u64()
+    let t_r = cues.right_delay_samples - d_int_r.to_f64()
+
+    let air_lp = sp.air_lp
+    let nzl1 = sp.pinna_notch.zl1
+    let nzl2 = sp.pinna_notch.zl2
+    let szl1 = sp.pinna_shelf.zl1
+    let szl2 = sp.pinna_shelf.zl2
+    let wpos = sp.write_pos
+    let lx_prev = sp.shadow_l.x_prev
+    let ly_prev = sp.shadow_l.y_prev
+    let rx_prev = sp.shadow_r.x_prev
+    let ry_prev = sp.shadow_r.y_prev
+    let has_rev = rsend > 1e-6
+
+    for i in 0u64..frames {
+        let dry = mono[i] * dist_gain
+        air_lp = one_air * dry + air_coeff * air_lp
+        let ny = nb0 * air_lp + nzl1
+        nzl1 = nb1 * air_lp - na1 * ny + nzl2
+        nzl2 = nb2 * air_lp - na2 * ny
+        let sy = sb0 * ny + szl1
+        szl1 = sb1 * ny - sa1 * sy + szl2
+        szl2 = sb2 * ny - sa2 * sy
+
+        sp.delay_buf[wpos] = sy
+        let dl = ring_hermite_fast(sp.delay_buf.view_of(), wpos, d_int_l, t_l, n)
+        let dr = ring_hermite_fast(sp.delay_buf.view_of(), wpos, d_int_r, t_r, n)
+        wpos += 1
+        if wpos == n { wpos = 0 }
+
+        let el = bl0 * dl + bl1 * lx_prev - sh_a1 * ly_prev
+        lx_prev = dl
+        ly_prev = el
+        let er = br0 * dr + br1 * rx_prev - sh_a1 * ry_prev
+        rx_prev = dr
+        ry_prev = er
+
+        rack.sub_l[sub][i] += el
+        rack.sub_r[sub][i] += er
+        if has_rev {
+            rack.reverb_send_l[i] += el * rsend
+            rack.reverb_send_r[i] += er * rsend
+        }
+    }
+
+    sp.air_lp = air_lp
+    sp.pinna_notch.b0 = nb0
+    sp.pinna_notch.b1 = nb1
+    sp.pinna_notch.b2 = nb2
+    sp.pinna_notch.a1 = na1
+    sp.pinna_notch.a2 = na2
+    sp.pinna_notch.zl1 = nzl1
+    sp.pinna_notch.zl2 = nzl2
+    sp.pinna_shelf.b0 = sb0
+    sp.pinna_shelf.b1 = sb1
+    sp.pinna_shelf.b2 = sb2
+    sp.pinna_shelf.a1 = sa1
+    sp.pinna_shelf.a2 = sa2
+    sp.pinna_shelf.zl1 = szl1
+    sp.pinna_shelf.zl2 = szl2
+    sp.write_pos = wpos
+    sp.shadow_l = HeadShadowState { x_prev: lx_prev, y_prev: ly_prev }
+    sp.shadow_r = HeadShadowState { x_prev: rx_prev, y_prev: ry_prev }
+}
+
+priv fn voice_loop_bounds(v: VoiceState, total: u64) -> (u64, u64) {
+    if total == 0 { return (0, 0) }
+    let start = std.num.min(v.loop_start, total - 1)
+    let end = if v.loop_end == 0 || v.loop_end > total {
+        total
+    } else {
+        std.num.max(start + 1, v.loop_end)
+    }
+    (start, end)
+}
+
+priv fn voice_read_pcm_interp(
+    pcm: Pcm,
+    pos: f64,
+    win: VoiceReadWindow,
+) -> (f64, f64) {
+    let i0 = std.f64.floor(pos).to_u64()
+    if i0 >= win.total { return (0.0, 0.0) }
+    let mono = pcm.channels == 1
+    let l0 = if mono { pcm.samples[i0].to_f64() } else { pcm.samples[i0 * 2].to_f64() }
+    let r0 = if mono { l0 } else { pcm.samples[i0 * 2 + 1].to_f64() }
+    if win.unity_aligned { return (l0, r0) }
+    let frac = pos - i0.to_f64()
+    if frac <= 1e-9 { return (l0, r0) }
+    let i1 = if win.looping {
+        if i0 + 1 < win.loop_end { i0 + 1 } else { win.loop_start }
+    } else if i0 + 1 < win.total {
+        i0 + 1
+    } else {
+        i0
+    }
+    if i1 == i0 { return (l0, r0) }
+    let l1 = if mono { pcm.samples[i1].to_f64() } else { pcm.samples[i1 * 2].to_f64() }
+    let r1 = if mono { l1 } else { pcm.samples[i1 * 2 + 1].to_f64() }
+    (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+}
+
+priv fn voice_read_qoa_interp(
+    clip: QoaClip,
+    pos: f64,
+    win: VoiceReadWindow,
+    mut stream: QoaStream,
+) -> (f64, f64) fails { floki_core.FlokiError } {
+    let i0 = std.f64.floor(pos).to_u64()
+    if i0 >= win.total { return (0.0, 0.0) }
+    let (l0, r0) = qoa_sample_pair_at(mut stream, clip.bytes_view(), i0)?
+    if win.unity_aligned { return (l0, r0) }
+    let frac = pos - i0.to_f64()
+    if frac <= 1e-9 { return (l0, r0) }
+    let i1 = if win.looping {
+        if i0 + 1 < win.loop_end { i0 + 1 } else { win.loop_start }
+    } else if i0 + 1 < win.total {
+        i0 + 1
+    } else {
+        i0
+    }
+    if i1 == i0 { return (l0, r0) }
+    let (l1, r1) = qoa_sample_pair_at(mut stream, clip.bytes_view(), i1)?
+    (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+}
+
+/// Advance a virtualized voice's playhead silently without decoding or DSP cost.
+priv fn voice_advance_virtual(
+    mut v: VoiceState,
+    asset: AudioAsset,
+    frames: u64,
+    step_rate: f64,
+) {
+    let total = asset_frame_count(asset)
+    if total == 0 {
+        v.active = false
+        return
+    }
+    if v.stopping {
+        v.fade_gain -= v.fade_step * frames.to_f64()
+        if v.fade_gain <= 0.0 {
+            v.active = false
+            return
+        }
+    }
+    v.playhead += frames.to_f64() * step_rate
+    if v.looping {
+        let (l_start, l_end) = voice_loop_bounds(v, total)
+        let span = (l_end - l_start).to_f64()
+        if v.playhead >= l_end.to_f64() && span > 0.0 {
+            v.playhead = l_start.to_f64() + std.f64.rem_euclid(v.playhead - l_start.to_f64(), span)
+        }
+    } else if v.playhead >= total.to_f64() {
+        v.active = false
+    }
+}
+
+/// Render one physical voice directly into target sub-bus and reverb send buffers (zero alloc).
+/// Returns `true` if any sample was written to reverb send.
+priv fn voice_render_physical(
+    mut v: VoiceState,
+    asset: AudioAsset,
+    listener: ListenerKinematics,
+    cfg: MixerConfig,
+    frames: u64,
+    sub: u64,
+    mut hrtf_pool: Vec<HrtfSpatializer>,
+    mut qoa_pool: Vec<QoaStream>,
+    mut scratch_mono: [f64],
+    mut rack: BusRack,
+) -> bool fails { floki_core.FlokiError } {
+    let total = asset_frame_count(asset)
+    if total == 0 {
+        v.active = false
+        return false
+    }
+    let (l_start, l_end) = voice_loop_bounds(v, total)
+    let span = (l_end - l_start).to_f64()
+
+    let dx = v.pos.x - listener.pose.position.x
+    let dy = v.pos.y - listener.pose.position.y
+    let dz = v.pos.z - listener.pose.position.z
+    let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+
+    let dist_gain = match v.spatial_mode {
+        .NonSpatial => 1.0,
+        .StereoPan | .HrtfBinaural => distance_attenuation(dist, cfg.reference_distance_m, cfg.max_distance_m, cfg.rolloff_model),
+    }
+    let doppler = match v.spatial_mode {
+        .NonSpatial => 1.0,
+        .StereoPan | .HrtfBinaural => compute_doppler_ratio(v.pos, v.vel, listener, cfg.sound_speed_mps, cfg.max_doppler_shift),
+    }
+    let step_rate = v.effective_pitch * doppler
+    let win = VoiceReadWindow {
+        looping: v.looping,
+        loop_start: l_start,
+        loop_end: l_end,
+        total,
+        unity_aligned: std.f64.abs(step_rate - 1.0) <= 1e-9 &&
+            std.f64.abs(v.playhead - std.f64.floor(v.playhead)) <= 1e-9,
+    }
+    let occ_gain = 1.0 - 0.65 * v.occlusion
+    let has_occ = v.occlusion > 1e-6
+    let rsend = v.reverb_send * (1.0 - 0.5 * v.occlusion)
+    let has_rev = rsend > 1e-6
+
+    // Hoist StereoPan constants outside the sample loop.
+    let (sy, cy) = std.f64.sin_cos(listener.pose.yaw_rad)
+    let pan = std.f64.clamp((dx * cy + dz * sy) / std.f64.max(0.12, dist), -1.0, 1.0)
+    let pan_l = std.f64.sqrt(0.5 * (1.0 - pan))
+    let pan_r = std.f64.sqrt(0.5 * (1.0 + pan))
+    let air_fc = std.f64.clamp(
+        22000.0 * std.f64.exp(-dist * cfg.air_absorption_db_per_m * 0.25),
+        1500.0,
+        22000.0,
+    )
+    let air_coeff = std.f64.exp(-std.f64.TAU * air_fc / FS)
+    let one_air = 1.0 - air_coeff
+    let base_env = v.effective_gain * occ_gain
+    let total_f = total.to_f64()
+    let l_start_f = l_start.to_f64()
+    let l_end_f = l_end.to_f64()
+
+    let is_hrtf = v.spatial_mode == .HrtfBinaural
+    let is_stereo_pan = v.spatial_mode == .StereoPan
+    let rendered: u64 = 0
+
+    for i in 0u64..frames {
+        if v.looping {
+            if v.playhead >= l_end_f && span > 0.0 {
+                v.playhead = l_start_f + std.f64.rem_euclid(v.playhead - l_start_f, span)
+            }
+        } else if v.playhead >= total_f {
+            v.active = false
+            break
+        }
+
+        let env = base_env * v.fade_gain
+        if v.wake_fade_remaining > 0 {
+            env *= (64u32 - v.wake_fade_remaining).to_f64() * (1.0 / 64.0)
+            v.wake_fade_remaining -= 1
+        }
+        if v.stopping {
+            v.fade_gain -= v.fade_step
+            if v.fade_gain <= 0.0 {
+                v.fade_gain = 0.0
+                v.active = false
+                break
+            }
+        }
+
+        let (sl, sr) = match asset {
+            .Pcm(pcm) => voice_read_pcm_interp(pcm, v.playhead, win),
+            .Qoa(clip) => {
+                if v.qoa_slot is .Some(slot) {
+                    voice_read_qoa_interp(clip, v.playhead, win, mut qoa_pool[slot.to_u64()])?
+                } else {
+                    (0.0f64, 0.0f64)
+                }
+            },
+        }
+        v.playhead += step_rate
+
+        if is_stereo_pan {
+            let m = 0.5 * (sl + sr) * env
+            if has_occ {
+                m = biquad_step_mono_l(mut v.occlusion_filter, m)
+            }
+            v.air_lp = one_air * (m * dist_gain) + air_coeff * v.air_lp
+            let ol = v.air_lp * pan_l
+            let or = v.air_lp * pan_r
+            rack.sub_l[sub][i] += ol
+            rack.sub_r[sub][i] += or
+            if has_rev {
+                rack.reverb_send_l[i] += ol * rsend
+                rack.reverb_send_r[i] += or * rsend
+            }
+        } else if is_hrtf {
+            let m = 0.5 * (sl + sr) * env
+            if has_occ {
+                m = biquad_step_mono_l(mut v.occlusion_filter, m)
+            }
+            scratch_mono[i] = m
+        } else {
+            let ol = sl * env
+            let or = sr * env
+            if has_occ {
+                let (fl, fr) = biquad_step_stereo(mut v.occlusion_filter, ol, or)
+                ol = fl
+                or = fr
+            }
+            rack.sub_l[sub][i] += ol
+            rack.sub_r[sub][i] += or
+            if has_rev {
+                rack.reverb_send_l[i] += ol * rsend
+                rack.reverb_send_r[i] += or * rsend
+            }
+        }
+        rendered += 1
+    }
+
+    if rendered == 0 { return false }
+
+    if is_hrtf {
+        if v.hrtf_slot is .Some(slot) {
+            hrtf_accumulate_mono(
+                mut hrtf_pool[slot.to_u64()],
+                scratch_mono,
+                rendered,
+                listener.pose,
+                v.pos,
+                dist_gain,
+                rsend,
+                sub,
+                mut rack,
+            )?
+        } else {
+            let scale = dist_gain * INV_SQRT2
+            for i in 0u64..rendered {
+                let s = scratch_mono[i] * scale
+                rack.sub_l[sub][i] += s
+                rack.sub_r[sub][i] += s
+                if has_rev {
+                    rack.reverb_send_l[i] += s * rsend
+                    rack.reverb_send_r[i] += s * rsend
+                }
+            }
+        }
+    }
+    has_rev
+}

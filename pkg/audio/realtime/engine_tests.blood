@@ -1,0 +1,600 @@
+/// Comprehensive tests for the lock-free real-time 48 kHz polyphonic spatial audio engine:
+/// SPSC queue wrap/full/empty, 64+ voice polyphony & virtualization, QOA live voice streaming,
+/// seeded pitch/gain variance determinism, bus smoothing & ducking, physics occlusion LP,
+/// clamped Doppler, HRTF + FDN reverb presets, beat-synced music stems, and zero-alloc budget.
+namespace floki_audio
+
+priv fn rms_interleaved(buf: [f32], ch: u64, skip_frames: u64) -> f64 {
+    let frames = buf.len() / 2
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for i in skip_frames..frames {
+        let v = buf[i * 2 + ch].to_f64()
+        sum += v * v
+        count += 1
+    }
+    std.f64.sqrt(sum / std.num.max(1u64, count).to_f64())
+}
+
+priv fn count_zero_crossings(buf: [f32], ch: u64, start_frame: u64, end_frame: u64) -> u64 {
+    let crossings: u64 = 0
+    for i in (start_frame + 1)..end_frame {
+        let a = buf[(i - 1) * 2 + ch]
+        let b = buf[i * 2 + ch]
+        if (a <= 0.0 && b > 0.0) || (a >= 0.0 && b < 0.0) {
+            crossings += 1
+        }
+    }
+    crossings
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_spsc_cycle(mut q: AudioCommandQueue, count: u64) -> u64 {
+    let popped: u64 = 0
+    for i in 0u64..count {
+        let ok = q.try_push(.StopVoice { voice_id: i.to_u32(), fade_out_samples: 64 })
+        if !ok { break }
+        if q.try_pop() is .Some(_) {
+            popped += 1
+        }
+    }
+    popped
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_render_callback(
+    mut mixer: RealtimeAudioMixer,
+    mut queue: AudioCommandQueue,
+    mut out: [f32],
+) -> u64 fails { floki_core.FlokiError } {
+    let _ = queue.try_push(.SetEmitterPose {
+        voice_id: 2,
+        pos_x: 1.5,
+        pos_y: 1.2,
+        pos_z: -2.0,
+        vel_x: 0.5,
+        vel_y: 0.0,
+        vel_z: 0.0,
+    })
+    let _ = queue.try_push(.SetAcousticOcclusion {
+        voice_id: 2,
+        occlusion: 0.4,
+        transmission_lp_hz: 1800.0,
+        reverb_send: 0.25,
+    })
+    mixer.render_block_from(mut queue, mut out)?
+}
+
+test "SPSC AudioCommandQueue handles full, empty, FIFO order, u64 wraparound, and zero allocs" {
+    assert (try AudioCommandQueue.new(0)).is_err()
+    assert (try AudioCommandQueue.new(1)).is_err()
+    assert (try AudioCommandQueue.new(6)).is_err()
+
+    let q = AudioCommandQueue.new(4)?
+    assert q.capacity() == 4
+    assert q.is_empty()
+    assert q.try_pop().is_none()
+
+    for i in 0u32..4 {
+        assert q.try_push(.StopVoice { voice_id: i + 10, fade_out_samples: i })
+    }
+    assert q.is_full()
+    assert q.len() == 4
+    assert !q.try_push(.StopVoice { voice_id: 99, fade_out_samples: 0 })
+
+    // Pop 2, push 2 more (ring wraparound).
+    assert q.try_pop() == .Some(.StopVoice { voice_id: 10, fade_out_samples: 0 })
+    assert q.try_pop() == .Some(.StopVoice { voice_id: 11, fade_out_samples: 1 })
+    assert q.len() == 2
+    assert q.try_push(.StopVoice { voice_id: 14, fade_out_samples: 4 })
+    assert q.try_push(.StopVoice { voice_id: 15, fade_out_samples: 5 })
+    assert q.is_full()
+
+    let expected: [u32; 4] = [12, 13, 14, 15]
+    for id in expected {
+        let got = q.try_pop()
+        assert got is .Some(.StopVoice { voice_id, .. }) && voice_id == id
+    }
+    assert q.is_empty()
+
+    // Force counters near u64.MAX to verify wrapping arithmetic across 2^64 boundary.
+    let near_max = std.u64.MAX - 2
+    q.head.value.store(near_max, .Relaxed)
+    q.tail.value.store(near_max, .Relaxed)
+    for step in 0u32..8 {
+        assert q.try_push(.StopVoice { voice_id: step, fade_out_samples: 0 })
+        let item = q.try_pop()
+        assert item == .Some(.StopVoice { voice_id: step, fade_out_samples: 0 })
+    }
+    assert q.is_empty()
+
+    // Zero-allocation budget check on SPSC push/pop loop.
+    assert zero_alloc_spsc_cycle(mut q, 32) == 32
+}
+
+test "64+ voice polyphony virtualizes distant voices, keeps advancing playhead, and seamlessly resumes" {
+    let cfg = MixerConfig { max_active_voices: 64, max_virtual_voices: 128, max_block_frames: 512 }
+    let mixer = RealtimeAudioMixer.new(cfg)?
+    let tone = make_sine_mono(440.0, 0.25, 24000)
+    let qoa_clip = encode_qoa_pcm(tone)?
+    let pcm_id = mixer.register_pcm(tone)?
+    let qoa_id = mixer.register_qoa(move qoa_clip)?
+
+    // Spawn 64 high-priority close voices + 32 low-priority distant voices (including QOA voice 90).
+    for i in 0u32..64 {
+        assert mixer.try_enqueue(.PlayVoice {
+            voice_id: i + 1,
+            asset_id: pcm_id,
+            bus: .Sfx,
+            spatial_mode: .StereoPan,
+            priority: 200,
+            looping: true,
+            gain: 0.05,
+            pos_x: 1.0,
+            pos_y: 0.0,
+            pos_z: -1.0,
+        })
+    }
+    for i in 0u32..32 {
+        let vid = 65 + i
+        assert mixer.try_enqueue(.PlayVoice {
+            voice_id: vid,
+            asset_id: if vid == 90 { qoa_id } else { pcm_id },
+            bus: .Sfx,
+            spatial_mode: .StereoPan,
+            priority: 20,
+            looping: true,
+            gain: 0.25,
+            pos_x: 60.0,
+            pos_y: 0.0,
+            pos_z: 0.0,
+        })
+    }
+
+    let out = Vec.filled<f32>(512 * 2, 0.0)
+    let _ = mixer.render_block(mut out.items.slice_mut(0, out.len()))?
+    assert mixer.active_voices() == 64
+    assert mixer.virtual_voices() == 32
+
+    // Render 4 more blocks (total 2560 frames) while voice 90 is virtualized.
+    for _ in 0u64..4 {
+        let _ = mixer.render_block(mut out.items.slice_mut(0, out.len()))?
+    }
+    let snap_virt = mixer.voice_snapshot(90)
+    assert snap_virt is .Some(s) && s.virtualized && std.f64.abs(s.playhead - 2560.0) < 1.0
+
+    // Stop all 64 loud voices and move voice 90 close to listener: it must wake up seamlessly at >= 2560!
+    for i in 0u32..64 {
+        assert mixer.try_enqueue(.StopVoice { voice_id: i + 1, fade_out_samples: 0 })
+    }
+    assert mixer.try_enqueue(.SetEmitterPose { voice_id: 90, pos_x: 0.5, pos_y: 0.0, pos_z: -0.5 })
+    let _ = mixer.render_block(mut out.items.slice_mut(0, out.len()))?
+    let snap_awake = mixer.voice_snapshot(90)
+    assert snap_awake is .Some(s) && !s.virtualized && std.f64.abs(s.playhead - 3072.0) < 1.0
+    let rms_l = rms_interleaved(out.view_of(), 0, 64)
+    let rms_r = rms_interleaved(out.view_of(), 1, 64)
+    assert rms_l > 0.014 && rms_r > 0.035 && rms_r > rms_l
+
+    // Also prove 128-voice polyphony configuration and priority voice stealing when virtual pool fills.
+    let big = RealtimeAudioMixer.new(MixerConfig { max_active_voices: 128, max_virtual_voices: 136, max_block_frames: 256 })?
+    let big_id = big.register_pcm(make_sine_mono(440.0, 0.05, 4800))?
+    for i in 0u32..140 {
+        assert big.try_enqueue(.PlayVoice {
+            voice_id: i + 1,
+            asset_id: big_id,
+            bus: .Sfx,
+            spatial_mode: .NonSpatial,
+            priority: if i < 10 { 10u8 } else { 150u8 },
+            looping: true,
+            gain: 0.02,
+        })
+    }
+    let big_out = Vec.filled<f32>(256 * 2, 0.0)
+    let _ = big.render_block(mut big_out.items.slice_mut(0, big_out.len()))?
+    assert big.active_voices() == 128
+    assert big.virtual_voices() == 8
+    // Low-priority voice 1 must have been stolen when pool reached 136; high-priority voice 140 must live.
+    assert big.voice_snapshot(1).is_none()
+    assert big.voice_snapshot(140).is_some()
+}
+
+test "QOA live voice streaming honors sample-accurate loop points" {
+    let mixer = RealtimeAudioMixer.new(MixerConfig { max_active_voices: 16, max_virtual_voices: 32 })?
+    let tone = make_sine_mono(300.0, 0.5, 12000)
+    let clip = encode_qoa_pcm(tone)?
+    let qoa_id = mixer.register_qoa(move clip)?
+
+    assert mixer.try_enqueue(.PlayVoice {
+        voice_id: 1,
+        asset_id: qoa_id,
+        bus: .Sfx,
+        spatial_mode: .NonSpatial,
+        looping: true,
+        loop_start: 1000,
+        loop_end: 3000,
+        gain: 0.8,
+    })
+
+    let out = Vec.filled<f32>(4096 * 2, 0.0)
+    let _ = mixer.render_block(mut out.items.slice_mut(0, out.len()))?
+    // After 4096 samples with loop [1000, 3000) (length 2000): 4096 wraps to 1000 + (4096 - 1000) % 2000 = 2096.
+    let snap = mixer.voice_snapshot(1)
+    assert snap is .Some(s) && std.f64.abs(s.playhead - 2096.0) < 1e-6
+    assert rms_interleaved(out.view_of(), 0, 256) > 0.15
+    for s in out { assert std.f32.is_finite(s) }
+}
+
+test "seeded per-voice pitch and gain variance prevents repetition while replaying bit-exactly" {
+    let tone = make_sine_mono(440.0, 0.4, 4800)
+    let cfg = MixerConfig { max_active_voices: 16, max_virtual_voices: 32, seed: 0x1234_5678_9abc_def0 }
+    let m1 = RealtimeAudioMixer.new(cfg)?
+    let m2 = RealtimeAudioMixer.new(cfg)?
+    let id1 = m1.register_pcm(tone.clone())?
+    let id2 = m2.register_pcm(tone)?
+
+    for v in 1u32..=6 {
+        let cmd1 = AudioCommand.PlayVoice {
+            voice_id: v,
+            asset_id: id1,
+            bus: .Sfx,
+            spatial_mode: .NonSpatial,
+            gain: 0.2,
+            pitch: 1.0,
+            pitch_variance: 0.10,
+            gain_variance: 0.15,
+        }
+        let cmd2 = AudioCommand.PlayVoice {
+            voice_id: v,
+            asset_id: id2,
+            bus: .Sfx,
+            spatial_mode: .NonSpatial,
+            gain: 0.2,
+            pitch: 1.0,
+            pitch_variance: 0.10,
+            gain_variance: 0.15,
+        }
+        assert m1.try_enqueue(cmd1)
+        assert m2.try_enqueue(cmd2)
+    }
+
+    let out1 = Vec.filled<f32>(1024 * 2, 0.0)
+    let out2 = Vec.filled<f32>(1024 * 2, 0.0)
+    let _ = m1.render_block(mut out1.items.slice_mut(0, out1.len()))?
+    let _ = m2.render_block(mut out2.items.slice_mut(0, out2.len()))?
+
+    // Check voices received varied pitch and gain (no machine-gun uniformity).
+    let s1 = m1.voice_snapshot(1)
+    let s2 = m1.voice_snapshot(2)
+    assert s1 is .Some(a) && s2 is .Some(b) && a.effective_pitch != b.effective_pitch && a.effective_gain != b.effective_gain
+
+    // Identical seed + command stream must replay bit-exactly via BLAKE3.
+    let pcm1 = Pcm { channels: 2, samples: out1 }
+    let pcm2 = Pcm { channels: 2, samples: out2 }
+    assert pcm_blake3(pcm1)? == pcm_blake3(pcm2)?
+}
+
+test "bus gain smoothing, sidechain Voice-to-Music ducking, bus filter, and soft-knee limiter work cleanly" {
+    let cfg = MixerConfig {
+        max_active_voices: 16,
+        max_virtual_voices: 32,
+        ducking: SidechainDuckConfig {
+            enabled: true,
+            source_bus: .Voice,
+            target_bus: .Music,
+            threshold_db: -24.0,
+            duck_db: -12.0,
+            attack_ms: 5.0,
+            release_ms: 40.0,
+        },
+        limiter_ceiling_db: -1.0,
+        limiter_knee_db: 3.0,
+    }
+    let mixer = RealtimeAudioMixer.new(cfg)?
+    let music_id = mixer.register_pcm(make_sine_stereo(220.0, 0.4, 24000))?
+    let voice_id = mixer.register_pcm(make_sine_mono(1000.0, 0.6, 8000))?
+
+    // Play continuous music on Music bus (baseline RMS).
+    assert mixer.try_enqueue(.PlayVoice {
+        voice_id: 1,
+        asset_id: music_id,
+        bus: .Music,
+        spatial_mode: .NonSpatial,
+        looping: true,
+        gain: 1.0,
+    })
+    let base_buf = Vec.filled<f32>(2400 * 2, 0.0)
+    let _ = mixer.render_block(mut base_buf.items.slice_mut(0, base_buf.len()))?
+    let music_rms_open = rms_interleaved(base_buf.view_of(), 0, 400)
+
+    // Trigger Voice bus signal -> Music ducks smoothly while Voice bus is muted or measured via Bus gain.
+    // Keep Voice gain low only after detector? Detector reads post-gain Voice sub-bus, so mute Sfx/etc and measure duck_gain directly.
+    assert mixer.try_enqueue(.PlayVoice {
+        voice_id: 2,
+        asset_id: voice_id,
+        bus: .Voice,
+        spatial_mode: .NonSpatial,
+        gain: 0.8,
+    })
+    let duck_buf = Vec.filled<f32>(4800 * 2, 0.0)
+    let _ = mixer.render_block(mut duck_buf.items.slice_mut(0, duck_buf.len()))?
+    // After 100 ms of loud Voice signal, duck_gain should be near -12 dB (~0.251 linear).
+    assert mixer.rack.duck.duck_gain < 0.35
+
+    // Stop Voice and let Music recover smoothly over release window.
+    assert mixer.try_enqueue(.StopVoice { voice_id: 2, fade_out_samples: 0 })
+    let rec_buf = Vec.filled<f32>(14400 * 2, 0.0)
+    let _ = mixer.render_block(mut rec_buf.items.slice_mut(0, rec_buf.len()))?
+    assert mixer.rack.duck.duck_gain > 0.90
+    let music_rms_recovered = rms_interleaved(rec_buf.view_of(), 0, 12000)
+    assert std.f64.abs(music_rms_recovered - music_rms_open) < 0.03
+
+    // Bus gain smoothing (de-zippering): drop Master from 1.0 to 0.2 over 480 samples without step click.
+    assert mixer.try_enqueue(.SetBusGain { bus: .Master, gain: 0.2, ramp_samples: 480 })
+    let ramp_buf = Vec.filled<f32>(1024 * 2, 0.0)
+    let _ = mixer.render_block(mut ramp_buf.items.slice_mut(0, ramp_buf.len()))?
+    let max_step: f32 = 0.0
+    for i in 1u64..1024 {
+        let diff = std.f32.abs(ramp_buf[i * 2] - ramp_buf[(i - 1) * 2])
+        if diff > max_step { max_step = diff }
+    }
+    assert max_step < 0.05
+
+    // Bus filter LP check: 10 kHz tone on Sfx bus attenuated > 20 dB by 800 Hz LowPass filter.
+    let m_flt = RealtimeAudioMixer.new(MixerConfig { max_active_voices: 8, max_virtual_voices: 16 })?
+    let hi_id = m_flt.register_pcm(make_sine_mono(10000.0, 0.5, 4800))?
+    assert m_flt.try_enqueue(.PlayVoice { voice_id: 1, asset_id: hi_id, bus: .Sfx, spatial_mode: .NonSpatial, looping: true, gain: 0.8 })
+    let open_sfx = Vec.filled<f32>(2400 * 2, 0.0)
+    let _ = m_flt.render_block(mut open_sfx.items.slice_mut(0, open_sfx.len()))?
+    assert m_flt.try_enqueue(.SetBusFilter { bus: .Sfx, enabled: true, mode: .LowPass, freq_hz: 800.0, q: 0.70710678 })
+    let filt_sfx = Vec.filled<f32>(2400 * 2, 0.0)
+    let _ = m_flt.render_block(mut filt_sfx.items.slice_mut(0, filt_sfx.len()))?
+    let flt_atten_db = 20.0 * std.f64.log10(
+        rms_interleaved(open_sfx.view_of(), 0, 400) /
+        std.f64.max(rms_interleaved(filt_sfx.view_of(), 0, 800), 1e-12),
+    )
+    assert flt_atten_db > 25.0
+
+    // Soft-knee master limiter clamps hot Master boost strictly under -1 dBFS ceiling.
+    assert mixer.try_enqueue(.SetBusGain { bus: .Master, gain: 4.0, ramp_samples: 64 })
+    let hot_buf = Vec.filled<f32>(2048 * 2, 0.0)
+    let _ = mixer.render_block(mut hot_buf.items.slice_mut(0, hot_buf.len()))?
+    let ceiling = db_to_lin(-1.0) + 1e-5
+    for s in hot_buf {
+        assert std.f32.is_finite(s) && std.f64.abs(s.to_f64()) <= ceiling
+    }
+}
+
+test "physics occlusion low-pass attenuates high frequencies far more than low frequencies" {
+    let cfg = MixerConfig { max_active_voices: 16, max_virtual_voices: 32 }
+    let m_open = RealtimeAudioMixer.new(cfg)?
+    let m_occ = RealtimeAudioMixer.new(cfg)?
+    let hi_id_open = m_open.register_pcm(make_sine_mono(8000.0, 0.5, 4800))?
+    let hi_id_occ = m_occ.register_pcm(make_sine_mono(8000.0, 0.5, 4800))?
+    let lo_id_open = m_open.register_pcm(make_sine_mono(200.0, 0.5, 4800))?
+    let lo_id_occ = m_occ.register_pcm(make_sine_mono(200.0, 0.5, 4800))?
+
+    // Measure 8 kHz open vs fully occluded behind a 500 Hz wall.
+    assert m_open.try_enqueue(.PlayVoice { voice_id: 1, asset_id: hi_id_open, spatial_mode: .StereoPan, pos_z: -1.0 })
+    assert m_occ.try_enqueue(.PlayVoice { voice_id: 1, asset_id: hi_id_occ, spatial_mode: .StereoPan, pos_z: -1.0 })
+    assert m_occ.try_enqueue(.SetAcousticOcclusion { voice_id: 1, occlusion: 1.0, transmission_lp_hz: 500.0 })
+
+    let b_open_hi = Vec.filled<f32>(4800 * 2, 0.0)
+    let b_occ_hi = Vec.filled<f32>(4800 * 2, 0.0)
+    let _ = m_open.render_block(mut b_open_hi.items.slice_mut(0, b_open_hi.len()))?
+    let _ = m_occ.render_block(mut b_occ_hi.items.slice_mut(0, b_occ_hi.len()))?
+    let hi_atten_db = 20.0 * std.f64.log10(rms_interleaved(b_open_hi.view_of(), 0, 1200) /
+        std.f64.max(rms_interleaved(b_occ_hi.view_of(), 0, 1200), 1e-12))
+
+    // Measure 200 Hz open vs fully occluded behind the same 500 Hz wall.
+    assert m_open.try_enqueue(.StopVoice { voice_id: 1, fade_out_samples: 0 })
+    assert m_occ.try_enqueue(.StopVoice { voice_id: 1, fade_out_samples: 0 })
+    assert m_open.try_enqueue(.PlayVoice { voice_id: 2, asset_id: lo_id_open, spatial_mode: .StereoPan, pos_z: -1.0 })
+    assert m_occ.try_enqueue(.PlayVoice { voice_id: 2, asset_id: lo_id_occ, spatial_mode: .StereoPan, pos_z: -1.0 })
+    assert m_occ.try_enqueue(.SetAcousticOcclusion { voice_id: 2, occlusion: 1.0, transmission_lp_hz: 500.0 })
+
+    let b_open_lo = Vec.filled<f32>(4800 * 2, 0.0)
+    let b_occ_lo = Vec.filled<f32>(4800 * 2, 0.0)
+    let _ = m_open.render_block(mut b_open_lo.items.slice_mut(0, b_open_lo.len()))?
+    let _ = m_occ.render_block(mut b_occ_lo.items.slice_mut(0, b_occ_lo.len()))?
+    let lo_atten_db = 20.0 * std.f64.log10(rms_interleaved(b_open_lo.view_of(), 0, 1200) /
+        std.f64.max(rms_interleaved(b_occ_lo.view_of(), 0, 1200), 1e-12))
+
+    assert hi_atten_db > 35.0
+    assert hi_atten_db - lo_atten_db > 25.0
+}
+
+test "clamped Doppler shifts pitch up when approaching and down when receding" {
+    let tone = make_sine_mono(500.0, 0.4, 9600)
+    let m_approach = RealtimeAudioMixer.new(MixerConfig { max_active_voices: 8, max_virtual_voices: 16 })?
+    let m_recede = RealtimeAudioMixer.new(MixerConfig { max_active_voices: 8, max_virtual_voices: 16 })?
+    let id_a = m_approach.register_pcm(tone.clone())?
+    let id_r = m_recede.register_pcm(tone)?
+
+    assert m_approach.try_enqueue(.PlayVoice { voice_id: 1, asset_id: id_a, spatial_mode: .StereoPan, pos_x: 10.0 })
+    assert m_approach.try_enqueue(.SetEmitterPose { voice_id: 1, pos_x: 10.0, pos_y: 0.0, pos_z: 0.0, vel_x: -60.0 })
+    assert m_recede.try_enqueue(.PlayVoice { voice_id: 1, asset_id: id_r, spatial_mode: .StereoPan, pos_x: 10.0 })
+    assert m_recede.try_enqueue(.SetEmitterPose { voice_id: 1, pos_x: 10.0, pos_y: 0.0, pos_z: 0.0, vel_x: 60.0 })
+
+    let buf_a = Vec.filled<f32>(4800 * 2, 0.0)
+    let buf_r = Vec.filled<f32>(4800 * 2, 0.0)
+    let _ = m_approach.render_block(mut buf_a.items.slice_mut(0, buf_a.len()))?
+    let _ = m_recede.render_block(mut buf_r.items.slice_mut(0, buf_r.len()))?
+
+    let zc_a = count_zero_crossings(buf_a.view_of(), 1, 400, 4400)
+    let zc_r = count_zero_crossings(buf_r.view_of(), 1, 400, 4400)
+    assert zc_a > zc_r + 15
+}
+
+test "HRTF spatialization and all four shared FDN reverb presets stay finite and bounded" {
+    let presets: [ReverbPreset; 4] = [.SmallHallway, .WoodenRoom, .Cavern, .Outdoor]
+    for preset in presets {
+        let mixer = RealtimeAudioMixer.new(MixerConfig { max_active_voices: 16, max_virtual_voices: 32 })?
+        let tone = make_sine_mono(4000.0, 0.5, 4800)
+        let id = mixer.register_pcm(tone)?
+        assert mixer.try_enqueue(.SetReverbPreset { preset, wet_gain: 0.5 })
+        assert mixer.try_enqueue(.PlayVoice {
+            voice_id: 1,
+            asset_id: id,
+            bus: .Sfx,
+            spatial_mode: .HrtfBinaural,
+            gain: 0.8,
+            reverb_send: 0.6,
+            pos_x: 2.0,
+            pos_y: 0.0,
+            pos_z: 0.0,
+        })
+        let direct = Vec.filled<f32>(4800 * 2, 0.0)
+        let _ = mixer.render_block(mut direct.items.slice_mut(0, direct.len()))?
+        assert mixer.reverb_preset() == preset
+        // Source is at +X (right ear): right ear must be louder than left ear due to HRTF head shadow.
+        assert rms_interleaved(direct.view_of(), 1, 800) > rms_interleaved(direct.view_of(), 0, 800)
+
+        // Tail after voice finishes must contain finite, bounded FDN reverb energy.
+        let tail = Vec.filled<f32>(4800 * 2, 0.0)
+        let _ = mixer.render_block(mut tail.items.slice_mut(0, tail.len()))?
+        for s in tail {
+            assert std.f32.is_finite(s) && std.f32.abs(s) <= 1.0
+        }
+        assert rms_interleaved(tail.view_of(), 0, 400) > 1e-4
+    }
+}
+
+test "beat and bar synced multi-stem music plays QOA and PCM stems with quantized crossfades" {
+    let mixer = RealtimeAudioMixer.new(MixerConfig { max_active_voices: 16, max_virtual_voices: 32 })?
+    let calm_amb = mixer.register_qoa(encode_qoa_pcm(make_const_stereo(0.25, 0.25, 6000))?)?
+    let calm_ten = mixer.register_pcm(make_const_stereo(0.10, 0.10, 1024))?
+    let calm_chs = mixer.register_pcm(make_const_stereo(0.05, 0.05, 1024))?
+    let combat_amb = mixer.register_pcm(make_const_stereo(0.0, 0.0, 1024))?
+    let combat_ten = mixer.register_pcm(make_const_stereo(0.0, 0.0, 1024))?
+    let combat_clip = encode_qoa_pcm(make_const_stereo(0.70, 0.70, 6000))?
+    let combat_ref = QoaDecoder.decode_all_pcm(combat_clip.bytes_view())?
+    let combat_chs = mixer.register_qoa(move combat_clip)?
+    let stinger_id = mixer.register_pcm(make_const_stereo(0.15, 0.15, 256))?
+
+    let sections: [MusicSectionAssets; 2] = [
+        MusicSectionAssets { id: 1, ambient_asset: calm_amb, tension_asset: calm_ten, chase_asset: calm_chs },
+        MusicSectionAssets { id: 2, ambient_asset: combat_amb, tension_asset: combat_ten, chase_asset: combat_chs },
+    ]
+    // 120 BPM, 4/4 => 24,000 samples/beat, 96,000 samples/bar.
+    mixer.configure_music(MusicClockConfig { bpm: 120.0, beats_per_bar: 4, bars_per_phrase: 4 }, sections, 1, [1.0, 0.0, 0.0, 1.0])?
+    assert mixer.active_music_section() == .Some(1)
+
+    let block = Vec.filled<f32>(20000 * 2, 0.0)
+    let _ = mixer.render_block(mut block.items.slice_mut(0, block.len()))?
+    assert std.f32.abs(block[1000 * 2] - 0.25) < 0.01
+
+    // Trigger horizontal switch to section 2 on NextBar (exact sample 96,000) with zero-sample cut.
+    assert mixer.try_enqueue(.TriggerMusicSection {
+        section_id: 2,
+        grid: .NextBar,
+        curve: .EqualPower,
+        fade_samples: 0,
+        ambient: 0.0,
+        tension: 0.0,
+        chase: 1.0,
+        stinger: 1.0,
+    })
+
+    // Advance 70,000 samples (to 90,000): still section 1.
+    let mid = Vec.filled<f32>(70000 * 2, 0.0)
+    let _ = mixer.render_block(mut mid.items.slice_mut(0, mid.len()))?
+    assert mixer.active_music_section() == .Some(1)
+    assert mixer.last_music_transition_sample().is_none()
+
+    // Span 90,000..100,000: switch fires at exact sample 96,000 (offset 6,000).
+    let span = Vec.filled<f32>(10000 * 2, 0.0)
+    let _ = mixer.render_block(mut span.items.slice_mut(0, span.len()))?
+    assert mixer.active_music_section() == .Some(2)
+    assert mixer.last_music_transition_sample() == .Some(96000)
+    assert std.f32.abs(span[5999 * 2] - 0.25) < 0.01
+    // At sample 96,000 (96000 % 6000 == 0), output matches QOA decoded samples bit-for-bit and settles to 0.70.
+    assert std.f32.abs(span[6000 * 2] - combat_ref.samples[0]) < 1e-5
+    assert std.f32.abs(span[6002 * 2] - combat_ref.samples[4]) < 1e-5
+    assert std.f32.abs(span[6020 * 2] - 0.70) < 0.01
+
+    // Vertical layer weight crossfade + beat-quantized stinger at sample 120,000.
+    assert mixer.try_enqueue(.SetMusicLayerWeights {
+        ambient: 0.0,
+        tension: 0.0,
+        chase: 0.5,
+        stinger: 1.0,
+        fade_samples: 20000,
+        curve: .Linear,
+    })
+    assert mixer.try_enqueue(.TriggerMusicStinger { asset_id: stinger_id, grid: .NextBeat, gain: 1.0 })
+    let after = Vec.filled<f32>(20256 * 2, 0.0)
+    let _ = mixer.render_block(mut after.items.slice_mut(0, after.len()))?
+    // At offset 20,020 (sample 120,020): chase * 0.5 (0.35) + stinger (0.15) = 0.50.
+    assert std.f32.abs(after[20020 * 2] - 0.50) < 0.01
+}
+
+test "real-time audio 64-voice spatial render_block executes with strictly zero heap allocations" {
+    let cfg = MixerConfig { max_active_voices: 64, max_virtual_voices: 128, max_block_frames: 512 }
+    let mixer = RealtimeAudioMixer.new(cfg)?
+    let ext_queue = AudioCommandQueue.new(256)?
+
+    let pcm_tone = make_sine_mono(440.0, 0.25, 16000)
+    let qoa_clip = encode_qoa_pcm(make_sine_stereo(660.0, 0.25, 16000))?
+    let pcm_id = mixer.register_pcm(pcm_tone)?
+    let qoa_id = mixer.register_qoa(move qoa_clip)?
+    let music_id = mixer.register_qoa(encode_qoa_pcm(make_sine_stereo(220.0, 0.20, 16000))?)?
+
+    let sec = MusicSectionAssets {
+        id: 1,
+        ambient_asset: music_id,
+        tension_asset: qoa_id,
+        chase_asset: qoa_id,
+    }
+    mixer.configure_music(MusicClockConfig { bpm: 120.0 }, [sec], 1, [0.5, 0.2, 0.0, 1.0])?
+
+    // Spawn 64 active spatial voices (mixed PCM + streaming QOA, HRTF + StereoPan + Voice bus + Reverb)
+    // plus 16 virtualized voices to exercise the full production render hot path under zero-alloc budget.
+    for v in 1u32..=80 {
+        let is_qoa = v % 3 == 0
+        let mode = if v == 1 {
+            SpatialMode.NonSpatial
+        } else if v <= 16 {
+            SpatialMode.HrtfBinaural
+        } else {
+            SpatialMode.StereoPan
+        }
+        let bus = if v == 1 { MixerBus.Voice } else if v % 7 == 0 { MixerBus.Ambience } else { MixerBus.Sfx }
+        let angle = v.to_f32() * 0.35
+        let dist: f32 = if v <= 64 { 2.0 + (v % 8).to_f32() } else { 70.0 }
+        assert ext_queue.try_push(.PlayVoice {
+            voice_id: v,
+            asset_id: if is_qoa { qoa_id } else { pcm_id },
+            bus,
+            spatial_mode: mode,
+            priority: if v <= 64 { 180u8 } else { 10u8 },
+            looping: true,
+            gain: 0.05,
+            reverb_send: if v % 4 == 0 { 0.25 } else { 0.0 },
+            pos_x: dist * std.f32.cos(angle),
+            pos_y: 0.5,
+            pos_z: -dist * std.f32.sin(angle),
+        })
+    }
+    assert ext_queue.try_push(.SetBusFilter {
+        bus: .Sfx,
+        enabled: true,
+        mode: .LowPass,
+        freq_hz: 8000.0,
+        q: 0.707,
+    })
+    assert ext_queue.try_push(.SetReverbPreset { preset: .Cavern, wet_gain: 0.30 })
+
+    let out = Vec.filled<f32>(512 * 2, 0.0)
+    // Warm up initial block so all 64 physical voices + 16 virtual voices are active,
+    // then run the strictly zero-allocation 64-voice render callback budget check.
+    let _ = mixer.render_block_from(mut ext_queue, mut out.items.slice_mut(0, out.len()))?
+    assert mixer.active_voices() == 64
+    assert mixer.virtual_voices() == 16
+    let frames = zero_alloc_render_callback(mut mixer, mut ext_queue, mut out.items.slice_mut(0, out.len()))?
+    assert frames == 512
+    assert mixer.active_voices() == 64
+    assert rms_interleaved(out.view_of(), 0, 0) > 0.01
+    for s in out {
+        assert std.f32.is_finite(s)
+    }
+}
