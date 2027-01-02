@@ -7,12 +7,13 @@
 The linear `FilmGpuSession` requires `std.Unsafe` and the `FilmGpuHost` bundle in a local host. It reports `floki_gpu.GpuError`. External Git shows can use the [shared frame contract](../film_pass/README.md#render-one-independent-ink-frame) without raw device rights. The Windows driver stays local.
 
 - `FilmGpuSession.open(backend, width, height)` accepts `.D3D12Nvenc` on Windows x64 with even extents of at least 2. Other hosts or backends fail with `.Unavailable`. Invalid extents fail with `.Driver { code: -1 }`.
-- `FilmGpuSession.close(move session)` drains the device and releases every owned resource.
+- `FilmGpuSession.close(move session)` drains the device and releases every owned resource. `FilmGpuSession.close_checked(move session)` propagates idle-drain or device-loss errors (retaining in-flight COM objects on drain failure instead of freeing active GPU memory).
+- `FilmGpuSession.ray_query_supported(session)` and `FilmGpuSession.last_vis_error(session)` report hardware DXR 1.1 ray-query support and the last Pass 1 ray-query error code (`0` on success).
 - `submit_ink_scene(mut session, scene)` validates the scene extent, non-empty surface table, output surface extent and opcode range, then records opcodes `OP_RASTER_BATCH` (0) through `OP_CONTACT_AO` (10) in source order on one command list. The output stays resident in `surfs[0]`.
 - `readback_rgba(mut session, mut dst)` requires exactly `width * height * 4` bytes.
 - `render_ink_rgba(mut session, scene, mut dst)` submits and reads back one scene.
-- `build_visibility_3d(mut session, vis)` builds Pass 1 4x MSAA depth, thing ID, shadow/AO and coverage evidence. It refuses scenes with non-empty `vis.surfaces` (`-80`).
-- `build_covered_visibility_3d(mut session, vis, scene, probe)` compiles covered ink coverage, plans retained ink history and uploads the evidence packet.
+- `build_visibility_3d(mut session, vis)` and `build_visibility_3d_with_mode(mut session, vis, mode)` (`VisibilityMode.Auto`, `.StrictRayQuery`, `.FallbackCompute`) build Pass 1 4x MSAA depth, thing ID, shadow/AO and coverage evidence. Capable devices never silently fall back to SM 5.1 compute when DXR interface (`-88`) or ray-query pipeline (`-89`) setup fails; `.StrictRayQuery` also rejects unsupported hardware with `-87`. Scenes with non-empty `vis.surfaces` fail with `-80`.
+- `build_covered_visibility_3d(mut session, vis, scene, probe)` and `build_covered_visibility_3d_with_mode(mut session, vis, scene, mode, probe)` compile covered ink coverage, plan retained ink history and upload the evidence packet.
 - `clear_visibility_3d(mut session)` deactivates Pass 1 gating.
 - `readback_visibility_3d(mut session)` returns the 1x axial depth in metres and `thing_id` maps.
 - `readback_visibility_samples(mut session, x, y, width, height)` returns 4x MSAA depths, owners, witnesses, paint and ambiguity masks and per-path masks for the selected rectangle.
@@ -57,7 +58,7 @@ Direct3D 12 checks the resident header again after the copy fence. Metal keeps t
 The Windows x64 backend is a trimmed Direct3D 12 implementation in the package root:
 
 - `sys.blood`, `com.blood` and `abi.blood`: Win32 loader calls, `@indirect` COM vtable bindings, D3D12/DXGI/DXC/DXR ABI records and layout checks.
-- `context.blood`, `device.blood`: session context, partial-open unwind, resource creation, barrier batches, fence waits, retirement pooling, descriptor binding and RGBA8 readback.
+- `context.blood`, `fence.blood`, `device.blood`: session context, partial-open unwind, resource creation, barrier batches, bounded fence waits (`10,000 ms` timeout), `UINT64_MAX` device-removed guard in retired resource reclamation, drain-checked teardown, descriptor binding and RGBA8 readback.
 - `compile.blood`: D3DCompile SM 5.1 and DXC SM 6.0/6.5 compilation with `-O3 -WX`, DXC SDK discovery and per-session lazy pipeline creation.
 - `scene.blood`, `scene_exec.blood`: opcode recorder, buffer upload and single-slot scene execution.
 - `vis3d.blood`: BLAS/TLAS build, dispatch, fallback compute and visibility readbacks.
