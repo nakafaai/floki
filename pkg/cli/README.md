@@ -1283,6 +1283,8 @@ For example, the [cloth crossing audit](../deformable/crossings.blood) moved out
 
 The six legacy ceilings for `pkg/assets` (`ktx2`, `meshlet`, `pcg`), `pkg/scripting` (`compiler`, `vm`), and `pkg/vfx` (`particles`) have been retired after decomposing those modules under the regular 800-line limit.
 
+Similarly, `pkg/cinema` and `pkg/render` retired their folder ceilings (`pkg/cinema 30`, `pkg/render 136`) and oversized module ceilings (`framegraph.blood`, `visbuf.blood`) after separating study scenes into `studies/`, folding prefix clusters, and decomposing `framegraph/` and `visbuf/` under the regular limits.
+
 ## Review a Windows v1 frame plan
 
 The [reference port](dx_frame_reference.blood) (`floki dx-frame reference ...`) and the [candidate](dx_frame_candidate.blood) (`floki dx-frame ...`) both submit the pinned v1 records through the Pure Blood D3D12 renderer (`GpuSession` and `DxFrameRenderer` respectively). The historical C D3D12 adapter has been retired, and the workspace compiles zero C or Objective-C sources.
