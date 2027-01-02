@@ -121,13 +121,44 @@ BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --release --engin
   pkg/mobile_web/g6_export_proof_tests.blood
 ```
 
+## Interactive AAA Game Renderer (Wave G5) Live 5-Platform Benchmarks
+
+All measurements below come from live hardware and simulator runs on Floki's unified Pure Blood resident world stack (`FLKW` binary transport, `S3DC` one-time resident catalog, `S3DF` per-frame delta, canonical 25+7 `VisPixel`, and single shared [`GpuWorld`](../pkg/gpu/world/types.blood) shaders across D3D12, Metal 3.1, Vulkan 1.4, WebGPU, iOS Metal 3, and Android GLES 3.0). Each desktop run enables full GPU API validation (`FLOKI_DX12_DEBUG_LAYER=1` or `MTL_DEBUG_LAYER=1`) and verifies zero validation errors or warnings.
+
+| Platform & Host | Revision | API & Pipeline | Resolution | Live Measured Result | Residency & Memory Efficiency |
+| --- | --- | --- | --- | --- | --- |
+| **Windows x64** (`NVIDIA GeForce RTX 4070 Ti`, 12 GB, vendor `0x10DE`, device `0x2782`, FL `0xc000`) | [`aec0be7`](https://github.com/nakafaai/floki/commit/aec0be703a9838852d2f21141babe675c5b05f98) (`#419`) | Direct3D 12 (`DxShaderModel.Sm66Dxil`, [`DxWorldPresenter`](../pkg/gpu/dx/present/hardware_tests.blood), Flip-Model swapchain, zero D3D11) | `1920x1080` | `OpenPbr = 1.273 ms`, `RetroVhs = 1.537 ms`, `SootCel = 1.206 ms`, `OpenBeam = 1.209 ms`; flashlight shadow darkening `153 -> 117` (`-36` luma); `floki game view starter --readback` and `--probe-av` bit-identical RGBA SHA-256 across 3 ticks (`present=accepted`, `backend=wasapi`) | Static upload `13,232 B` on Frame 0, **`0 B`** on Frames 1 and 2; dynamic `1,536-1,664 B/frame`; placed-heap VRAM aliasing via `GetResourceAllocationInfo`: `59,584 KiB` vs `121,024 KiB` (**`50.77%` savings**) |
+| **macOS arm64** (`Apple M3 Pro`, 14 GPU cores, macOS 27.2.1) | [`1bb8e7e`](https://github.com/nakafaai/floki/commit/1bb8e7ee2a90cf029865dd3935bfab5b45e91fef) (`#418`) | Metal 3.1 hardware raster + single-encoder TBDR `MTLStorageModeMemoryless` + `@objc` `MacAppKitDriver` `NSWindow`/`CAMetalLayer` ([`device_tests.blood`](../pkg/gpu/apple/present/device_tests.blood)) | `320x180`, `640x360`, `1920x1080` | `20/20` passed (`MTL_DEBUG_LAYER=1` clean); `320x180` GPU `RetroVhs = 2.09 ms`, `OpenPbr = 1.18 ms`, `SootCel = 1.66 ms`; `1920x1080` standalone `22.51 / 24.26 / 25.01 ms`; `MacAppKitDriver.open_hidden` + `CAMetalLayer` (`backing_scale = 2.0`, `activation_steps = 6`); flashlight shadow `103.707 -> 84.098` | **`memoryless_dram_bytes = 0`** (`0 B` physical DRAM for `16.59 MB` raw `VisBuf`+`Depth` at 1080p, **`71.42%` TBDR DRAM savings**); **`0 B`** static upload on Frames 1 and 2 |
+| **Web WebGPU** (`Google Chrome 159`, Apple M3 Pro Metal backend, COOP/COEP + non-COOP JSPI) | [`9ee2264`](https://github.com/nakafaai/floki/commit/9ee22645e252a7cf9532d6a7c7b53332d508559d) (`#409`) | Unmodified stock `floki game web-bundle` (`web-itch.zip`, `289,878 B`: `game.wasm` WASI + [`world_renderer.blood`](../pkg/mobile_web/web/world_renderer.blood) WGSL) | `1280x720` | `0` JS exceptions, `0` console errors/warnings, `0` unhandled rejections, `0` WebGPU validation errors, `0` HTTP 404s; linearized AgX `min_luma = 2.86`, `mean_luma = 62.86`; LookBin diffs `18.42-30.90`; motion diff `56.69`; 48 kHz WebAudio active (`347,936` nonzero samples) | One-time `S3DC` (`641,895 B`) upload on load, **`0 B`** steady-state static upload; `S3DF = 2,460 B/frame` |
+| **iOS Metal 3** (`iPhone 17` Simulator, iOS 27.2, Xcode 27.3) | [`2911873`](https://github.com/nakafaai/floki/commit/2911873a17d656bd193f266d7184846f04667b95) (`#407`) | Pure Blood `libfloki_game.a` (6-export C-ABI) + Metal 3 + AVAudioEngine 48 kHz stereo | `1206x2622` (`@3x`) | Sustained interactive session (`Tick 3139 \| Metal 3 \| Rev 1 \| 48kHz:ON \| Nominal`), MikkTSpace normal mapping, volumetric spotlight shadow occlusion, zero crashes | `S3DC = 641,895 B` once (`Rev 1`), **`0 B`** steady-state static upload; `S3DF = 2,460 B/frame` |
+| **Android GLES 3.0** (`Pixel 9` Emulator, Android 16.0 API 36, NDK 28.2) | [`2911873`](https://github.com/nakafaai/floki/commit/2911873a17d656bd193f266d7184846f04667b95) (`#407`) | Pure Blood `libfloki_game.so` (16 KB `PT_LOAD` aligned, `zipalign -P 16`, APK v3) + GLES 3.0 + AAudio 48 kHz stereo | `1080x2424` | Visual and LookBin parity with iOS Metal 3, per-tile `GL_SCISSOR_TEST` shadow atlas isolation, zero crashes | `S3DC = 641,895 B` once (`Rev 1`), **`0 B`** steady-state static upload; `S3DF = 2,460 B/frame` |
+
+### Reproducing interactive renderer hardware checks
+
+```powershell
+# Windows x64 (NVIDIA RTX 4070 Ti, D3D12 SM 6.6 DXIL + Debug Layer)
+$env:FLOKI_DX12_DEBUG_LAYER = "1"
+$env:FLOKI_DX12_PRESENT_HARDWARE = "1"
+$env:BLOOD_NO_VERDICT_CACHE = "1"
+blood --frozen --read-only-store test --engine native --tag hardware --show-output `
+  pkg/gpu/dx/present/hardware_tests.blood `
+  pkg/gpu/desktop/canvas_tests.blood `
+  pkg/cli/game/presentation/parity_tests.blood
+```
+
+```sh
+# macOS arm64 (Apple Silicon, Metal 3.1 TBDR Memoryless + AppKit CAMetalLayer)
+MTL_DEBUG_LAYER=1 BLOOD_NO_VERDICT_CACHE=1 blood --frozen --read-only-store test --engine native --show-output \
+  pkg/gpu/apple/present pkg/gpu/world
+```
+
 ## Opt-in GPU benchmarks and ABBA protocol
 
 Floki publishes only directly measured hardware results. To benchmark GPU execution on an authorized host:
 
 1. **Offline work budgets:** Inspect deterministic shutter submission and primary ray budgets before opening a device with `./floki study <name> plan WIDTH SAMPLES`.
 2. **Single-frame GPU submission and readback:** Measure prepared `floki-npr` submission-to-readback latencies (excluding setup, simulation, verification, and PNG encoding) with `./floki bench builtin:calibration-studio --backend d3d12 --iterations 10` (or `--backend vulkan` / `--backend metal` with explicit `--enable-hardware`). Note that `floki bench` measures synchronous GPU execution plus a full-frame CPU readback stall, distinct from interactive swapchain presentation without per-frame readback.
-3. **Apple Silicon Metal 3 Visibility Buffer pipelines:** Compile all nine VisBuf compute pipeline states directly on `MTLDevice` with `blood --frozen --read-only-store test --engine native pkg/gpu/visbuf/apple_device_tests.blood`.
+3. **Apple Silicon Metal 3 Visibility Buffer and TBDR suites:** Run the live Metal 3.1 pipelines directly on `MTLDevice` with `MTL_DEBUG_LAYER=1 blood --frozen --read-only-store test --engine native pkg/gpu/visbuf/apple_device_tests.blood pkg/gpu/apple/present`.
 4. **Formal two-build regression comparisons:** Collect paired A-B-B-A legs on a genuinely idle host (`CPU <= 15%`, `GPU <= 10%`) and verify them with `floki abba plan`, `floki abba trace`, and `floki abba review` per [benchmark.md](benchmark.md).
 
 Earlier Blood `0.0.25` (`f0e66b1`) and Blood `0.0.26` (`21eeb94`, `92367b3`) reference snapshots are preserved in Git history; release or optimization claims require fresh Blood `0.0.30` measurements under [benchmark.md](benchmark.md).
