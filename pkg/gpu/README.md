@@ -157,6 +157,17 @@ with reuse against a half-disk integral. One retained sample still costs
 multiple proposals and visibility queries. Report MSE independently of
 frame time and compare initial RIS as well as the one-draw baselines.
 
+## Bind a blue-noise volume
+
+The [sampling prelude](sampling/blue_noise.blood) is opt-in. The host supplies the resource and frame index. The existing film programs keep their bindings and sequences.
+
+1. Generate a 128 by 128 by 64 [rank volume](../math/README.md#generate-a-spatiotemporal-rank-mask) in the caller. Use `.R8Unorm` for scalar bytes, `.R16Unorm` for little-endian words or `.Rg8Unorm` for two interleaved byte masks. The GPU package accepts these bytes without importing the generator.
+2. Construct `floki_gpu.sampling.BlueNoiseVolumeDesc.new(format, layout)?`. Choose `.Packed` for tight rows, `.D3D12` for 256-byte row pitches and 512-byte placed offsets, or `.Metal { alignment }` with the device's byte alignment. Metal accepts powers of two through 4096 here. Respect `offset_alignment()` and copy the result of `upload(packed)?` with `row_pitch()` and `slice_pitch()`. The returned buffer includes zero padding in `byte_length()`. For a structured view, bind that same buffer as little-endian 32-bit words with stride four.
+3. Append `descriptor.prelude(language, binding)` after standard imports. Select `.Hlsl` for Slang or HLSL, or `.Metal` for MSL with the Metal namespace in scope. Use `.Texture` for one read-only 3D UNORM texture, or `.Words` for a structured buffer. Declare the input at the caller's slot. Construct `FlokiSampling samples = { volume, frame_index };` in the entry point.
+4. Call `samples.floki_stbn_fetch(px, frame, dim)` for a rank in [0, 1) or `samples.floki_owen_sobol_sample(px, sample_idx, dim, seed)` for a digitally shifted [scrambled coordinate](sampling/sobol.blood). Use full-image pixel positions. X and Y wrap at 128 and time wraps at 64. RG uses adjacent dimensions as a pair. Higher pairs and scalar dimensions translate the tile. The first ten Sobol coordinates use distinct direction rows. Later dimensions reuse those rows with different scramble seeds. Keep frame and seed fixed across a sample prefix.
+
+Run `blood --frozen test pkg/gpu/sampling --engine native` for the [CPU checks](sampling/blue_noise_tests.blood). The reference reads bytes directly, recovers left-aligned integer ranks with `fetch_bits`, and compares `sample_bits` before the final 24-bit float conversion. These tests cover the generated source and ABI. Hardware dispatch requires a separate device check.
+
 ## Run a solver on Direct3D 12
 
 On Win64, pass a sealed DXIL [solver plan](solver/dispatch.blood) and a [`DxQueryRequest`](dx_query.blood) to [`solver_windows(request, plan)`](solver/direct3d/dispatch.blood). Select the reserved hardware adapter by index, set a buffer budget and a timeout from 1 to 60,000 milliseconds, and explicitly set `allow_hardware`. The default request refuses execution. The compute device must support Shader Model 6.6.
