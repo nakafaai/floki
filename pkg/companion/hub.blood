@@ -13,6 +13,7 @@ pub struct Hub {
     priv policy: AccessPolicy
     priv lease: ControlLease<floki_interop.FrameKey>
     priv actions: Vec<PlayInput> = []
+    priv delivered_held: Vec<PlayButton> = []
     priv frames: Vec<MediaFrame> = []
     priv streams: Map<u64, MediaCursor> = Map.new()
     priv viewers: Vec<Subscription> = []
@@ -93,7 +94,9 @@ pub fn Hub.revoke(mut hub: Hub, grant: str) fails { AccessError } {
     hub.review.views.retain { item => item.grant != grant }
 }
 
-pub fn Hub.publish(mut hub: Hub, move frame: MediaFrame) needs { std.sys.Fs } fails { AccessError } {
+pub fn Hub.publish(mut hub: Hub, move frame: MediaFrame, now_ns: Option<u64> = .None)
+    needs { std.sys.Fs } fails { AccessError } {
+    if now_ns is .Some(now) { poll_device_at(mut hub, now) }
     let key = frame.receipt.key
     if !device_admits_work(hub) || key.epoch.value <= hub.motion.epoch { fail .Scope }
     if hub.invalidated || key.project != hub.scope.project || key.session != hub.scope.session ||
@@ -113,7 +116,23 @@ pub fn Hub.publish(mut hub: Hub, move frame: MediaFrame) needs { std.sys.Fs } fa
     let metadata = "{\"receipt\":${std.json.encode(frame.receipt)},\"sha256\":${std.json.encode(frame.digest)}}"
     hub.frames.clear()
     hub.frames.push(move frame)
+    stamp_evidence_time(mut hub, now_ns)
     hub.state.emit_event("frame", metadata)
+}
+
+priv fn track_delivered_input(mut held: Vec<PlayButton>, actions: [PlayInput]) {
+    for input in actions {
+        match input {
+            .Button { button, down } => {
+                if down {
+                    if !held.contains(button) { held.push(button) }
+                } else {
+                    held.retain { item => item != button }
+                }
+            },
+            _ => {},
+        }
+    }
 }
 
 pub fn Hub.take_input(mut hub: Hub) -> Vec<PlayInput> {
@@ -121,12 +140,19 @@ pub fn Hub.take_input(mut hub: Hub) -> Vec<PlayInput> {
         hub.actions.clear()
         return []
     }
-    std.mem.replace(mut hub.actions, [])
+    let delivered = std.mem.replace(mut hub.actions, [])
+    track_delivered_input(mut hub.delivered_held, delivered.view_of())
+    delivered
 }
 
 pub fn Hub.take_reset(mut hub: Hub) -> Option<ControlReset> {
     if hub.lease.reset.is_some() { hub.actions.clear() }
-    hub.lease.take_reset()
+    let .Some(reset) = hub.lease.take_reset() else { return .None }
+    let delivered = std.mem.replace(mut hub.delivered_held, [])
+    for button in delivered {
+        if !reset.release.contains(button) { reset.release.push(button) }
+    }
+    .Some(move reset)
 }
 
 priv fn hub_authorize(mut hub: Hub, grant: str, proof: BrowserProof, right: AccessRight, epoch: Option<u64> = .None)
@@ -300,6 +326,22 @@ priv fn retained_evidence_age(hub: Hub, now_ns: u64) -> Option<floki_interop.Vie
     }
 }
 
+priv fn stamp_evidence_time(mut hub: Hub, now_ns: Option<u64>) {
+    if now_ns is .Some(now) {
+        hub.evidence_at_ns = .Some(now)
+        return
+    }
+    match hub.device {
+        .Some(lease) => {
+            let last = lease.last_ns()
+            if last > 0 { hub.evidence_at_ns = .Some(last) }
+        },
+        .None => {
+            hub.evidence_at_ns = .Some(std.perf.now_ns())
+        },
+    }
+}
+
 priv fn suspend_hub_work(mut hub: Hub, reason: ControlStop, hold_cause: str) {
     hub.lease.stop(reason)
     hub.actions.clear()
@@ -318,8 +360,9 @@ priv fn suspend_hub_work(mut hub: Hub, reason: ControlStop, hold_cause: str) {
 priv fn resume_review_after_device(mut hub: Hub) {
     if hub.review_stopped() || !hub.review.device_held { return }
     hub.review.device_held = false
-    if hub.review.interrupted_draw {
+    if hub.review.interrupted_draw || hub.review.pending_change {
         hub.review.interrupted_draw = false
+        hub.review.pending_change = false
         if hub.review.epoch == std.u64.MAX {
             hub.review.phase = "exhausted"
             hub.review.stopping = true
@@ -340,15 +383,36 @@ priv fn emit_device_event(mut hub: Hub, status: DeviceLeaseStatus) {
     hub.state.emit_event("device", std.json.encode(status))
 }
 
-priv fn poll_device(mut hub: Hub) needs { CompanionClock } {
+priv fn poll_device_at(mut hub: Hub, now: u64) {
     let .Some(lease) = hub.device.take() else { return }
-    let outcome = try lease.poll(CompanionClock.now_ns())
+    let outcome = try lease.poll(now)
+    if outcome is .Ok(false) {
+        hub.device = .Some(move lease)
+        return
+    }
+    let status = lease.status(now, hub.evidence_at_ns)
     hub.device = .Some(move lease)
     match outcome {
-        .Ok(true) => suspend_hub_work(mut hub, .Timeout, "device_expired"),
+        .Ok(true) => {
+            suspend_hub_work(mut hub, .Timeout, "device_expired")
+            emit_device_event(mut hub, status)
+        },
         .Ok(false) => {},
-        .Err(_) => suspend_hub_work(mut hub, .ClockRegression, "device_clock"),
+        .Err(_) => {
+            suspend_hub_work(mut hub, .ClockRegression, "device_clock")
+            emit_device_event(mut hub, status)
+        },
     }
+}
+
+priv fn poll_device(mut hub: Hub) needs { CompanionClock } {
+    poll_device_at(mut hub, CompanionClock.now_ns())
+}
+
+/// Poll shared adapter freshness on the companion clock and immediately
+/// suspend active motion, control, and still draws if preview expired.
+pub fn Hub.poll_device(mut hub: Hub) needs { CompanionClock } {
+    poll_device(mut hub)
 }
 
 /// Bind this hub to one shared GPU adapter in Idle phase. A newly bound hub
@@ -377,8 +441,9 @@ pub fn Hub.set_device_authority(mut hub: Hub, available: bool) needs { Companion
 
 pub fn Hub.admit_preview(mut hub: Hub, permit: DevicePermit, capacity: CapacitySnapshot)
     needs { CompanionClock } fails { DeviceLeaseError } {
-    let .Some(lease) = hub.device.take() else { fail .NotActive }
     let now = CompanionClock.now_ns()
+    poll_device_at(mut hub, now)
+    let .Some(lease) = hub.device.take() else { fail .NotActive }
     let result = try lease.admit_preview(permit, capacity, now)
     let status = lease.status(now, hub.evidence_at_ns)
     hub.device = .Some(move lease)
@@ -392,12 +457,13 @@ pub fn Hub.admit_preview(mut hub: Hub, permit: DevicePermit, capacity: CapacityS
 /// The producer must still drain GPU fences and call acknowledge_quiescence.
 pub fn Hub.request_exclusive(mut hub: Hub, permit: DevicePermit)
     needs { CompanionClock } fails { DeviceLeaseError } {
+    let now = CompanionClock.now_ns()
+    poll_device_at(mut hub, now)
     let existed = hub.device.is_some()
     let lease = match hub.device.take() {
         .Some(existing) => move existing,
         .None => DeviceLease.new(permit.adapter_id)?,
     }
-    let now = CompanionClock.now_ns()
     let result = try lease.request_exclusive(permit, now)
     let status = lease.status(now, hub.evidence_at_ns)
     if result.is_ok() || existed { hub.device = .Some(move lease) }
@@ -412,7 +478,8 @@ pub fn Hub.request_exclusive(mut hub: Hub, permit: DevicePermit)
 pub fn Hub.acknowledge_quiescence(mut hub: Hub, proof: QuiescenceProof)
     -> QuiescenceReceipt needs { CompanionClock } fails { DeviceLeaseError } {
     if hub.motion.last.is_some() || !hub.motion.queue.is_empty() ||
-        hub.lease.ticket.is_some() || hub.lease.reset.is_some() || !hub.actions.is_empty() {
+        hub.lease.ticket.is_some() || hub.lease.reset.is_some() ||
+        !hub.delivered_held.is_empty() || !hub.actions.is_empty() {
         fail .IncompleteDrain
     }
     let .Some(lease) = hub.device.take() else { fail .NotActive }
@@ -442,10 +509,23 @@ pub fn Hub.device_heartbeat(mut hub: Hub, adapter_id: str, job_id: str, generati
     needs { CompanionClock } fails { DeviceLeaseError } {
     let .Some(lease) = hub.device.take() else { fail .NotActive }
     let was_preview = lease.allows_preview()
-    let result = try lease.heartbeat(adapter_id, job_id, generation, CompanionClock.now_ns())
+    let now = CompanionClock.now_ns()
+    let result = try lease.heartbeat(adapter_id, job_id, generation, now)
     let revoked = was_preview && !lease.allows_preview()
+    let status = lease.status(now, hub.evidence_at_ns)
     hub.device = .Some(move lease)
-    if result.is_err() && revoked { suspend_hub_work(mut hub, .Timeout, "device_heartbeat") }
+    if result.is_err() {
+        if revoked {
+            let (reason, cause) = match result {
+                .Err(.ClockRegression) => (ControlStop.ClockRegression, "device_clock"),
+                _ => (ControlStop.Timeout, "device_heartbeat"),
+            }
+            suspend_hub_work(mut hub, reason, cause)
+            emit_device_event(mut hub, status)
+        } else {
+            poll_device_at(mut hub, now)
+        }
+    }
     result?
 }
 
