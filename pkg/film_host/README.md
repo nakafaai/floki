@@ -31,6 +31,9 @@ The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmE
 | [stage.blood](stage.blood) | Private media replay, closed-file comparison and staged movie inspection. |
 | [`movie.blood`](movie.blood) | Bounded MOV readback, file identity, replay comparison, SHA-256 pins and per-frame PCM checks. |
 | `deliver_verify.blood` | Offline `--verify --deliver DIR`: directory digests, manifest/ledger/receipt contract, delivery record, MOV container, stream metadata, video/audio and clock alignment checks. |
+| [resident/source.blood](resident/source.blood) | Warm `TakeSource`, typed `TakeFilm<Pose>`, `WarmTakeState`, fine-grained `DirtyMask`, and zero-allocation hot-path parameter patch and clock scrub helpers. |
+| [resident/session.blood](resident/session.blood) | `ResidentSession` monotonic revisions, atomic `--set K=V` transactions with rollback and `fix` hints, snapshot/restore undo stack, dirty-aware preview receipts and `--watch` content-addressed reload. |
+| [resident/protocol.blood](resident/protocol.blood) | `--serve` and `--watch` CLI entrypoints (`parse_serve_args`, `is_serve_invocation`, `run_serve`) and NDJSON / JSON-RPC incremental command stream protocol. |
 | `cli.blood` | Film binary argv parser, dispatch, JSON reports and exit codes 0 success, 1 findings or failure, 2 usage. |
 
 ## Lint before rendering
@@ -192,6 +195,22 @@ The [film CLI guide](../cli/README.md#scaffold-check-and-build-a-blood-film-proj
 ## Cache identity
 
 `floki_film` cache schema 2 pins `params_sha256` in `RenderSettings`, `CacheKey` and `CacheEntry` in addition to the film plan digest, shot, scope, backend, sample count and strata. Changing any `--set` value changes the parameter digest and therefore the shot and frame cache keys, so a parameter set cannot reuse a stale cached frame. `CacheEntry.validate_for` reports a changed plan as `cache.stale` and any other key change including `params_sha256` as `cache.mismatch`.
+
+## Resident preview server
+
+The [resident runtime](resident/source.blood) keeps an authored `TakeSource` and typed `TakeFilm<Pose>` warm in memory across interactive edits so camera, lighting, exposure, color grade and audio changes patch uniform blocks in place without rebuilding the world graph, BVH/BLAS or rig hierarchy.
+
+- `DirtyMask` separates `Camera`, `Lighting`, `Exposure`, `Grade`, `Pose`, `Geometry`, `Timeline` and `Audio` invalidations. Uniform edits (`camera.*`, `light.*`, `exposure.*`, `grade.*`, `audio.*` and `FilmParams` keys) keep `bvh_rebuilds == 0`, `rig_rebuilds == 0` and `world_reloads == 0`. Pose edits trigger a BVH refit only; structural geometry edits trigger a targeted BVH rebuild without reloading the world.
+- [ResidentSession](resident/session.blood) maintains a monotonic revision counter, a bounded snapshot/restore stack and atomic `--set K=V` batch validation. Any invalid key, syntax, range or `samples % strata` violation rolls back cleanly without incrementing revision and returns a deterministic JSON receipt with an actionable `fix` hint.
+- [protocol.blood](resident/protocol.blood) exposes `parse_serve_args`, `is_serve_invocation`, `serve_lines` and `run_serve` for `--serve` and `--watch` NDJSON and JSON-RPC 2.0 streams supporting `status`, `set`, `scrub`, `render_preview`, `snapshot`, `restore`, `reload` and `shutdown`.
+
+Run the CPU resident suite with:
+
+```text
+blood --frozen test pkg/film_host/resident --engine native
+```
+
+[resident_tests.blood](resident/resident_tests.blood) verifies zero-allocation hot-path patching and scrubbing (`@budget(max_heap_allocs: 0)`), 100 consecutive look edits with zero rebuilds and sub-millisecond median latency, atomic rollback with `fix` hints, deterministic cut-crossing scrubs on the 240 Hz / 48 kHz film clock, targeted `--watch` file digest reloads and end-to-end stdio protocol streams.
 
 ## Verification
 

@@ -79,7 +79,7 @@ The [HTTP reactor](connections.blood) admits up to 64 HTTP/1.1 connections. It r
 | `GET /v1/s/{session}/media` | [Wire v1](../interop/README.md#media-records-v1) Config, Still and End records. HTTP/1.1 uses chunked transfer. |
 | `GET /v1/s/{session}/motion` | One grant-bound HTTP/1.1 reader for timed H.264 and stereo PCM using the same FLVP v1 records. Only an embedded native producer can open a stream. |
 | `GET /v1/s/{session}/events` | SSE with a decimal `Last-Event-ID` or initial `?cursor=`. A gap emits `reset`. Describe the session again. |
-| `POST /v1/s/{session}/control` | Tagged `lease`, `present`, `input`, `release`, `seek`, `pin` and `ticket` operations. |
+| `POST /v1/s/{session}/control` | Tagged `lease`, `present`, `input`, `release`, `seek`, `pin`, `ticket`, and resident preview (`resident_set`, `resident_scrub`, `resident_status`, `resident_snapshot`, `resident_restore`) operations. |
 
 The optional [stream listeners](stream_ports.blood) each have two workers and separate deadlines. Blood 0.0.30's TLS HTTP/1.1 reactor returns 501 on Upgrade. Use the advertised control origin for WebSocket and the media origin for HTTP/2. Neither optional service binds unless requested.
 
@@ -119,6 +119,22 @@ For a validated world, [build the scene projection](companion.blood) and supply 
 With `--state`, the [pin ledger](pins.blood) writes `<state>.pins.json` atomically and reads it back before publishing a pin. A viewport pin requires an acknowledged frame and records its displayed exposure, full-image crop, digest, camera, author and source tick. A pin without a framed exposure cannot prove a displayed exposure. The bounded [viewport index](viewport_index.blood) stores validated reference metadata in `<state>.viewport.json`. It keeps up to 128 evidence and replay records. Neither a reference nor a successful request establishes visual approval.
 
 [InputWatch](hot_reload.blood) watches the source directory through the native Blood watch backend. Overflow, invalidated handles and read failures force a rescan. The fallback uses a scheduled content check. The first watch scan must match the bytes loaded by the CLI. A detected change stops control, blocks writes and emits `invalidated` once. The existing producer remains intact until a replacement is validated. The watcher does not load arbitrary code.
+
+## Resident film viewport bridge
+
+[ResidentViewportBridge](resident/bridge.blood) and its [parameter blocks](resident/params.blood) wire warm resident preview state directly into a Live Companion `Hub` without expanding `server.blood` or adding a cross-package dependency on `floki_film_host`:
+
+- Call `Hub.attach_resident` to bind warm camera, lighting, exposure, color grade, pose and cache telemetry (`bvh_rebuilds`, `rig_rebuilds`, `world_reloads`) to the live session alongside optional BLAKE3 watched paths.
+- Authorized `Reviewer` requests on `POST /v1/s/{session}/control` (`resident_set`, `resident_scrub`, `resident_snapshot`, `resident_restore`, `seek`) and read-only `resident_status` requests synchronize the warm state, update `CompanionState`, and publish incremental `resident_patch`, `resident_scrub`, `resident_restore`, `resident_reload` and `resident_frame` SSE envelopes on `GET /v1/s/{session}/events`.
+- Invalid `--set K=V` batches roll back atomically without advancing revision or epoch and return a structured JSON receipt with a `fix` hint. Read-only sessions and `Viewer` grants stay rejected on all mutating operations.
+- `Hub.accept_resident_frame` enforces strict revision and epoch synchronization so late frames from superseded edits or scrubs are dropped cleanly (`stale_dropped: true`) before reaching viewers.
+- When a `DeviceLease` is bound on the `Hub`, mutating resident controls (`resident_set`, `resident_scrub`, `resident_snapshot`, `resident_restore`), `Hub.accept_resident_frame` and `Hub.poll_resident_watch` poll `CompanionClock` freshness and require preview admission, suspension retires the resident frame epoch without discarding warm state and defers watched-file reloads until re-admission, and read-only `resident_status` stays readable.
+
+Run the resident Companion bridge unit and loopback HTTP/SSE tests ([resident/bridge_tests.blood](resident/bridge_tests.blood) and [resident_loopback_tests.blood](resident_loopback_tests.blood)) with:
+
+```sh
+blood --frozen test pkg/companion/resident pkg/companion/resident_loopback_tests.blood --engine native
+```
 
 ## Verification
 
