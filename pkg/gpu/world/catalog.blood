@@ -1,0 +1,477 @@
+/// Resident `GpuWorldState` catalog ingestion and per-frame preparation enforcing
+/// the Hot-Path Pruning Law (`static_bytes_uploaded == 0` when
+/// `catalog_rev == resident_rev`), deterministic per-`LookBin` draw sorting, and
+/// 8-slot Unified Shadow Atlas caster packing (Directional CSM + Spot + Point).
+namespace floki_gpu
+
+priv fn empty_look_bin_spans() -> [GpuLookBinSpan; 5] {
+    [
+        GpuLookBinSpan { look_bin: VISBUF_BIN_OPEN_PBR },
+        GpuLookBinSpan { look_bin: VISBUF_BIN_RETRO_VHS },
+        GpuLookBinSpan { look_bin: VISBUF_BIN_SOOT_CEL },
+        GpuLookBinSpan { look_bin: VISBUF_BIN_HAIR },
+        GpuLookBinSpan { look_bin: VISBUF_BIN_WATER },
+    ]
+}
+
+pub fn GpuWorldState.new(limits: GpuWorldLimits = GpuWorldLimits {}) -> GpuWorldState {
+    GpuWorldState {
+        resident_rev: 0u64,
+        last_frame_index: 0u64,
+        limits,
+        meshes: Map.new<u32, GpuResidentMesh>(),
+        textures: Map.new<u32, GpuResidentTexture>(),
+        materials: Map.new<u32, GpuMaterialCore>(),
+        material_exts: Map.new<u32, GpuMaterialExt>(),
+        sorted_draws: [],
+        look_bin_spans: empty_look_bin_spans(),
+        shadow_slots: [],
+        active_lights: 0u32,
+        last_stats: GpuUploadStats {},
+    }
+}
+
+priv fn finite_f32_3(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2])
+}
+
+priv fn finite_f32_4(v: [f32; 4]) -> bool {
+    std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) &&
+        std.f32.is_finite(v[2]) && std.f32.is_finite(v[3])
+}
+
+priv fn validate_mesh_asset(mesh: GpuMeshAsset) -> (GpuResidentMesh, u64) fails { floki_core.FlokiError } {
+    if mesh.vertices.is_empty() || mesh.indices.len() < 3u64 || (mesh.indices.len() % 3u64) != 0u64 {
+        fail .Invalid { field: "gpu_world.mesh.geometry" }
+    }
+    if !finite_f32_3(mesh.bounds_min) || !finite_f32_3(mesh.bounds_max) ||
+        mesh.bounds_min[0] > mesh.bounds_max[0] ||
+        mesh.bounds_min[1] > mesh.bounds_max[1] ||
+        mesh.bounds_min[2] > mesh.bounds_max[2] {
+        fail .Invalid { field: "gpu_world.mesh.bounds" }
+    }
+    let vert_count = mesh.vertices.len()
+    for v in mesh.vertices {
+        if !finite_f32_3(v.pos) || !finite_f32_3(v.normal) || !finite_f32_4(v.tangent) ||
+            !std.f32.is_finite(v.uv0[0]) || !std.f32.is_finite(v.uv0[1]) {
+            fail .Invalid { field: "gpu_world.mesh.vertex" }
+        }
+    }
+    for idx in mesh.indices {
+        if idx.to_u64() >= vert_count {
+            fail .Invalid { field: "gpu_world.mesh.index_range" }
+        }
+    }
+    let tri_count = mesh.indices.len() / 3u64
+    let required_meshlets = ((tri_count - 1u64) / 128u64) + 1u64
+    let meshlet_count = if mesh.meshlet_count == 0u32 { required_meshlets } else { mesh.meshlet_count.to_u64() }
+    if meshlet_count < required_meshlets || meshlet_count > VISBUF_MAX_MESHLETS.to_u64() {
+        fail .Invalid { field: "gpu_world.mesh.meshlet_count" }
+    }
+    let bytes = vert_count * GPU_VERTEX_BYTES + mesh.indices.len() * 4u64
+    let meta = GpuResidentMesh {
+        mesh_id: mesh.mesh_id,
+        vertex_count: vert_count.to_u32(),
+        index_count: mesh.indices.len().to_u32(),
+        meshlet_count: meshlet_count.to_u32(),
+        skinned: mesh.skinned,
+    }
+    (meta, bytes)
+}
+
+priv fn validate_texture_asset(tex: GpuTextureAsset) -> (GpuResidentTexture, u64) fails { floki_core.FlokiError } {
+    if tex.width == 0u32 || tex.height == 0u32 || tex.mip_levels == 0u32 || tex.pixels.is_empty() {
+        fail .Invalid { field: "gpu_world.texture.extent" }
+    }
+    if tex.pixels.len() > std.u32.MAX.to_u64() {
+        fail .OutOfRange
+    }
+    let meta = GpuResidentTexture {
+        texture_id: tex.texture_id,
+        width: tex.width,
+        height: tex.height,
+        mip_levels: tex.mip_levels,
+        format_code: tex.format.code(),
+        byte_size: tex.pixels.len().to_u32(),
+    }
+    (meta, tex.pixels.len())
+}
+
+priv fn check_tex_ref(tex_id: u32, textures: Set<u32>) -> () fails { floki_core.FlokiError } {
+    if tex_id == GPU_TEX_NONE { return }
+    if !textures.contains(tex_id) {
+        fail .Invalid { field: "gpu_world.material.texture_ref" }
+    }
+}
+
+/// Apply a static catalog delta atomically. Enforces the Hot-Path Pruning Law:
+/// when `delta.catalog_rev == state.resident_rev`, returns immediately with
+/// `static_bytes_uploaded == 0` and zero validation or re-upload work.
+pub fn GpuWorldState.apply_catalog(
+    mut state: GpuWorldState,
+    delta: GpuWorldCatalogDelta,
+) -> GpuUploadStats fails { floki_core.FlokiError } {
+    if delta.catalog_rev == state.resident_rev {
+        let stats = GpuUploadStats {
+            catalog_rev: state.resident_rev,
+            frame_index: state.last_frame_index,
+            static_bytes_uploaded: 0u64,
+            dynamic_bytes_uploaded: 0u64,
+        }
+        state.last_stats = stats
+        return stats
+    }
+    if delta.catalog_rev < state.resident_rev {
+        fail .Invalid { field: "gpu_world.catalog_rev_regression" }
+    }
+
+    let static_bytes: u64 = 0u64
+    let next_meshes = Vec.with_capacity<GpuResidentMesh>(delta.upserted_meshes.len())
+    for mesh in delta.upserted_meshes {
+        let (meta, bytes) = validate_mesh_asset(mesh)?
+        next_meshes.push(meta)
+        static_bytes += bytes
+    }
+
+    let next_textures = Vec.with_capacity<GpuResidentTexture>(delta.upserted_textures.len())
+    for tex in delta.upserted_textures {
+        let (meta, bytes) = validate_texture_asset(tex)?
+        next_textures.push(meta)
+        static_bytes += bytes
+    }
+
+    // Build post-delta texture handle set for atomic material texture validation.
+    let valid_tex_ids = Set.new<u32>()
+    for tid in state.textures.keys_view() { let _ = valid_tex_ids.insert(tid) }
+    for tid in delta.removed_texture_ids { let _ = valid_tex_ids.remove(tid) }
+    for meta in next_textures { let _ = valid_tex_ids.insert(meta.texture_id) }
+
+    for upload in delta.upserted_materials {
+        let _ = GpuLookBin.from_code(upload.core.look_bin())?
+        if !finite_f32_4(upload.core.base_color_opacity) || !std.f32.is_finite(upload.core.style_param) {
+            fail .Invalid { field: "gpu_world.material.scalar" }
+        }
+        check_tex_ref(upload.core.tex_base, valid_tex_ids)?
+        check_tex_ref(upload.core.tex_normal, valid_tex_ids)?
+        check_tex_ref(upload.core.tex_orm, valid_tex_ids)?
+        check_tex_ref(upload.core.tex_emissive, valid_tex_ids)?
+        static_bytes += GPU_MATERIAL_CORE_BYTES
+        if upload.ext is .Some(ext) {
+            check_tex_ref(ext.tex_clearcoat_normal, valid_tex_ids)?
+            check_tex_ref(ext.tex_sheen, valid_tex_ids)?
+            check_tex_ref(ext.tex_subsurface, valid_tex_ids)?
+            check_tex_ref(ext.tex_extra, valid_tex_ids)?
+            static_bytes += GPU_MATERIAL_EXT_BYTES
+        }
+    }
+
+    // Check post-delta resident capacity limits before mutating state.
+    let mesh_ids = Set.new<u32>()
+    for mid in state.meshes.keys_view() { let _ = mesh_ids.insert(mid) }
+    for mid in delta.removed_mesh_ids { let _ = mesh_ids.remove(mid) }
+    for meta in next_meshes { let _ = mesh_ids.insert(meta.mesh_id) }
+    if mesh_ids.len() > GPU_WORLD_MAX_MESHES.to_u64() { fail .OutOfRange }
+    if valid_tex_ids.len() > GPU_WORLD_MAX_TEXTURES.to_u64() { fail .OutOfRange }
+
+    let mat_ids = Set.new<u32>()
+    for id in state.materials.keys_view() { let _ = mat_ids.insert(id) }
+    for id in delta.removed_material_ids { let _ = mat_ids.remove(id) }
+    for upload in delta.upserted_materials { let _ = mat_ids.insert(upload.material_id) }
+    if mat_ids.len() > GPU_WORLD_MAX_MATERIALS.to_u64() { fail .OutOfRange }
+
+    // Commit validated catalog mutations.
+    for mid in delta.removed_mesh_ids { let _ = state.meshes.remove(mid) }
+    for meta in next_meshes { state.meshes.insert(meta.mesh_id, meta) }
+
+    for tid in delta.removed_texture_ids { let _ = state.textures.remove(tid) }
+    for meta in next_textures { state.textures.insert(meta.texture_id, meta) }
+
+    for id in delta.removed_material_ids {
+        let _ = state.materials.remove(id)
+        let _ = state.material_exts.remove(id)
+    }
+    for upload in delta.upserted_materials {
+        let core = upload.core
+        if upload.ext is .Some(ext) {
+            core.flags = core.flags | GPU_MAT_FLAG_HAS_EXT
+            core.ext_idx = upload.material_id
+            state.material_exts.insert(upload.material_id, ext)
+        } else {
+            let _ = state.material_exts.remove(upload.material_id)
+        }
+        state.materials.insert(upload.material_id, core)
+    }
+
+    state.resident_rev = delta.catalog_rev
+    let stats = GpuUploadStats {
+        catalog_rev: state.resident_rev,
+        frame_index: state.last_frame_index,
+        static_bytes_uploaded: static_bytes,
+        dynamic_bytes_uploaded: 0u64,
+    }
+    state.last_stats = stats
+    stats
+}
+
+priv fn compare_sorted_draw(a: GpuSortedDraw, b: GpuSortedDraw) -> Ordering {
+    if a.look_bin != b.look_bin {
+        return if a.look_bin < b.look_bin { .Less } else { .Greater }
+    }
+    if a.material_id != b.material_id {
+        return if a.material_id < b.material_id { .Less } else { .Greater }
+    }
+    if a.mesh_id != b.mesh_id {
+        return if a.mesh_id < b.mesh_id { .Less } else { .Greater }
+    }
+    if a.instance_id != b.instance_id {
+        return if a.instance_id < b.instance_id { .Less } else { .Greater }
+    }
+    .Equal
+}
+
+priv fn normalize_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+    if len2 < 1e-12 || !std.f32.is_finite(len2) { return fallback }
+    let inv = 1.0 / std.f32.sqrt(len2)
+    [v[0] * inv, v[1] * inv, v[2] * inv]
+}
+
+priv fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn build_light_view_proj(
+    eye: [f32; 3],
+    dir: [f32; 3],
+    ortho_extent: f32,
+    range: f32,
+    perspective: bool,
+    outer_cos: f32,
+) -> [f32; 16] {
+    let fwd = normalize_or(dir, [0.0, -1.0, 0.0])
+    let up_hint: [f32; 3] = if std.f32.abs(fwd[1]) < 0.95 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }
+    let right = normalize_or(cross3(fwd, up_hint), [1.0, 0.0, 0.0])
+    let up = cross3(right, fwd)
+    let near = 0.05
+    let far = std.f32.max(range, near + 1.0)
+    if !perspective {
+        let inv_e = 1.0 / std.f32.max(ortho_extent, 0.5)
+        let inv_d = 1.0 / (far - near)
+        return [
+            right[0] * inv_e, up[0] * inv_e, -fwd[0] * inv_d, 0.0,
+            right[1] * inv_e, up[1] * inv_e, -fwd[1] * inv_d, 0.0,
+            right[2] * inv_e, up[2] * inv_e, -fwd[2] * inv_d, 0.0,
+            -dot3(right, eye) * inv_e, -dot3(up, eye) * inv_e, (dot3(fwd, eye) + far) * inv_d, 1.0,
+        ]
+    }
+    let cos_clamped = std.f32.clamp(outer_cos, 0.05, 0.995)
+    let sin_half = std.f32.sqrt(std.f32.max(1.0 - cos_clamped * cos_clamped, 1e-4))
+    let focal = cos_clamped / sin_half
+    // Reverse-Z perspective projection (near -> 1.0, far -> 0.0).
+    let rz_a = near / (far - near)
+    let rz_b = (far * near) / (far - near)
+    let tx = -dot3(right, eye)
+    let ty = -dot3(up, eye)
+    let tz = -dot3(fwd, eye)
+    [
+        right[0] * focal, up[0] * focal, fwd[0] * (-rz_a), fwd[0],
+        right[1] * focal, up[1] * focal, fwd[1] * (-rz_a), fwd[1],
+        right[2] * focal, up[2] * focal, fwd[2] * (-rz_a), fwd[2],
+        tx * focal, ty * focal, tz * (-rz_a) + rz_b, tz,
+    ]
+}
+
+priv fn pack_shadow_casters(
+    lights: [GpuLight],
+    camera_pos: [f32; 3],
+    max_casters: u32,
+    mut slots: Vec<GpuShadowSlot>,
+) {
+    slots.clear()
+    let cap = std.num.min(max_casters, GPU_WORLD_MAX_SHADOW_CASTERS)
+    if cap == 0u32 { return }
+
+    // 1. Directional CSM cascades (up to 4 cascades for primary shadow-casting sun).
+    let csm_splits: [f32; 4] = [12.0, 36.0, 96.0, 240.0]
+    for li in 0u64..lights.len() {
+        let light = lights[li]
+        if !light.cast_shadows || light.kind != .Directional { continue }
+        for ci in 0u32..4u32 {
+            if slots.len().to_u32() >= cap { break }
+            let slot_idx = slots.len().to_u32()
+            let tile = gpu_shadow_atlas_tile(slot_idx)
+            let split = csm_splits[ci.to_u64()]
+            let dir = normalize_or(light.direction, [0.35, -0.82, -0.45])
+            let eye = [
+                camera_pos[0] - dir[0] * split,
+                camera_pos[1] - dir[1] * split,
+                camera_pos[2] - dir[2] * split,
+            ]
+            slots.push(GpuShadowSlot {
+                light_index: li.to_u32(),
+                light_kind: .Directional,
+                cascade_index: ci,
+                atlas_tile_x: tile[0],
+                atlas_tile_y: tile[1],
+                atlas_tile_size: tile[2],
+                normal_bias: light.shadow_normal_bias,
+                depth_bias: light.shadow_bias,
+                cascade_split: split,
+                light_view_proj: build_light_view_proj(eye, dir, split, split * 2.5, false, 0.8),
+            })
+        }
+        break
+    }
+
+    // 2. Spot lights (flashlights) in priority order of intensity descending.
+    let spot_indices = Vec.new<u64>()
+    for li in 0u64..lights.len() {
+        if lights[li].cast_shadows && lights[li].kind == .Spot { spot_indices.push(li) }
+    }
+    spot_indices.sort_by { a, b =>
+        let ia = lights[a].intensity
+        let ib = lights[b].intensity
+        if ia > ib { .Less } else if ia < ib { .Greater } else if a < b { .Less } else { .Greater }
+    }
+    for li in spot_indices {
+        if slots.len().to_u32() >= cap { break }
+        let light = lights[li]
+        let slot_idx = slots.len().to_u32()
+        let tile = gpu_shadow_atlas_tile(slot_idx)
+        slots.push(GpuShadowSlot {
+            light_index: li.to_u32(),
+            light_kind: .Spot,
+            cascade_index: 0u32,
+            atlas_tile_x: tile[0],
+            atlas_tile_y: tile[1],
+            atlas_tile_size: tile[2],
+            normal_bias: light.shadow_normal_bias,
+            depth_bias: light.shadow_bias,
+            cascade_split: light.range,
+            light_view_proj: build_light_view_proj(
+                light.position, light.direction, 1.0, light.range, true, light.outer_cos,
+            ),
+        })
+    }
+
+    // 3. Remaining slots go to shadow-casting point lights.
+    for li in 0u64..lights.len() {
+        if slots.len().to_u32() >= cap { break }
+        let light = lights[li]
+        if !light.cast_shadows || light.kind != .Point { continue }
+        let slot_idx = slots.len().to_u32()
+        let tile = gpu_shadow_atlas_tile(slot_idx)
+        slots.push(GpuShadowSlot {
+            light_index: li.to_u32(),
+            light_kind: .Point,
+            cascade_index: 0u32,
+            atlas_tile_x: tile[0],
+            atlas_tile_y: tile[1],
+            atlas_tile_size: tile[2],
+            normal_bias: light.shadow_normal_bias,
+            depth_bias: light.shadow_bias,
+            cascade_split: light.range,
+            light_view_proj: build_light_view_proj(
+                light.position, [0.0, -1.0, 0.0], 1.0, light.range, true, 0.7071,
+            ),
+        })
+    }
+}
+
+/// Prepare one dynamic interactive frame against already-resident static assets.
+/// Enforces `static_bytes_uploaded == 0` strictly (zero mesh/texture/material
+/// re-uploads), builds deterministic per-`LookBin` draw spans, and packs up to
+/// `8` unified shadow atlas slots (Directional CSM + Spot flashlight + Point).
+pub fn GpuWorldState.prepare_frame(
+    mut state: GpuWorldState,
+    frame: GpuWorldFrame,
+) -> GpuUploadStats fails { floki_core.FlokiError } {
+    if frame.catalog_rev != state.resident_rev {
+        fail .Invalid { field: "gpu_world.catalog_rev_mismatch" }
+    }
+    if frame.width == 0u32 || frame.height == 0u32 || !(frame.near_plane > 0.0) ||
+        !std.f32.is_finite(frame.near_plane) || !finite_f32_3(frame.camera_pos) {
+        fail .Invalid { field: "gpu_world.frame.camera" }
+    }
+    if frame.draws.len() > state.limits.max_draws.to_u64() ||
+        frame.lights.len() > state.limits.max_lights.to_u64() ||
+        frame.joints.len() > state.limits.max_joints.to_u64() {
+        fail .OutOfRange
+    }
+    if frame.post_fx.tonemapper > 2u32 || frame.post_fx.gi_mode > 3u32 {
+        fail .Invalid { field: "gpu_world.frame.post_fx" }
+    }
+
+    state.sorted_draws.clear()
+    let total_joints = frame.joints.len()
+    for i in 0u64..frame.draws.len() {
+        let draw = frame.draws[i]
+        if !draw.visible { continue }
+        let .Some(mesh) = state.meshes.get_view(draw.mesh_id) else {
+            fail .Invalid { field: "gpu_world.draw.mesh_id" }
+        }
+        let .Some(mat) = state.materials.get_view(draw.material_id) else {
+            fail .Invalid { field: "gpu_world.draw.material_id" }
+        }
+        if draw.joint_offset.to_u64() + draw.joint_count.to_u64() > total_joints {
+            fail .Invalid { field: "gpu_world.draw.joint_span" }
+        }
+        let flags: u32 = 0u32
+        if draw.cast_shadow { flags = flags | GPU_SORTED_DRAW_FLAG_CAST_SHADOW }
+        if mesh.skinned || draw.joint_count > 0u32 { flags = flags | GPU_SORTED_DRAW_FLAG_SKINNED }
+        if (mat.flags & GPU_MAT_FLAG_ALPHA_MASK) != 0u32 { flags = flags | GPU_SORTED_DRAW_FLAG_ALPHA_MASK }
+        state.sorted_draws.push(GpuSortedDraw {
+            look_bin: mat.look_bin(),
+            material_id: draw.material_id,
+            mesh_id: draw.mesh_id,
+            instance_id: draw.instance_id,
+            source_index: i.to_u32(),
+            meshlet_count: mesh.meshlet_count,
+            flags,
+        })
+    }
+
+    state.sorted_draws.sort_by { a, b => compare_sorted_draw(a, b) }
+
+    // Rebuild per-LookBin contiguous spans over the sorted draw array.
+    let spans = empty_look_bin_spans()
+    for i in 0u64..state.sorted_draws.len() {
+        let item = state.sorted_draws[i]
+        let b = item.look_bin.to_u64()
+        if spans[b].draw_count == 0u32 {
+            spans[b].first_draw = i.to_u32()
+        }
+        spans[b].draw_count += 1u32
+        spans[b].total_meshlets += item.meshlet_count
+    }
+    state.look_bin_spans = spans
+
+    pack_shadow_casters(frame.lights.view_of(), frame.camera_pos, state.limits.max_shadow_casters, mut state.shadow_slots)
+
+    let dynamic_bytes = GPU_FRAME_UNIFORM_BYTES +
+        GPU_POST_FX_BYTES +
+        state.sorted_draws.len() * GPU_DRAW_RECORD_BYTES +
+        frame.joints.len() * GPU_JOINT_MATRIX_BYTES +
+        frame.lights.len() * GPU_LIGHT_RECORD_BYTES +
+        state.shadow_slots.len() * GPU_SHADOW_SLOT_BYTES +
+        frame.hud_vertices.len() * GPU_HUD_VERTEX_BYTES
+
+    state.last_frame_index = frame.frame_index
+    state.active_lights = frame.lights.len().to_u32()
+    let stats = GpuUploadStats {
+        catalog_rev: state.resident_rev,
+        frame_index: frame.frame_index,
+        static_bytes_uploaded: 0u64,
+        dynamic_bytes_uploaded: dynamic_bytes,
+    }
+    state.last_stats = stats
+    stats
+}
