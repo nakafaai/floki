@@ -124,7 +124,7 @@ See [docs/film-studies.md](../../docs/film-studies.md) for shader compilation, s
 
 ## Cross-repo `package.lock` dogfooding
 
-Downstream Blood repositories (such as `nakafaai/neneksukahati`) import canonical Floki libraries directly via `.Git` dependencies pinned in `package.lock` without pulling in `pkg/cli`, `pkg/desktop`, or native host adapters:
+Downstream Blood repositories (such as `nakafaai/neneksukahati`) import canonical Floki libraries directly via `.Git` dependencies pinned in `package.lock` without pulling in `pkg/cli`, `pkg/host`, or native host adapters:
 
 | Package | Path | Capabilities | Purpose | Offline CPU check |
 | --- | --- | --- | --- | --- |
