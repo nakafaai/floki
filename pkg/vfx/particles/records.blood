@@ -1,0 +1,545 @@
+/// Niagara-class GPU-ready particle pool, `@repr(C)` C11/HLSL/Metal ABI records,
+/// modular emitter stack (rate, bursts, point/sphere/cone/box/mesh-triangle
+/// shapes, sub-emitters on death/collision, gravity/drag/wind/attractors/vortices/
+/// curl noise, over-life curves, flipbook atlas animation, 3D mesh particles),
+/// live dual collision (Brick SDF Atlas + Reversed-Z Depth Buffer), and bit-exact
+/// BLAKE3 pool digests.
+namespace floki_vfx
+
+pub const GPU_PARTICLE_BYTES: u64 = 96
+pub const VFX_EMITTER_UNIFORMS_BYTES: u64 = 320
+pub const VFX_CAMERA_UNIFORMS_BYTES: u64 = 144
+pub const VFX_INDIRECT_DRAW_ARGS_BYTES: u64 = 16
+pub const VFX_DECAL_GPU_BYTES: u64 = 192
+
+pub const PARTICLE_FLAG_ALIVE: u32 = 1
+pub const PARTICLE_FLAG_MESH: u32 = 2
+pub const PARTICLE_FLAG_COLLIDE_DEPTH: u32 = 4
+pub const PARTICLE_FLAG_COLLIDE_SDF: u32 = 8
+pub const PARTICLE_FLAG_KILL_ON_HIT: u32 = 16
+pub const PARTICLE_FLAG_SUBEMIT_ON_HIT: u32 = 32
+pub const PARTICLE_FLAG_SUBEMIT_ON_DEATH: u32 = 64
+pub const PARTICLE_FLAG_COLLIDED_THIS_STEP: u32 = 128
+
+pub const VFX_SDF_BRICK_EDGE: i32 = 8
+pub const VFX_SDF_BRICK_VOXELS: u64 = 512
+pub const VFX_SDF_BRICK_VRAM_BYTES: u64 = 2048
+
+// Local little-endian scalar codec shim (swappable once floki_core exposes LE codecs).
+priv fn push_f32_le(mut out: Vec<u8>, value: f32) {
+    out.push_u32_le(std.f32.to_bits(value))
+}
+
+priv fn read_u32_le(mut r: std.bytes.Reader, field: str) -> u32 fails { floki_core.FlokiError } {
+    match r.u32_le() {
+        .Some(w) => w,
+        .None => fail .Invalid { field: field.clone() },
+    }
+}
+
+priv fn read_i32_le(mut r: std.bytes.Reader, field: str) -> i32 fails { floki_core.FlokiError } {
+    read_u32_le(mut r, field)?.cast_signed()
+}
+
+priv fn read_f32_le(mut r: std.bytes.Reader, field: str) -> f32 fails { floki_core.FlokiError } {
+    std.f32.from_bits(read_u32_le(mut r, field)?)
+}
+
+/// Deterministic PCG32 / SplitMix64 random generator step returning `(next_state, u32_out)`.
+@overflow(wrap)
+pub fn vfx_rng_next_u32(state: u64) -> (u64, u32) {
+    let next = state * 6364136223846793005u64 + 1442695040888963407u64
+    let xorshifted = (((next >> 18u64) ^ next) >> 27u64).to_u32()
+    let rot = (next >> 59u64).to_u32()
+    let out = (xorshifted >> rot) | (xorshifted << ((0u32 - rot) & 31u32))
+    (next, out)
+}
+
+pub fn vfx_rng_unit(state: u64) -> (u64, f64) {
+    let (s1, w) = vfx_rng_next_u32(state)
+    (s1, w.to_f64() / 4294967296.0)
+}
+
+pub fn vfx_rng_range(state: u64, lo: f64, hi: f64) -> (u64, f64) {
+    let (s1, u) = vfx_rng_unit(state)
+    (s1, lo + (hi - lo) * u)
+}
+
+/// Match the shader's binary32 sampling at each operation. In particular, adding
+/// the lower bound before rounding the PCG fraction can change the expiry tick.
+priv fn particle_range(state: u64, lo: f64, hi: f64) -> (u64, f64) {
+    let (next, fraction) = particle_unit(state)
+    let low = lo.to_f32()
+    let offset = (hi.to_f32() - low) * fraction
+    (next, (low + offset).to_f64())
+}
+
+/// Byte-exact 96-byte GPU particle state (24 x 4B scalars, 4-byte aligned)
+/// shared bit-for-bit across Blood, C11, HLSL SM 6.x, and Metal 3.
+@repr(C)
+@derive(Eq, abi.C, abi.Hlsl, abi.Metal)
+pub struct GpuParticle {
+    pub pos_x: f32
+    pub pos_y: f32
+    pub pos_z: f32
+    pub age: f32
+    pub vel_x: f32
+    pub vel_y: f32
+    pub vel_z: f32
+    pub lifetime: f32
+    pub color_r: f32
+    pub color_g: f32
+    pub color_b: f32
+    pub color_a: f32
+    pub size: f32
+    pub rotation: f32
+    pub angular_vel: f32
+    pub sub_uv_frame: f32
+    pub flags: u32
+    pub seed: u32
+    pub mesh_id: u32
+    pub material_slot: u32
+    pub orient_x: f32
+    pub orient_y: f32
+    pub orient_z: f32
+    pub orient_w: f32
+}
+
+/// Byte-exact 320-byte GPU emitter and simulation uniform block (80 scalars) shared identically between HLSL (`b0`) and Metal 3.
+@repr(C)
+@derive(Eq, abi.C, abi.Hlsl, abi.Metal)
+pub struct VfxEmitterUniforms {
+    pub max_particles: u32
+    pub spawn_count: u32
+    pub tick_index: u32
+    pub emitter_flags: u32
+    pub dt: f32
+    pub time: f32
+    pub emitter_x: f32
+    pub emitter_y: f32
+    pub emitter_z: f32
+    pub gravity_x: f32
+    pub gravity_y: f32
+    pub gravity_z: f32
+    pub wind_x: f32
+    pub wind_y: f32
+    pub wind_z: f32
+    pub linear_drag: f32
+    pub quad_drag: f32
+    pub curl_strength: f32 = 0.0f32
+    pub curl_frequency: f32 = 0.0f32
+    pub curl_time_scale: f32 = 0.0f32
+    pub restitution: f32
+    pub friction: f32
+    pub depth_thickness: f32
+    pub sdf_band: f32
+    pub depth_width: u32
+    pub depth_height: u32
+    pub brick_base: u32 = 0
+    pub brick_count: u32 = 0
+    pub collider_base: u32 = 0
+    pub collider_count: u32 = 0
+    pub draws_per_spawn: u32 = 0
+    pub flipbook_cols: u32 = 0
+    pub flipbook_rows: u32 = 0
+    pub dispatch_stride_x: u32
+    pub mesh_id: u32 = 0
+    pub material_slot: u32 = 0
+    pub sdf_origin_x: f32
+    pub sdf_origin_y: f32
+    pub sdf_origin_z: f32
+    pub sdf_cell_size: f32
+    pub speed_min: f32
+    pub speed_max: f32
+    pub lifetime_min: f32
+    pub lifetime_max: f32
+    pub size_min: f32
+    pub size_max: f32
+    pub rotation_min: f32
+    pub rotation_max: f32
+    pub angular_vel_min: f32
+    pub angular_vel_max: f32
+    pub particle_radius: f32
+    pub flipbook_fps: f32 = 0.0f32
+    pub flipbook_frames: u32 = 0
+    pub flipbook_loop: u32 = 0
+    pub curl_seed: u32 = 0
+    pub curl_octaves: u32 = 0
+    pub curl_persistence: f32 = 0.0f32
+    pub curl_lacunarity: f32 = 0.0f32
+    pub spin_min_x: f32 = 0.0f32
+    pub spin_min_y: f32 = 0.0f32
+    pub spin_min_z: f32 = 0.0f32
+    pub spin_max_x: f32 = 0.0f32
+    pub spin_max_y: f32 = 0.0f32
+    pub spin_max_z: f32 = 0.0f32
+    pub shape_kind: u32 = 0
+    pub surface_only: u32 = 0
+    pub shape_radius: f32 = 0.0f32
+    pub cone_angle: f32 = 0.0f32
+    pub shape_x: f32 = 0.0f32
+    pub shape_y: f32 = 0.0f32
+    pub shape_z: f32 = 0.0f32
+    pub triangle_count: u32 = 0
+    pub size_base: u32 = 0
+    pub opacity_base: u32 = 0
+    pub color_base: u32 = 0
+    pub attractor_base: u32 = 0
+    pub vortex_base: u32 = 0
+    pub rule_base: u32 = 0
+    pub rule_count: u32 = 0
+    pub pad: u32 = 0
+}
+
+/// Byte-exact 144-byte GPU camera view-projection and inverse view-projection
+/// uniform block matching Floki's Reversed-Z infinite perspective convention.
+@repr(C)
+@derive(Eq, abi.C, abi.Hlsl, abi.Metal)
+pub struct VfxCameraUniforms {
+    pub vp_r0_x: f32
+    pub vp_r0_y: f32
+    pub vp_r0_z: f32
+    pub vp_r0_w: f32
+    pub vp_r1_x: f32
+    pub vp_r1_y: f32
+    pub vp_r1_z: f32
+    pub vp_r1_w: f32
+    pub vp_r2_x: f32
+    pub vp_r2_y: f32
+    pub vp_r2_z: f32
+    pub vp_r2_w: f32
+    pub vp_r3_x: f32
+    pub vp_r3_y: f32
+    pub vp_r3_z: f32
+    pub vp_r3_w: f32
+    pub inv_vp_r0_x: f32
+    pub inv_vp_r0_y: f32
+    pub inv_vp_r0_z: f32
+    pub inv_vp_r0_w: f32
+    pub inv_vp_r1_x: f32
+    pub inv_vp_r1_y: f32
+    pub inv_vp_r1_z: f32
+    pub inv_vp_r1_w: f32
+    pub inv_vp_r2_x: f32
+    pub inv_vp_r2_y: f32
+    pub inv_vp_r2_z: f32
+    pub inv_vp_r2_w: f32
+    pub inv_vp_r3_x: f32
+    pub inv_vp_r3_y: f32
+    pub inv_vp_r3_z: f32
+    pub inv_vp_r3_w: f32
+    pub cam_pos_x: f32
+    pub cam_pos_y: f32
+    pub cam_pos_z: f32
+    pub near_plane: f32
+}
+
+/// Byte-exact 16-byte GPU indirect draw arguments matching `D3D12_DRAW_ARGUMENTS`,
+/// `VkDrawIndirectCommand`, and `MTLDrawPrimitivesIndirectArguments`.
+@repr(C)
+@derive(Copy, Eq, abi.C, abi.Hlsl, abi.Metal)
+pub struct VfxIndirectDrawArgs {
+    pub vertex_count: u32
+    pub instance_count: u32
+    pub start_vertex: u32
+    pub start_instance: u32
+}
+
+/// Byte-exact 192-byte GPU projected decal descriptor (48 x 4B scalars,
+/// 16-byte aligned) carrying `world_to_decal`, `decal_to_world`, shading tint,
+/// angle-fade normal threshold, sub-UV atlas rectangle, and sort priority.
+@repr(C)
+@derive(Eq, abi.C, abi.Hlsl, abi.Metal)
+pub struct VfxDecalGpu {
+    pub w2d_r0_x: f32
+    pub w2d_r0_y: f32
+    pub w2d_r0_z: f32
+    pub w2d_r0_w: f32
+    pub w2d_r1_x: f32
+    pub w2d_r1_y: f32
+    pub w2d_r1_z: f32
+    pub w2d_r1_w: f32
+    pub w2d_r2_x: f32
+    pub w2d_r2_y: f32
+    pub w2d_r2_z: f32
+    pub w2d_r2_w: f32
+    pub w2d_r3_x: f32
+    pub w2d_r3_y: f32
+    pub w2d_r3_z: f32
+    pub w2d_r3_w: f32
+    pub d2w_r0_x: f32
+    pub d2w_r0_y: f32
+    pub d2w_r0_z: f32
+    pub d2w_r0_w: f32
+    pub d2w_r1_x: f32
+    pub d2w_r1_y: f32
+    pub d2w_r1_z: f32
+    pub d2w_r1_w: f32
+    pub d2w_r2_x: f32
+    pub d2w_r2_y: f32
+    pub d2w_r2_z: f32
+    pub d2w_r2_w: f32
+    pub d2w_r3_x: f32
+    pub d2w_r3_y: f32
+    pub d2w_r3_z: f32
+    pub d2w_r3_w: f32
+    pub albedo_r: f32
+    pub albedo_g: f32
+    pub albedo_b: f32
+    pub albedo_a: f32
+    pub fade_angle_cos: f32
+    pub normal_blend: f32
+    pub roughness_override: f32
+    pub opacity: f32
+    pub uv_offset_x: f32
+    pub uv_offset_y: f32
+    pub uv_scale_x: f32
+    pub uv_scale_y: f32
+    pub age: f32
+    pub lifetime: f32
+    pub sort_priority: i32
+    pub flags: u32
+}
+
+pub fn GpuParticle.dead() -> GpuParticle {
+    GpuParticle {
+        pos_x: 0.0f32, pos_y: 0.0f32, pos_z: 0.0f32, age: 0.0f32,
+        vel_x: 0.0f32, vel_y: 0.0f32, vel_z: 0.0f32, lifetime: 0.0f32,
+        color_r: 1.0f32, color_g: 1.0f32, color_b: 1.0f32, color_a: 0.0f32,
+        size: 0.0f32, rotation: 0.0f32, angular_vel: 0.0f32, sub_uv_frame: 0.0f32,
+        flags: 0u32, seed: 0u32, mesh_id: 0u32, material_slot: 0u32,
+        orient_x: 0.0f32, orient_y: 0.0f32, orient_z: 0.0f32, orient_w: 1.0f32,
+    }
+}
+
+pub fn GpuParticle.is_alive(p: GpuParticle) -> bool {
+    (p.flags & PARTICLE_FLAG_ALIVE) != 0u32
+}
+
+pub fn GpuParticle.is_mesh(p: GpuParticle) -> bool {
+    (p.flags & PARTICLE_FLAG_MESH) != 0u32
+}
+
+pub fn GpuParticle.position(p: GpuParticle) -> floki_math.Vec3 {
+    floki_math.vec3(p.pos_x.to_f64(), p.pos_y.to_f64(), p.pos_z.to_f64())
+}
+
+pub fn GpuParticle.velocity(p: GpuParticle) -> floki_math.Vec3 {
+    floki_math.vec3(p.vel_x.to_f64(), p.vel_y.to_f64(), p.vel_z.to_f64())
+}
+
+pub fn GpuParticle.orientation(p: GpuParticle) -> floki_math.Quat {
+    floki_math.Quat {
+        x: p.orient_x.to_f64(),
+        y: p.orient_y.to_f64(),
+        z: p.orient_z.to_f64(),
+        w: p.orient_w.to_f64(),
+    }
+}
+
+pub fn GpuParticle.normalized_age(p: GpuParticle) -> f64 {
+    if p.lifetime <= 0.0f32 { return 1.0 }
+    std.f64.clamp(p.age.to_f64() / p.lifetime.to_f64(), 0.0, 1.0)
+}
+
+/// Build the 3D world instance transform matrix for a mesh particle from its
+/// position, unit quaternion orientation, and uniform scale `size`.
+pub fn GpuParticle.mesh_instance_matrix(p: GpuParticle) -> floki_math.Mat4 {
+    let s = std.f64.max(p.size.to_f64(), 0.0)
+    floki_math.Mat4.from_trs(p.position(), p.orientation(), floki_math.vec3(s, s, s))
+}
+
+pub fn GpuParticle.to_bytes_le(p: GpuParticle) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(GPU_PARTICLE_BYTES)
+    push_f32_le(mut out, p.pos_x)
+    push_f32_le(mut out, p.pos_y)
+    push_f32_le(mut out, p.pos_z)
+    push_f32_le(mut out, p.age)
+    push_f32_le(mut out, p.vel_x)
+    push_f32_le(mut out, p.vel_y)
+    push_f32_le(mut out, p.vel_z)
+    push_f32_le(mut out, p.lifetime)
+    push_f32_le(mut out, p.color_r)
+    push_f32_le(mut out, p.color_g)
+    push_f32_le(mut out, p.color_b)
+    push_f32_le(mut out, p.color_a)
+    push_f32_le(mut out, p.size)
+    push_f32_le(mut out, p.rotation)
+    push_f32_le(mut out, p.angular_vel)
+    push_f32_le(mut out, p.sub_uv_frame)
+    out.push_u32_le(p.flags)
+    out.push_u32_le(p.seed)
+    out.push_u32_le(p.mesh_id)
+    out.push_u32_le(p.material_slot)
+    push_f32_le(mut out, p.orient_x)
+    push_f32_le(mut out, p.orient_y)
+    push_f32_le(mut out, p.orient_z)
+    push_f32_le(mut out, p.orient_w)
+    out
+}
+
+pub fn GpuParticle.from_bytes_le(bytes: [u8]) -> GpuParticle fails { floki_core.FlokiError } {
+    if bytes.len != GPU_PARTICLE_BYTES {
+        fail .Invalid { field: "gpu_particle.length" }
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let f = "gpu_particle.bytes"
+    GpuParticle {
+        pos_x: read_f32_le(mut r, f)?, pos_y: read_f32_le(mut r, f)?,
+        pos_z: read_f32_le(mut r, f)?, age: read_f32_le(mut r, f)?,
+        vel_x: read_f32_le(mut r, f)?, vel_y: read_f32_le(mut r, f)?,
+        vel_z: read_f32_le(mut r, f)?, lifetime: read_f32_le(mut r, f)?,
+        color_r: read_f32_le(mut r, f)?, color_g: read_f32_le(mut r, f)?,
+        color_b: read_f32_le(mut r, f)?, color_a: read_f32_le(mut r, f)?,
+        size: read_f32_le(mut r, f)?, rotation: read_f32_le(mut r, f)?,
+        angular_vel: read_f32_le(mut r, f)?, sub_uv_frame: read_f32_le(mut r, f)?,
+        flags: read_u32_le(mut r, f)?, seed: read_u32_le(mut r, f)?,
+        mesh_id: read_u32_le(mut r, f)?, material_slot: read_u32_le(mut r, f)?,
+        orient_x: read_f32_le(mut r, f)?, orient_y: read_f32_le(mut r, f)?,
+        orient_z: read_f32_le(mut r, f)?, orient_w: read_f32_le(mut r, f)?,
+    }
+}
+
+pub fn VfxIndirectDrawArgs.to_bytes_le(args: VfxIndirectDrawArgs) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(VFX_INDIRECT_DRAW_ARGS_BYTES)
+    out.push_u32_le(args.vertex_count)
+    out.push_u32_le(args.instance_count)
+    out.push_u32_le(args.start_vertex)
+    out.push_u32_le(args.start_instance)
+    out
+}
+
+pub fn VfxIndirectDrawArgs.from_bytes_le(bytes: [u8]) -> VfxIndirectDrawArgs fails { floki_core.FlokiError } {
+    if bytes.len != VFX_INDIRECT_DRAW_ARGS_BYTES {
+        fail .Invalid { field: "vfx_indirect_draw_args.length" }
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let f = "vfx_indirect_draw_args.bytes"
+    VfxIndirectDrawArgs {
+        vertex_count: read_u32_le(mut r, f)?,
+        instance_count: read_u32_le(mut r, f)?,
+        start_vertex: read_u32_le(mut r, f)?,
+        start_instance: read_u32_le(mut r, f)?,
+    }
+}
+
+pub fn VfxCameraUniforms.from_matrices(
+    view_proj: floki_math.Mat4,
+    inv_view_proj: floki_math.Mat4,
+    cam_pos: floki_math.Vec3,
+    near_plane: f64,
+) -> VfxCameraUniforms fails { floki_core.FlokiError } {
+    if !cam_pos.is_finite() || !std.f64.is_finite(near_plane) || near_plane <= 0.0 {
+        fail .Invalid { field: "vfx_camera_uniforms" }
+    }
+    let forward = forward_row(view_proj.r3)
+    VfxCameraUniforms {
+        vp_r0_x: view_proj.r0.x.to_f32(), vp_r0_y: view_proj.r0.y.to_f32(),
+        vp_r0_z: view_proj.r0.z.to_f32(), vp_r0_w: view_proj.r0.w.to_f32(),
+        vp_r1_x: view_proj.r1.x.to_f32(), vp_r1_y: view_proj.r1.y.to_f32(),
+        vp_r1_z: view_proj.r1.z.to_f32(), vp_r1_w: view_proj.r1.w.to_f32(),
+        vp_r2_x: view_proj.r2.x.to_f32(), vp_r2_y: view_proj.r2.y.to_f32(),
+        vp_r2_z: view_proj.r2.z.to_f32(), vp_r2_w: view_proj.r2.w.to_f32(),
+        vp_r3_x: forward.x, vp_r3_y: forward.y,
+        vp_r3_z: forward.z, vp_r3_w: forward.w,
+        inv_vp_r0_x: inv_view_proj.r0.x.to_f32(), inv_vp_r0_y: inv_view_proj.r0.y.to_f32(),
+        inv_vp_r0_z: inv_view_proj.r0.z.to_f32(), inv_vp_r0_w: inv_view_proj.r0.w.to_f32(),
+        inv_vp_r1_x: inv_view_proj.r1.x.to_f32(), inv_vp_r1_y: inv_view_proj.r1.y.to_f32(),
+        inv_vp_r1_z: inv_view_proj.r1.z.to_f32(), inv_vp_r1_w: inv_view_proj.r1.w.to_f32(),
+        inv_vp_r2_x: inv_view_proj.r2.x.to_f32(), inv_vp_r2_y: inv_view_proj.r2.y.to_f32(),
+        inv_vp_r2_z: inv_view_proj.r2.z.to_f32(), inv_vp_r2_w: inv_view_proj.r2.w.to_f32(),
+        inv_vp_r3_x: inv_view_proj.r3.x.to_f32(), inv_vp_r3_y: inv_view_proj.r3.y.to_f32(),
+        inv_vp_r3_z: inv_view_proj.r3.z.to_f32(), inv_vp_r3_w: inv_view_proj.r3.w.to_f32(),
+        cam_pos_x: cam_pos.x.to_f32(),
+        cam_pos_y: cam_pos.y.to_f32(),
+        cam_pos_z: cam_pos.z.to_f32(),
+        near_plane: near_plane.to_f32(),
+    }
+}
+
+pub fn VfxDecalGpu.to_bytes_le(d: VfxDecalGpu) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(VFX_DECAL_GPU_BYTES)
+    push_f32_le(mut out, d.w2d_r0_x)
+    push_f32_le(mut out, d.w2d_r0_y)
+    push_f32_le(mut out, d.w2d_r0_z)
+    push_f32_le(mut out, d.w2d_r0_w)
+    push_f32_le(mut out, d.w2d_r1_x)
+    push_f32_le(mut out, d.w2d_r1_y)
+    push_f32_le(mut out, d.w2d_r1_z)
+    push_f32_le(mut out, d.w2d_r1_w)
+    push_f32_le(mut out, d.w2d_r2_x)
+    push_f32_le(mut out, d.w2d_r2_y)
+    push_f32_le(mut out, d.w2d_r2_z)
+    push_f32_le(mut out, d.w2d_r2_w)
+    push_f32_le(mut out, d.w2d_r3_x)
+    push_f32_le(mut out, d.w2d_r3_y)
+    push_f32_le(mut out, d.w2d_r3_z)
+    push_f32_le(mut out, d.w2d_r3_w)
+    push_f32_le(mut out, d.d2w_r0_x)
+    push_f32_le(mut out, d.d2w_r0_y)
+    push_f32_le(mut out, d.d2w_r0_z)
+    push_f32_le(mut out, d.d2w_r0_w)
+    push_f32_le(mut out, d.d2w_r1_x)
+    push_f32_le(mut out, d.d2w_r1_y)
+    push_f32_le(mut out, d.d2w_r1_z)
+    push_f32_le(mut out, d.d2w_r1_w)
+    push_f32_le(mut out, d.d2w_r2_x)
+    push_f32_le(mut out, d.d2w_r2_y)
+    push_f32_le(mut out, d.d2w_r2_z)
+    push_f32_le(mut out, d.d2w_r2_w)
+    push_f32_le(mut out, d.d2w_r3_x)
+    push_f32_le(mut out, d.d2w_r3_y)
+    push_f32_le(mut out, d.d2w_r3_z)
+    push_f32_le(mut out, d.d2w_r3_w)
+    push_f32_le(mut out, d.albedo_r)
+    push_f32_le(mut out, d.albedo_g)
+    push_f32_le(mut out, d.albedo_b)
+    push_f32_le(mut out, d.albedo_a)
+    push_f32_le(mut out, d.fade_angle_cos)
+    push_f32_le(mut out, d.normal_blend)
+    push_f32_le(mut out, d.roughness_override)
+    push_f32_le(mut out, d.opacity)
+    push_f32_le(mut out, d.uv_offset_x)
+    push_f32_le(mut out, d.uv_offset_y)
+    push_f32_le(mut out, d.uv_scale_x)
+    push_f32_le(mut out, d.uv_scale_y)
+    push_f32_le(mut out, d.age)
+    push_f32_le(mut out, d.lifetime)
+    out.push_u32_le(d.sort_priority.cast_unsigned())
+    out.push_u32_le(d.flags)
+    out
+}
+
+pub fn VfxDecalGpu.from_bytes_le(bytes: [u8]) -> VfxDecalGpu fails { floki_core.FlokiError } {
+    if bytes.len != VFX_DECAL_GPU_BYTES {
+        fail .Invalid { field: "vfx_decal_gpu.length" }
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let f = "vfx_decal_gpu.bytes"
+    VfxDecalGpu {
+        w2d_r0_x: read_f32_le(mut r, f)?, w2d_r0_y: read_f32_le(mut r, f)?,
+        w2d_r0_z: read_f32_le(mut r, f)?, w2d_r0_w: read_f32_le(mut r, f)?,
+        w2d_r1_x: read_f32_le(mut r, f)?, w2d_r1_y: read_f32_le(mut r, f)?,
+        w2d_r1_z: read_f32_le(mut r, f)?, w2d_r1_w: read_f32_le(mut r, f)?,
+        w2d_r2_x: read_f32_le(mut r, f)?, w2d_r2_y: read_f32_le(mut r, f)?,
+        w2d_r2_z: read_f32_le(mut r, f)?, w2d_r2_w: read_f32_le(mut r, f)?,
+        w2d_r3_x: read_f32_le(mut r, f)?, w2d_r3_y: read_f32_le(mut r, f)?,
+        w2d_r3_z: read_f32_le(mut r, f)?, w2d_r3_w: read_f32_le(mut r, f)?,
+        d2w_r0_x: read_f32_le(mut r, f)?, d2w_r0_y: read_f32_le(mut r, f)?,
+        d2w_r0_z: read_f32_le(mut r, f)?, d2w_r0_w: read_f32_le(mut r, f)?,
+        d2w_r1_x: read_f32_le(mut r, f)?, d2w_r1_y: read_f32_le(mut r, f)?,
+        d2w_r1_z: read_f32_le(mut r, f)?, d2w_r1_w: read_f32_le(mut r, f)?,
+        d2w_r2_x: read_f32_le(mut r, f)?, d2w_r2_y: read_f32_le(mut r, f)?,
+        d2w_r2_z: read_f32_le(mut r, f)?, d2w_r2_w: read_f32_le(mut r, f)?,
+        d2w_r3_x: read_f32_le(mut r, f)?, d2w_r3_y: read_f32_le(mut r, f)?,
+        d2w_r3_z: read_f32_le(mut r, f)?, d2w_r3_w: read_f32_le(mut r, f)?,
+        albedo_r: read_f32_le(mut r, f)?, albedo_g: read_f32_le(mut r, f)?,
+        albedo_b: read_f32_le(mut r, f)?, albedo_a: read_f32_le(mut r, f)?,
+        fade_angle_cos: read_f32_le(mut r, f)?, normal_blend: read_f32_le(mut r, f)?,
+        roughness_override: read_f32_le(mut r, f)?, opacity: read_f32_le(mut r, f)?,
+        uv_offset_x: read_f32_le(mut r, f)?, uv_offset_y: read_f32_le(mut r, f)?,
+        uv_scale_x: read_f32_le(mut r, f)?, uv_scale_y: read_f32_le(mut r, f)?,
+        age: read_f32_le(mut r, f)?, lifetime: read_f32_le(mut r, f)?,
+        sort_priority: read_i32_le(mut r, f)?, flags: read_u32_le(mut r, f)?,
+    }
+}

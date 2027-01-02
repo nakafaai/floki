@@ -1,0 +1,369 @@
+/// Spec-compliant KTX2 parser and exact-size mip-level decoder.
+namespace floki_assets
+priv fn decode_kvd(bytes: [u8]) -> Vec<Ktx2KvEntry> fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let out = Vec.new<Ktx2KvEntry>()
+    while !r.is_empty() {
+        let .Some(kv_len_u32) = r.u32_le() else { fail .Truncated { field: "ktx2.kvd.len" } }
+        let kv_len = kv_len_u32.to_u64()
+        if kv_len == 0 { fail .CorruptStream { detail: "ktx2.kvd.empty_entry" } }
+        let .Some(slice) = r.take(kv_len) else { fail .Truncated { field: "ktx2.kvd.body" } }
+        let nul_pos: Option<u64> = .None
+        for i in 0u64..kv_len {
+            if slice[i] == 0 {
+                nul_pos = .Some(i)
+                break
+            }
+        }
+        let .Some(nul) = nul_pos else { fail .CorruptStream { detail: "ktx2.kvd.missing_nul" } }
+        if nul == 0 { fail .CorruptStream { detail: "ktx2.kvd.empty_key" } }
+        let key = std.text.from_utf8_slice(slice[0..nul]) catch {
+            _ => fail .CorruptStream { detail: "ktx2.kvd.utf8" },
+        }
+        let val = Vec.with_capacity<u8>(kv_len - nul - 1)
+        for i in (nul + 1)..kv_len { val.push(slice[i]) }
+        out.push(Ktx2KvEntry { key, value: move val })
+        let pad = align_up(kv_len, 4) - kv_len
+        if pad > 0 {
+            let .Some(pad_s) = r.take(pad) else { fail .Truncated { field: "ktx2.kvd.pad" } }
+            for pb in pad_s {
+                if pb != 0 { fail .CorruptStream { detail: "ktx2.kvd.nonzero_pad" } }
+            }
+        }
+    }
+    out
+}
+
+priv fn check_zero_padding(bytes: [u8], start: u64, end: u64, detail: str) -> () fails { Error } {
+    for i in start..end {
+        if bytes[i] != 0 {
+            fail .CorruptStream { detail: detail.clone() }
+        }
+    }
+}
+
+/// Parse and strictly validate a KTX2 byte stream under `max_payload_bytes`,
+/// validating the complete Khronos KTX2 sections 3.7-3.13 section layout
+/// (ordered disjoint header -> level_index -> DFD -> KVD -> SGD -> smallest-to-largest
+/// mip levels, exact format/DFD/SGD agreement, zero reserved offsets and padding,
+/// and exact per-level decoded sizes) BEFORE copying any level payloads.
+pub fn parse_ktx2_with_limit(bytes: [u8], max_payload_bytes: u64) -> Ktx2File fails { Error } {
+    if bytes.len() < KTX2_HEADER_BYTES { fail .Truncated { field: "ktx2.header" } }
+    for i in 0u64..12 {
+        if bytes[i] != KTX2_MAGIC[i] { fail .InvalidMagic }
+    }
+    let r = std.bytes.Reader.new(bytes[12..KTX2_HEADER_BYTES])
+    let .Some(vk_format) = r.u32_le() else { fail .Truncated { field: "ktx2.vk_format" } }
+    let .Some(type_size) = r.u32_le() else { fail .Truncated { field: "ktx2.type_size" } }
+    let .Some(pixel_width) = r.u32_le() else { fail .Truncated { field: "ktx2.pixel_width" } }
+    let .Some(pixel_height) = r.u32_le() else { fail .Truncated { field: "ktx2.pixel_height" } }
+    let .Some(pixel_depth) = r.u32_le() else { fail .Truncated { field: "ktx2.pixel_depth" } }
+    let .Some(layer_count) = r.u32_le() else { fail .Truncated { field: "ktx2.layer_count" } }
+    let .Some(face_count) = r.u32_le() else { fail .Truncated { field: "ktx2.face_count" } }
+    let .Some(level_count) = r.u32_le() else { fail .Truncated { field: "ktx2.level_count" } }
+    let .Some(supercompression_scheme) = r.u32_le() else { fail .Truncated { field: "ktx2.supercompression" } }
+    let .Some(dfd_byte_offset) = r.u32_le() else { fail .Truncated { field: "ktx2.dfd_offset" } }
+    let .Some(dfd_byte_length) = r.u32_le() else { fail .Truncated { field: "ktx2.dfd_length" } }
+    let .Some(kvd_byte_offset) = r.u32_le() else { fail .Truncated { field: "ktx2.kvd_offset" } }
+    let .Some(kvd_byte_length) = r.u32_le() else { fail .Truncated { field: "ktx2.kvd_length" } }
+    let .Some(sgd_byte_offset) = r.u64_le() else { fail .Truncated { field: "ktx2.sgd_offset" } }
+    let .Some(sgd_byte_length) = r.u64_le() else { fail .Truncated { field: "ktx2.sgd_length" } }
+
+    if pixel_width == 0 { fail .CorruptStream { detail: "ktx2.zero_width" } }
+    if type_size != 1 { fail .CorruptStream { detail: "ktx2.type_size" } }
+    if face_count != 1 && face_count != 6 { fail .CorruptStream { detail: "ktx2.face_count" } }
+    let scheme = Ktx2Supercompression.from_code(supercompression_scheme)?
+
+    let actual_levels: u64 = if level_count == 0 { 1 } else { level_count.to_u64() }
+    if actual_levels > KTX2_MAX_MIP_LEVELS.to_u64() { fail .CorruptStream { detail: "ktx2.level_count" } }
+    let index_bytes = actual_levels * KTX2_LEVEL_ENTRY_BYTES
+    let level_index_end = KTX2_HEADER_BYTES + index_bytes
+    let total = bytes.len()
+    if total < level_index_end {
+        fail .Truncated { field: "ktx2.level_index" }
+    }
+
+    // 1. Validate DFD section position, alignment, and contents first.
+    let dfd_off = dfd_byte_offset.to_u64()
+    let dfd_len = dfd_byte_length.to_u64()
+    let dfd_end = std.u64.checked_add(dfd_off, dfd_len) catch {
+        _ => fail .CorruptStream { detail: "ktx2.dfd.overflow" },
+    }
+    if dfd_len < 28 || (dfd_len % 4) != 0 || dfd_off != level_index_end || dfd_end > total {
+        fail .CorruptStream { detail: "ktx2.dfd.layout" }
+    }
+    let dfd = decode_dfd(bytes[dfd_off..dfd_end])?
+    let source = validate_ktx2_dfd_and_scheme(vk_format, scheme, dfd)?
+    validate_ktx2_dimensions(
+        pixel_width, pixel_height, pixel_depth, layer_count, face_count,
+        actual_levels, source,
+    )?
+
+    // 2. Validate KVD section position, reserved-zero offset, and entries.
+    let kvd_off = kvd_byte_offset.to_u64()
+    let kvd_len = kvd_byte_length.to_u64()
+    let after_kvd: u64 = if kvd_len == 0 {
+        if kvd_off != 0 { fail .CorruptStream { detail: "ktx2.kvd.nonzero_offset" } }
+        dfd_end
+    } else {
+        let kvd_end = std.u64.checked_add(kvd_off, kvd_len) catch {
+            _ => fail .CorruptStream { detail: "ktx2.kvd.overflow" },
+        }
+        if kvd_off != dfd_end || (kvd_len % 4) != 0 || kvd_end > total {
+            fail .CorruptStream { detail: "ktx2.kvd.layout" }
+        }
+        kvd_end
+    }
+    let kvd = if kvd_len == 0 {
+        Vec.new<Ktx2KvEntry>()
+    } else {
+        decode_kvd(bytes[kvd_off..after_kvd])?
+    }
+
+    // 3. Validate SGD section position, alignment, padding, and scheme policy.
+    let after_sgd: u64 = if sgd_byte_length == 0 {
+        if sgd_byte_offset != 0 { fail .CorruptStream { detail: "ktx2.sgd.nonzero_offset" } }
+        if scheme == .BasisLz { fail .CorruptStream { detail: "ktx2.basislz_missing_sgd" } }
+        after_kvd
+    } else {
+        if scheme != .BasisLz { fail .CorruptStream { detail: "ktx2.unexpected_sgd" } }
+        let expected_sgd_off = align_up(after_kvd, 8)
+        let sgd_end = std.u64.checked_add(sgd_byte_offset, sgd_byte_length) catch {
+            _ => fail .CorruptStream { detail: "ktx2.sgd.overflow" },
+        }
+        if sgd_byte_offset != expected_sgd_off || sgd_end > total {
+            fail .CorruptStream { detail: "ktx2.sgd.layout" }
+        }
+        check_zero_padding(bytes, after_kvd, expected_sgd_off, "ktx2.sgd.pad")?
+        sgd_end
+    }
+
+    // 4. Parse level index entries without copying payload bytes yet.
+    let lr = std.bytes.Reader.new(bytes[KTX2_HEADER_BYTES..level_index_end])
+    let levels = Vec.with_capacity<Ktx2LevelIndex>(actual_levels)
+    let level_lens = Vec.with_capacity<u64>(actual_levels)
+    for _ in 0u64..actual_levels {
+        let .Some(byte_offset) = lr.u64_le() else { fail .Truncated { field: "ktx2.lvl.offset" } }
+        let .Some(byte_length) = lr.u64_le() else { fail .Truncated { field: "ktx2.lvl.length" } }
+        let .Some(uncomp_length) = lr.u64_le() else { fail .Truncated { field: "ktx2.lvl.uncomp" } }
+        if byte_length == 0 { fail .CorruptStream { detail: "ktx2.lvl.empty" } }
+        levels.push(Ktx2LevelIndex { byte_offset, byte_length, uncompressed_byte_length: uncomp_length })
+        level_lens.push(byte_length)
+    }
+
+    // 5. Validate ordered disjoint smallest-to-largest mip layout and exact decoded sizes.
+    let eff_h = if pixel_height == 0 { 1 } else { pixel_height }
+    let eff_d = if pixel_depth == 0 { 1 } else { pixel_depth }
+    let eff_layers: u64 = if layer_count == 0 { 1 } else { layer_count.to_u64() }
+    let total_layers = std.u64.checked_mul(eff_layers, face_count.to_u64()) catch {
+        _ => fail .CorruptStream { detail: "ktx2.layer_overflow" },
+    }
+    let (bw, bh, bpb) = source_block_dims(source)
+    let align_req: u64 = if scheme == .Uncompressed { lcm_u64(bpb.to_u64(), 4) } else { 1 }
+
+    let cursor = after_sgd
+    let aggregate_payload: u64 = 0
+    let m_idx = actual_levels
+    while m_idx > 0 {
+        m_idx -= 1
+        let lvl = levels[m_idx]
+        let expected_off = align_up(cursor, align_req)
+        if lvl.byte_offset != expected_off {
+            fail .CorruptStream { detail: "ktx2.lvl.layout" }
+        }
+        let lvl_end = std.u64.checked_add(lvl.byte_offset, lvl.byte_length) catch {
+            _ => fail .CorruptStream { detail: "ktx2.lvl.overflow" },
+        }
+        if lvl_end > total {
+            fail .Truncated { field: "ktx2.lvl.bounds" }
+        }
+        check_zero_padding(bytes, cursor, expected_off, "ktx2.lvl.pad")?
+
+        match scheme {
+            .BasisLz => {
+                if lvl.uncompressed_byte_length != 0 {
+                    fail .CorruptStream { detail: "ktx2.basislz_uncomp_nonzero" }
+                }
+            },
+            .Uncompressed | .Zstandard | .Zlib => {
+                let expected_uncomp = compute_mip_level_bytes_checked(
+                    pixel_width, eff_h, eff_d, m_idx.to_u32(), total_layers, bw, bh, bpb,
+                )?
+                if lvl.uncompressed_byte_length != expected_uncomp {
+                    fail .CorruptStream { detail: "ktx2.lvl.uncomp_size" }
+                }
+                if scheme == .Uncompressed && lvl.byte_length != expected_uncomp {
+                    fail .CorruptStream { detail: "ktx2.raw_uncomp_mismatch" }
+                }
+            },
+        }
+        aggregate_payload = std.u64.checked_add(aggregate_payload, lvl.byte_length) catch {
+            _ => fail .LimitExceeded { limit: max_payload_bytes, declared: std.u64.MAX },
+        }
+        cursor = lvl_end
+    }
+    if cursor != total {
+        fail .TrailingBytes { count: total - cursor }
+    }
+
+    let total_copy = std.u64.checked_add(aggregate_payload, sgd_byte_length) catch {
+        _ => fail .LimitExceeded { limit: max_payload_bytes, declared: std.u64.MAX },
+    }
+    if total_copy > max_payload_bytes {
+        fail .LimitExceeded { limit: max_payload_bytes, declared: total_copy }
+    }
+
+    // 6. Validate BasisLZ SGD header and image slice bounds before copying payloads.
+    if scheme == .BasisLz {
+        validate_basislz_sgd(
+            bytes[sgd_byte_offset..(sgd_byte_offset + sgd_byte_length)],
+            level_lens.view_of(),
+            eff_d,
+            eff_layers,
+            face_count.to_u64(),
+            dfd.bytes_plane[1] == 8,
+        )?
+    }
+
+    // 7. Copy validated SGD and mip payloads.
+    let sgd = if sgd_byte_length == 0 {
+        Vec.new<u8>()
+    } else {
+        let sbuf = Vec.with_capacity<u8>(sgd_byte_length)
+        for b in bytes[sgd_byte_offset..(sgd_byte_offset + sgd_byte_length)] { sbuf.push(b) }
+        sbuf
+    }
+
+    let payloads = Vec.with_capacity<Vec<u8>>(actual_levels)
+    for lvl in levels {
+        let buf = Vec.with_capacity<u8>(lvl.byte_length)
+        for b in bytes[lvl.byte_offset..(lvl.byte_offset + lvl.byte_length)] { buf.push(b) }
+        payloads.push(move buf)
+    }
+
+    Ktx2File {
+        header: Ktx2Header {
+            vk_format,
+            type_size,
+            pixel_width,
+            pixel_height,
+            pixel_depth,
+            layer_count,
+            face_count,
+            level_count,
+            supercompression_scheme,
+            dfd_byte_offset,
+            dfd_byte_length,
+            kvd_byte_offset,
+            kvd_byte_length,
+            sgd_byte_offset,
+            sgd_byte_length,
+        },
+        levels: move levels,
+        dfd: move dfd,
+        kvd: move kvd,
+        sgd: move sgd,
+        level_payloads: move payloads,
+    }
+}
+
+/// Parse and strictly validate a KTX2 byte stream under the default aggregate payload cap.
+pub fn parse_ktx2(bytes: [u8]) -> Ktx2File fails { Error } {
+    parse_ktx2_with_limit(bytes, KTX2_DEFAULT_MAX_FILE_PAYLOAD_BYTES)?
+}
+
+/// Return the raw stored (potentially supercompressed) bytes of `mip_level`
+/// without transcoding, bounded by `max_level_bytes`.
+///
+/// Use this accessor to retrieve BasisLZ compressed slices alongside `f.sgd`
+/// for external or GPU transcoding.
+pub fn Ktx2File.compressed_level_payload(
+    f: Ktx2File,
+    mip_level: u64,
+    max_level_bytes: u64,
+) -> Vec<u8> fails { Error } {
+    if mip_level >= f.levels.len() {
+        fail .InvalidParam { field: "ktx2.mip_level" }
+    }
+    let payload = f.level_payloads[mip_level].view_of()
+    if payload.len() > max_level_bytes {
+        fail .LimitExceeded { limit: max_level_bytes, declared: payload.len() }
+    }
+    let out = Vec.with_capacity<u8>(payload.len())
+    for b in payload { out.push(b) }
+    out
+}
+
+/// Decompress one mip level from a parsed `Ktx2File` under `max_level_bytes`.
+///
+/// Supports `.Uncompressed`, `.Zstandard`, and `.Zlib` (enforcing exact dimension-derived
+/// output size and caller budget up to and beyond 64 MiB). For `.BasisLz`,
+/// returns `Error.Unsupported`; call `compressed_level_payload` to access the
+/// validated compressed slice and `f.sgd` codebooks.
+pub fn Ktx2File.decode_level(f: Ktx2File, mip_level: u64, max_level_bytes: u64) -> Vec<u8> fails { Error } {
+    if mip_level >= f.levels.len() {
+        fail .InvalidParam { field: "ktx2.mip_level" }
+    }
+    let idx = f.levels[mip_level]
+    let payload = f.level_payloads[mip_level].view_of()
+    let scheme = Ktx2Supercompression.from_code(f.header.supercompression_scheme)?
+    let source = validate_ktx2_dfd_and_scheme(f.header.vk_format, scheme, f.dfd)?
+
+    if scheme == .BasisLz {
+        fail .Unsupported { detail: "ktx2.basislz_cpu_transcode_unsupported" }
+    }
+
+    let eff_h = if f.header.pixel_height == 0 { 1 } else { f.header.pixel_height }
+    let eff_d = if f.header.pixel_depth == 0 { 1 } else { f.header.pixel_depth }
+    let eff_layers: u64 = if f.header.layer_count == 0 { 1 } else { f.header.layer_count.to_u64() }
+    let total_layers = std.u64.checked_mul(eff_layers, f.header.face_count.to_u64()) catch {
+        _ => fail .CorruptStream { detail: "ktx2.layer_overflow" },
+    }
+    let (bw, bh, bpb) = source_block_dims(source)
+    let expected = compute_mip_level_bytes_checked(
+        f.header.pixel_width, eff_h, eff_d, mip_level.to_u32(), total_layers, bw, bh, bpb,
+    )?
+    if idx.uncompressed_byte_length != expected {
+        fail .CorruptStream { detail: "ktx2.lvl.uncomp_size" }
+    }
+    if expected > max_level_bytes {
+        fail .LimitExceeded { limit: max_level_bytes, declared: expected }
+    }
+
+    match scheme {
+        .Uncompressed => {
+            if payload.len() != expected {
+                fail .CorruptStream { detail: "ktx2.raw_len" }
+            }
+            let out = Vec.with_capacity<u8>(expected)
+            for b in payload { out.push(b) }
+            out
+        },
+        .Zstandard => {
+            let dec = std.compress.zstd.decompress(payload, expected) catch {
+                _ => fail .CorruptStream { detail: "ktx2.zstd_level" },
+            }
+            if dec.len() != expected {
+                fail .CorruptStream { detail: "ktx2.zstd_len" }
+            }
+            dec
+        },
+        .Zlib => {
+            let max_blocks = std.num.max(
+                std.compress.deflate.DEFAULT_MAX_BLOCKS,
+                std.compress.deflate.stored_block_count(expected) * 4 + 64,
+            )
+            let dec = std.compress.deflate.inflate_into_exact(payload, expected, max_blocks) catch {
+                e => match e {
+                    .OutputTooLarge => fail .LimitExceeded { limit: expected, declared: expected + 1 },
+                    _ => fail .CorruptStream { detail: "ktx2.zlib_level" },
+                },
+            }
+            if dec.len() != expected {
+                fail .CorruptStream { detail: "ktx2.zlib_len" }
+            }
+            dec
+        },
+        .BasisLz => fail .Unsupported { detail: "ktx2.basislz_cpu_transcode_unsupported" },
+    }
+}

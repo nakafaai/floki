@@ -4,7 +4,7 @@
 
 ## WASM-aligned deterministic stack VM and `.fmod` container
 
-[vm.blood](vm.blood) implements the deterministic execution core:
+[vm/](vm/) implements the deterministic execution core across [`values.blood`](vm/values.blood), [`module.blood`](vm/module.blood), [`verify.blood`](vm/verify.blood), [`fmod.blood`](vm/fmod.blood), [`numeric.blood`](vm/numeric.blood), [`state.blood`](vm/state.blood), and [`exec.blood`](vm/exec.blood) (with colocated [`runtime_tests.blood`](vm/runtime_tests.blood)):
 
 - **Canonical IEEE-754 values (`ValType`, `Val`):** `i32`, `i64`, `f32`, and `f64` values where every floating-point operation, constant, memory load, and global store normalizes NaN bit patterns to canonical IEEE-754 quiet NaN (`0x7fc0_0000` for `f32`, `0x7ff8_0000_0000_0000` for `f64`) and enforces WASM signed-zero `min`/`max` semantics for bit-exact cross-architecture parity.
 - **Sandboxed paged linear memory (`LinearMemory`):** 64 KiB pages (`WASM_PAGE_BYTES = 65536`), bounded `initial_pages`/`max_pages` capped at `MAX_ABSOLUTE_MEMORY_PAGES`, explicit `grow(delta_pages)`, and overflow-safe bounds-checked little-endian loads and stores (`i8`, `u8`, `i16`, `u16`, `i32`, `i64`, `f32`, `f64`) returning `ScriptError.MemoryOutOfBounds` with zero host panics.
@@ -16,7 +16,7 @@ The encoder and decoder share entry limits and a 4,096-byte limit on each name. 
 
 ## Gameplay script DSL compiler
 
-[compiler.blood](compiler.blood) implements a full lexer, depth-bounded recursive-descent parser, type checker, and bytecode emitter (`compile_source`, `compile_to_fmod`):
+[compiler/](compiler/) implements a full lexer, depth-bounded recursive-descent parser, type checker, and bytecode emitter (`compile_source`, `compile_to_fmod`) across [`lexer.blood`](compiler/lexer.blood), [`ast.blood`](compiler/ast.blood), [`parser.blood`](compiler/parser.blood), [`builtins.blood`](compiler/builtins.blood), [`expr.blood`](compiler/expr.blood), and [`emit.blood`](compiler/emit.blood) (with colocated [`compile_tests.blood`](compiler/compile_tests.blood)):
 
 - Declarations: `memory`, `global`, `const`, `import`, `fn`, and `export fn`.
 - Statements and expressions: typed or inferred `let` bindings, local and global reassignment (`=`, `+=`, `-=`, `*=`), `if`/`else if`/`else`, `while`, `break`, `continue`, `return`, unary `-`/`!`, binary arithmetic, bitwise, comparison, short-circuit `&&`/`||`, direct and host function calls, conversions (`to_i32`, `to_i64`, `to_f32`, `to_f64`), math intrinsics (`abs`, `sqrt`, `min`, `max`, `select`), and linear memory intrinsics (`mem_load_i32`, `mem_store_i32`, `mem_load_i64`, `mem_store_i64`, `mem_load_f32`, `mem_store_f32`, `mem_load_f64`, `mem_store_f64`, `mem_load_u8`, `mem_store_u8`, `mem_size`, `mem_grow`).
