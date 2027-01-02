@@ -1,0 +1,438 @@
+/// Apple Silicon Metal 3.1 hardware rasterization + single-encoder TBDR
+/// `MTLStorageModeMemoryless` (`0 B` DRAM) render pass, Bloom compute pass,
+/// and Post-Present + HUD pass compilation, target allocation, and encoding.
+namespace floki_gpu
+
+priv const PRESENT_GROUP_EDGE: u64 = 8
+priv const RING_OFF_HUD_VERTS: u64 = 4352
+
+priv struct WorldPipelines {
+    shadow: floki_mtl.Object
+    visbuf: floki_mtl.Object
+    tbdr_resolve: floki_mtl.Object
+    bloom_down: floki_mtl.Object
+    bloom_up: floki_mtl.Object
+    post: floki_mtl.Object
+    hud: floki_mtl.Object
+    depth_revz_write: floki_mtl.Object
+    depth_always_nowrite: floki_mtl.Object
+}
+
+priv struct WorldTargets {
+    shadow_atlas: floki_mtl.Object
+    visbuf_memless: floki_mtl.Object
+    depth_memless: floki_mtl.Object
+    hdr_tex: floki_mtl.Object
+    bloom_down_tex: floki_mtl.Object
+    bloom_up_tex: floki_mtl.Object
+    present_tex: floki_mtl.Object
+    rgba_readback: floki_mtl.Buffer
+    readback_row_bytes: u64
+    memoryless_dram_bytes: u64
+}
+
+priv struct ResidentCatalogBuffers {
+    vertex: floki_mtl.Buffer
+    index: floki_mtl.Buffer
+    meshlet: floki_mtl.Buffer
+    material: floki_mtl.Buffer
+    material_ext: floki_mtl.Buffer
+    textures: Vec<floki_mtl.Object>
+    index_count: u64
+    meshlet_tri_counts: Vec<u32>
+}
+
+priv fn present_compile_pipelines(device: floki_mtl.Object) -> WorldPipelines
+    needs { ApplePresentHost } fails { floki_pass.MetalError } {
+    let lib = floki_mtl.metal_library(device, gpu_world_metal_source(), false)?
+    defer floki_mtl.Runtime.release(lib)
+    let shadow = present_build_render_pso(
+        device, lib, GPU_WORLD_METAL_ENTRY_SHADOW_VS, .None,
+        0, 0, 0, 0, MTL_FMT_DEPTH32_FLOAT, false,
+    )?
+    errdefer floki_mtl.Runtime.release(shadow)
+    let visbuf = present_build_render_pso(
+        device, lib, GPU_WORLD_METAL_ENTRY_VISBUF_VS, .Some(GPU_WORLD_METAL_ENTRY_VISBUF_FS),
+        MTL_FMT_R32_UINT, MTL_COLOR_WRITE_ALL,
+        MTL_FMT_RGBA16_FLOAT, MTL_COLOR_WRITE_NONE,
+        MTL_FMT_DEPTH32_FLOAT, false,
+    )?
+    errdefer floki_mtl.Runtime.release(visbuf)
+    let tbdr_resolve = present_build_render_pso(
+        device, lib, GPU_WORLD_METAL_ENTRY_FULLSCREEN_VS, .Some(GPU_WORLD_METAL_ENTRY_TBDR_RESOLVE_FS),
+        MTL_FMT_R32_UINT, MTL_COLOR_WRITE_NONE,
+        MTL_FMT_RGBA16_FLOAT, MTL_COLOR_WRITE_ALL,
+        MTL_FMT_DEPTH32_FLOAT, false,
+    )?
+    errdefer floki_mtl.Runtime.release(tbdr_resolve)
+    let bloom_down = floki_mtl.metal_pipeline(device, lib, GPU_WORLD_METAL_ENTRY_BLOOM_DOWN_CS)?
+    errdefer floki_mtl.Runtime.release(bloom_down)
+    let bloom_up = floki_mtl.metal_pipeline(device, lib, GPU_WORLD_METAL_ENTRY_BLOOM_UP_CS)?
+    errdefer floki_mtl.Runtime.release(bloom_up)
+    let post = present_build_render_pso(
+        device, lib, GPU_WORLD_METAL_ENTRY_FULLSCREEN_VS, .Some(GPU_WORLD_METAL_ENTRY_POST_FS),
+        MTL_FMT_BGRA8_UNORM, MTL_COLOR_WRITE_ALL, 0, 0, 0, false,
+    )?
+    errdefer floki_mtl.Runtime.release(post)
+    let hud = present_build_render_pso(
+        device, lib, GPU_WORLD_METAL_ENTRY_HUD_VS, .Some(GPU_WORLD_METAL_ENTRY_HUD_FS),
+        MTL_FMT_BGRA8_UNORM, MTL_COLOR_WRITE_ALL, 0, 0, 0, true,
+    )?
+    errdefer floki_mtl.Runtime.release(hud)
+    let depth_revz_write = present_build_depth_state(device, MTL_COMPARE_GREATER_EQUAL, true)?
+    errdefer floki_mtl.Runtime.release(depth_revz_write)
+    let depth_always_nowrite = present_build_depth_state(device, MTL_COMPARE_ALWAYS, false)?
+    WorldPipelines {
+        shadow, visbuf, tbdr_resolve, bloom_down, bloom_up, post, hud,
+        depth_revz_write, depth_always_nowrite,
+    }
+}
+
+priv fn present_release_pipelines(move p: WorldPipelines) needs { floki_mtl.Runtime } {
+    if std.os.target() is .MacOs {
+        floki_mtl.Runtime.release(p.depth_always_nowrite)
+        floki_mtl.Runtime.release(p.depth_revz_write)
+        floki_mtl.Runtime.release(p.hud)
+        floki_mtl.Runtime.release(p.post)
+        floki_mtl.Runtime.release(p.bloom_up)
+        floki_mtl.Runtime.release(p.bloom_down)
+        floki_mtl.Runtime.release(p.tbdr_resolve)
+        floki_mtl.Runtime.release(p.visbuf)
+        floki_mtl.Runtime.release(p.shadow)
+    }
+}
+
+priv fn present_alloc_targets(
+    memory: floki_mtl.MetalMemory,
+    mut cost: floki_mtl.Reservation,
+    extent: floki_core.Extent,
+    shadow_size: u32,
+) -> WorldTargets needs { ApplePresentHost } fails { floki_pass.MetalError } {
+    let w = extent.width.to_u64()
+    let h = extent.height.to_u64()
+    let bw = std.num.max(w / 2, 1u64)
+    let bh = std.num.max(h / 2, 1u64)
+    let sw = shadow_size.to_u64() * WORLD_SHADOW_ATLAS_COLS.to_u64()
+    let sh = shadow_size.to_u64() * WORLD_SHADOW_ATLAS_ROWS.to_u64()
+
+    let shadow_atlas = present_alloc_mtl_tex2d(
+        memory.device, MTL_FMT_DEPTH32_FLOAT, sw, sh, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RT_READ,
+    )?
+    errdefer floki_mtl.Runtime.release(shadow_atlas)
+
+    // Measure live MTLDevice.currentAllocatedSize before/after creating the two
+    // Apple Silicon TBDR memoryless attachments to verify 0 B physical DRAM consumption.
+    let alloc_before = floki_mtl.RayMetal.current(memory.device)
+    let visbuf_memless = present_alloc_mtl_tex2d(
+        memory.device, MTL_FMT_R32_UINT, w, h, MTL_STORAGE_MEMORYLESS, MTL_TEX_USAGE_RT,
+    )?
+    errdefer floki_mtl.Runtime.release(visbuf_memless)
+    let depth_memless = present_alloc_mtl_tex2d(
+        memory.device, MTL_FMT_DEPTH32_FLOAT, w, h, MTL_STORAGE_MEMORYLESS, MTL_TEX_USAGE_RT,
+    )?
+    errdefer floki_mtl.Runtime.release(depth_memless)
+    let alloc_after = floki_mtl.RayMetal.current(memory.device)
+    let delta = if alloc_after >= alloc_before { alloc_after - alloc_before } else { 0u64 }
+    let vis_alloc = floki_mtl.RayMetal.allocated(visbuf_memless)
+    let dep_alloc = floki_mtl.RayMetal.allocated(depth_memless)
+    let memoryless_dram_bytes = delta + vis_alloc + dep_alloc
+
+    let hdr_tex = present_alloc_mtl_tex2d(
+        memory.device, MTL_FMT_RGBA16_FLOAT, w, h, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RT_READ,
+    )?
+    errdefer floki_mtl.Runtime.release(hdr_tex)
+    let bloom_down_tex = present_alloc_mtl_tex2d(
+        memory.device, MTL_FMT_RGBA16_FLOAT, bw, bh, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RW,
+    )?
+    errdefer floki_mtl.Runtime.release(bloom_down_tex)
+    let bloom_up_tex = present_alloc_mtl_tex2d(
+        memory.device, MTL_FMT_RGBA16_FLOAT, w, h, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RW,
+    )?
+    errdefer floki_mtl.Runtime.release(bloom_up_tex)
+    let present_tex = present_alloc_mtl_tex2d(
+        memory.device, MTL_FMT_BGRA8_UNORM, w, h, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RT_READ,
+    )?
+    errdefer floki_mtl.Runtime.release(present_tex)
+
+    let readback_row_bytes = present_align_256(w * 4u64)
+    let rgba_readback = floki_mtl.metal_buffer(
+        memory, mut cost, readback_row_bytes * h, floki_mtl.SHARED, .Output,
+    )?
+    WorldTargets {
+        shadow_atlas, visbuf_memless, depth_memless, hdr_tex, bloom_down_tex, bloom_up_tex,
+        present_tex, rgba_readback, readback_row_bytes, memoryless_dram_bytes,
+    }
+}
+
+priv fn present_release_targets(move t: WorldTargets) needs { ApplePresentHost } {
+    if std.os.target() is .MacOs {
+        floki_mtl.Runtime.release(t.rgba_readback.object)
+        floki_mtl.Runtime.release(t.present_tex)
+        floki_mtl.Runtime.release(t.bloom_up_tex)
+        floki_mtl.Runtime.release(t.bloom_down_tex)
+        floki_mtl.Runtime.release(t.hdr_tex)
+        floki_mtl.Runtime.release(t.depth_memless)
+        floki_mtl.Runtime.release(t.visbuf_memless)
+        floki_mtl.Runtime.release(t.shadow_atlas)
+    }
+}
+
+priv fn present_release_resident(
+    mut cost: floki_mtl.Reservation, move resident: Option<ResidentCatalogBuffers>,
+) needs { ApplePresentHost } {
+    let .Some(r) = move resident else { return }
+    let freed = r.vertex.allocation + r.index.allocation + r.meshlet.allocation +
+        r.material.allocation + r.material_ext.allocation
+    if std.os.target() is .MacOs {
+        for tex in r.textures { floki_mtl.Runtime.release(tex) }
+        floki_mtl.Runtime.release(r.material_ext.object)
+        floki_mtl.Runtime.release(r.material.object)
+        floki_mtl.Runtime.release(r.meshlet.object)
+        floki_mtl.Runtime.release(r.index.object)
+        floki_mtl.Runtime.release(r.vertex.object)
+    }
+    if cost.owned >= freed { cost.owned -= freed } else { cost.owned = 0 }
+}
+
+priv fn present_dispatch_2d(encoder: floki_mtl.Object, width: u64, height: u64)
+    needs { floki_mtl.RayMetal } {
+    let groups = floki_mtl.Size {
+        width: (width + PRESENT_GROUP_EDGE - 1) / PRESENT_GROUP_EDGE,
+        height: (height + PRESENT_GROUP_EDGE - 1) / PRESENT_GROUP_EDGE,
+        depth: 1,
+    }
+    let threads = floki_mtl.Size { width: PRESENT_GROUP_EDGE, height: PRESENT_GROUP_EDGE, depth: 1 }
+    floki_mtl.RayMetal.dispatch(encoder, move groups, move threads)
+}
+
+priv fn pack_push_u32x4(a: u32, b: u32, c: u32, d: u32) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let vals: [u32; 4] = [a, b, c, d]
+    for i in 0u64..4u64 {
+        let v = vals[i]
+        out[i * 4 + 0] = (v & 0xffu32).to_u8()
+        out[i * 4 + 1] = ((v >> 8u32) & 0xffu32).to_u8()
+        out[i * 4 + 2] = ((v >> 16u32) & 0xffu32).to_u8()
+        out[i * 4 + 3] = ((v >> 24u32) & 0xffu32).to_u8()
+    }
+    out
+}
+
+priv fn present_encode_offscreen_tbdr(
+    session: AppleWorldPresenter,
+    command: floki_mtl.Object,
+    resident: view ResidentCatalogBuffers,
+    base: u64,
+) needs { ApplePresentHost } fails { floki_pass.MetalError } {
+    if !(std.os.target() is .MacOs) { fail .UnsupportedHost }
+    let w = session.extent.width.to_u64()
+    let h = session.extent.height.to_u64()
+    let bw = std.num.max(w / 2, 1u64)
+    let bh = std.num.max(h / 2, 1u64)
+    let s = session.shadow_size.to_u64()
+    let u = session.uniform_ring.object
+
+    // Pass 0: Hardware Rasterization Reverse-Z Shadow Atlas (2 tiles in 1 render pass).
+    {
+        let .Some(rp) = ApplePresentCalls.new_render_pass_desc(ApplePresentCalls.render_pass_class()) else {
+            fail .Missing { at: .Encoder }
+        }
+        let .Some(da) = ApplePresentCalls.rp_depth_attachment(rp) else { fail .Missing { at: .Encoder } }
+        ApplePresentCalls.att_set_texture(da, session.targets.shadow_atlas)
+        ApplePresentCalls.att_set_load(da, MTL_LOAD_CLEAR)
+        ApplePresentCalls.att_set_store(da, MTL_STORE_STORE)
+        ApplePresentCalls.att_set_clear_depth(da, 0.0)
+        present_attach_render_counters(rp, session.counter_sampler, 0, true)
+
+        let .Some(enc) = ApplePresentCalls.render_encoder(command, rp) else {
+            fail .Missing { at: .Encoder }
+        }
+        defer floki_mtl.Metal.end(enc)
+        ApplePresentCalls.enc_set_pipeline(enc, session.pipelines.shadow)
+        ApplePresentCalls.enc_set_depth(enc, session.pipelines.depth_revz_write)
+        ApplePresentCalls.enc_set_cull(enc, MTL_CULL_NONE)
+        ApplePresentCalls.enc_set_winding(enc, MTL_WINDING_CCW)
+        ApplePresentCalls.enc_set_vertex_buf(enc, resident.vertex.object, 0, 0)
+        ApplePresentCalls.enc_set_vertex_buf(enc, resident.index.object, 0, 1)
+        ApplePresentCalls.enc_set_vertex_buf(enc, u, base + RING_OFF_DRAWS, 2)
+        ApplePresentCalls.enc_set_vertex_buf(enc, u, base + RING_OFF_JOINTS, 3)
+        ApplePresentCalls.enc_set_vertex_buf(enc, u, base + RING_OFF_SHADOW_SLOTS, 4)
+
+        let vp0 = MtlViewport {
+            origin_x: 0.0, origin_y: 0.0, width: s.to_f64(), height: s.to_f64(), znear: 0.0, zfar: 1.0,
+        }
+        let sc0 = MtlScissorRect { x: 0, y: 0, width: s, height: s }
+        ApplePresentCalls.enc_set_viewport(enc, move vp0)
+        ApplePresentCalls.enc_set_scissor(enc, move sc0)
+        ApplePresentCalls.enc_set_vertex_buf(enc, u, base + RING_OFF_PUSH_SHADOW0, 5)
+        ApplePresentCalls.enc_draw(enc, MTL_PRIMITIVE_TRIANGLE, 0, resident.index_count)
+
+        let vp1 = MtlViewport {
+            origin_x: s.to_f64(), origin_y: 0.0, width: s.to_f64(), height: s.to_f64(), znear: 0.0, zfar: 1.0,
+        }
+        let sc1 = MtlScissorRect { x: s, y: 0, width: s, height: s }
+        ApplePresentCalls.enc_set_viewport(enc, move vp1)
+        ApplePresentCalls.enc_set_scissor(enc, move sc1)
+        ApplePresentCalls.enc_set_vertex_buf(enc, u, base + RING_OFF_PUSH_SHADOW1, 5)
+        ApplePresentCalls.enc_draw(enc, MTL_PRIMITIVE_TRIANGLE, 0, resident.index_count)
+    }
+
+    // Pass 1: Single Fused Apple Silicon TBDR On-Chip Tile Pass (0 B VisBuf + Depth DRAM!).
+    {
+        let .Some(rp) = ApplePresentCalls.new_render_pass_desc(ApplePresentCalls.render_pass_class()) else {
+            fail .Missing { at: .Encoder }
+        }
+        let .Some(cats) = ApplePresentCalls.color_attachments(rp) else { fail .Missing { at: .Encoder } }
+        let .Some(ca0) = floki_mtl.Collection.item(cats, 0) else { fail .Missing { at: .Encoder } }
+        let .Some(ca1) = floki_mtl.Collection.item(cats, 1) else { fail .Missing { at: .Encoder } }
+        let .Some(da) = ApplePresentCalls.rp_depth_attachment(rp) else { fail .Missing { at: .Encoder } }
+
+        ApplePresentCalls.att_set_texture(ca0, session.targets.visbuf_memless)
+        ApplePresentCalls.att_set_load(ca0, MTL_LOAD_CLEAR)
+        ApplePresentCalls.att_set_store(ca0, MTL_STORE_DONT_CARE)
+        let zero_clear = MtlClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 }
+        ApplePresentCalls.att_set_clear_color(ca0, move zero_clear)
+
+        ApplePresentCalls.att_set_texture(ca1, session.targets.hdr_tex)
+        ApplePresentCalls.att_set_load(ca1, MTL_LOAD_DONT_CARE)
+        ApplePresentCalls.att_set_store(ca1, MTL_STORE_STORE)
+
+        ApplePresentCalls.att_set_texture(da, session.targets.depth_memless)
+        ApplePresentCalls.att_set_load(da, MTL_LOAD_CLEAR)
+        ApplePresentCalls.att_set_store(da, MTL_STORE_DONT_CARE)
+        ApplePresentCalls.att_set_clear_depth(da, 0.0)
+        present_attach_render_counters(rp, session.counter_sampler, 1, false)
+
+        let .Some(enc) = ApplePresentCalls.render_encoder(command, rp) else {
+            fail .Missing { at: .Encoder }
+        }
+        defer floki_mtl.Metal.end(enc)
+        let vp = MtlViewport {
+            origin_x: 0.0, origin_y: 0.0, width: w.to_f64(), height: h.to_f64(), znear: 0.0, zfar: 1.0,
+        }
+        let sc = MtlScissorRect { x: 0, y: 0, width: w, height: h }
+        ApplePresentCalls.enc_set_viewport(enc, move vp)
+        ApplePresentCalls.enc_set_scissor(enc, move sc)
+
+        // Subpass A: Hardware Raster Visibility Buffer (vs_visbuf + fs_visbuf) -> on-chip color[0]
+        ApplePresentCalls.enc_set_pipeline(enc, session.pipelines.visbuf)
+        ApplePresentCalls.enc_set_depth(enc, session.pipelines.depth_revz_write)
+        ApplePresentCalls.enc_set_cull(enc, MTL_CULL_BACK)
+        ApplePresentCalls.enc_set_winding(enc, MTL_WINDING_CCW)
+        ApplePresentCalls.enc_set_vertex_buf(enc, resident.vertex.object, 0, 0)
+        ApplePresentCalls.enc_set_vertex_buf(enc, resident.index.object, 0, 1)
+        ApplePresentCalls.enc_set_vertex_buf(enc, u, base + RING_OFF_DRAWS, 2)
+        ApplePresentCalls.enc_set_vertex_buf(enc, u, base + RING_OFF_JOINTS, 3)
+        ApplePresentCalls.enc_set_vertex_buf(enc, resident.meshlet.object, 0, 4)
+        ApplePresentCalls.enc_set_vertex_buf(enc, u, base + RING_OFF_FRAME_UNIFORMS, 5)
+        for mi in 0u64..resident.meshlet_tri_counts.len() {
+            let push = pack_push_u32x4(0u32, mi.to_u32(), 0u32, 0u32)
+            ApplePresentCalls.enc_set_vertex_bytes(enc, push, 16, 6)
+            ApplePresentCalls.enc_draw(
+                enc, MTL_PRIMITIVE_TRIANGLE, 0, resident.meshlet_tri_counts[mi].to_u64() * 3u64,
+            )
+        }
+
+        // Subpass B (same encoder): On-Chip TBDR Tile Resolve reading [[color(0)]] -> [[color(1)]]
+        ApplePresentCalls.enc_set_pipeline(enc, session.pipelines.tbdr_resolve)
+        ApplePresentCalls.enc_set_depth(enc, session.pipelines.depth_always_nowrite)
+        ApplePresentCalls.enc_set_cull(enc, MTL_CULL_NONE)
+        ApplePresentCalls.enc_set_fragment_buf(enc, u, base + RING_OFF_FRAME_UNIFORMS, 0)
+        ApplePresentCalls.enc_set_fragment_buf(enc, u, base + RING_OFF_POST_FX, 1)
+        ApplePresentCalls.enc_set_fragment_buf(enc, resident.vertex.object, 0, 2)
+        ApplePresentCalls.enc_set_fragment_buf(enc, resident.index.object, 0, 3)
+        ApplePresentCalls.enc_set_fragment_buf(enc, u, base + RING_OFF_DRAWS, 4)
+        ApplePresentCalls.enc_set_fragment_buf(enc, u, base + RING_OFF_JOINTS, 5)
+        ApplePresentCalls.enc_set_fragment_buf(enc, resident.material.object, 0, 6)
+        ApplePresentCalls.enc_set_fragment_buf(enc, resident.material_ext.object, 0, 7)
+        ApplePresentCalls.enc_set_fragment_buf(enc, resident.meshlet.object, 0, 8)
+        ApplePresentCalls.enc_set_fragment_buf(enc, u, base + RING_OFF_LIGHTS, 9)
+        ApplePresentCalls.enc_set_fragment_buf(enc, u, base + RING_OFF_SHADOW_SLOTS, 10)
+        ApplePresentCalls.enc_set_fragment_tex(enc, session.targets.shadow_atlas, 0)
+        for ti in 0u64..8u64 {
+            let slot = if ti < resident.textures.len() { ti } else { 0u64 }
+            ApplePresentCalls.enc_set_fragment_tex(enc, resident.textures[slot], 1 + ti)
+        }
+        ApplePresentCalls.enc_draw(enc, MTL_PRIMITIVE_TRIANGLE, 0, 3)
+    }
+
+    // Pass 2: Canonical 13-tap Karis Bloom Downsample (`cs_bloom_down`).
+    {
+        let enc = present_begin_timed_compute(command, session.counter_sampler, 2)?
+        defer present_end_timed_compute(enc, session.counter_sampler, 2)
+        floki_mtl.RayMetal.bind_pipeline(enc, session.pipelines.bloom_down)
+        floki_mtl.RayMetal.bind_buffer(enc, u, base + RING_OFF_POST_FX, 0)
+        floki_mtl.RayMetal.bind_buffer(enc, u, base + RING_OFF_PUSH_BLOOM0, 1)
+        floki_mtl.Textures.bind_texture(enc, session.targets.hdr_tex, 0)
+        floki_mtl.Textures.bind_texture(enc, session.targets.bloom_down_tex, 1)
+        present_dispatch_2d(enc, bw, bh)
+    }
+
+    // Pass 3: Canonical 9-tap Tent Bloom Upsample (`cs_bloom_up`).
+    {
+        let enc = present_begin_timed_compute(command, session.counter_sampler, 3)?
+        defer present_end_timed_compute(enc, session.counter_sampler, 3)
+        floki_mtl.RayMetal.bind_pipeline(enc, session.pipelines.bloom_up)
+        floki_mtl.Textures.bind_texture(enc, session.targets.hdr_tex, 0)
+        floki_mtl.Textures.bind_texture(enc, session.targets.bloom_down_tex, 1)
+        floki_mtl.Textures.bind_texture(enc, session.targets.bloom_up_tex, 2)
+        present_dispatch_2d(enc, w, h)
+    }
+}
+
+priv fn present_encode_post_and_hud(
+    session: AppleWorldPresenter,
+    command: floki_mtl.Object,
+    resident: view ResidentCatalogBuffers,
+    base: u64,
+    target_tex: floki_mtl.Object,
+    target_w: u64,
+    target_h: u64,
+    hud_vert_count: u64,
+) needs { ApplePresentHost } fails { floki_pass.MetalError } {
+    if !(std.os.target() is .MacOs) { fail .UnsupportedHost }
+    let u = session.uniform_ring.object
+    let .Some(rp) = ApplePresentCalls.new_render_pass_desc(ApplePresentCalls.render_pass_class()) else {
+        fail .Missing { at: .Encoder }
+    }
+    let .Some(cats) = ApplePresentCalls.color_attachments(rp) else { fail .Missing { at: .Encoder } }
+    let .Some(ca0) = floki_mtl.Collection.item(cats, 0) else { fail .Missing { at: .Encoder } }
+    ApplePresentCalls.att_set_texture(ca0, target_tex)
+    ApplePresentCalls.att_set_load(ca0, MTL_LOAD_DONT_CARE)
+    ApplePresentCalls.att_set_store(ca0, MTL_STORE_STORE)
+    present_attach_render_counters(rp, session.counter_sampler, 4, false)
+
+    let .Some(enc) = ApplePresentCalls.render_encoder(command, rp) else {
+        fail .Missing { at: .Encoder }
+    }
+    defer floki_mtl.Metal.end(enc)
+    let vp = MtlViewport {
+        origin_x: 0.0, origin_y: 0.0,
+        width: target_w.to_f64(), height: target_h.to_f64(), znear: 0.0, zfar: 1.0,
+    }
+    let sc = MtlScissorRect { x: 0, y: 0, width: target_w, height: target_h }
+    ApplePresentCalls.enc_set_viewport(enc, move vp)
+    ApplePresentCalls.enc_set_scissor(enc, move sc)
+    ApplePresentCalls.enc_set_cull(enc, MTL_CULL_NONE)
+
+    // Pass 4A: AgX / ACES2 / Neutral + 8x8 Bayer VHS Post-Present (`fs_post_present`).
+    ApplePresentCalls.enc_set_pipeline(enc, session.pipelines.post)
+    ApplePresentCalls.enc_set_fragment_buf(enc, u, base + RING_OFF_FRAME_UNIFORMS, 0)
+    ApplePresentCalls.enc_set_fragment_buf(enc, u, base + RING_OFF_POST_FX, 1)
+    ApplePresentCalls.enc_set_fragment_tex(enc, session.targets.hdr_tex, 0)
+    ApplePresentCalls.enc_set_fragment_tex(enc, session.targets.bloom_up_tex, 1)
+    ApplePresentCalls.enc_draw(enc, MTL_PRIMITIVE_TRIANGLE, 0, 3)
+
+    // Pass 4B: Optional straight-alpha HUD overlay (`vs_hud` + `fs_hud`).
+    if hud_vert_count >= 3 {
+        ApplePresentCalls.enc_set_pipeline(enc, session.pipelines.hud)
+        ApplePresentCalls.enc_set_vertex_buf(enc, u, base + RING_OFF_HUD_VERTS, 0)
+        let hud_push = pack_push_u32x4(0u32, 0u32, 0u32, GPU_TEX_NONE)
+        ApplePresentCalls.enc_set_fragment_bytes(enc, hud_push, 16, 0)
+        for ti in 0u64..8u64 {
+            let slot = if ti < resident.textures.len() { ti } else { 0u64 }
+            ApplePresentCalls.enc_set_fragment_tex(enc, resident.textures[slot], ti)
+        }
+        ApplePresentCalls.enc_draw(enc, MTL_PRIMITIVE_TRIANGLE, 0, hud_vert_count)
+    }
+}
