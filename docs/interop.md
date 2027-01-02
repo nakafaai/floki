@@ -78,9 +78,9 @@ Select these APIs explicitly. The scene dispatcher accepts the ordered ABI layer
 From the workspace root, run these CPU examples with Blood 0.0.30 after fetching the locked packages.
 
 ```sh
-blood --frozen test pkg/interop/glb_interchange_tests.blood pkg/interop/glb_world_tests.blood
-blood --frozen test pkg/interop/stage_tests.blood pkg/interop/stage_volume_tests.blood
-blood --frozen test pkg/interop/volume_archive_tests.blood pkg/interop/volume_sdf_tests.blood
+blood --frozen test pkg/interop/glb/interchange_tests.blood pkg/interop/glb/world_tests.blood
+blood --frozen test pkg/interop/stage/codec_tests.blood pkg/interop/stage/volume_tests.blood
+blood --frozen test pkg/interop/volume/archive_tests.blood pkg/interop/volume/sdf_tests.blood
 ```
 
 The tests use the calibration studio, hand-authored binary controls and analytic distance checks. Reference values come from earlier Windows checks of representative assets with Khronos glTF Validator 2.0.0-dev.3.10, Three.js 0.187.0, OpenUSD 26.03 and OpenVDB 13.0. No renderer or GPU is required.

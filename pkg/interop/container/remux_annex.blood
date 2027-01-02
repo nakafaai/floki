@@ -1,0 +1,402 @@
+/// Streaming fast-start ISO-BMFF remuxer for raw Annex-B elementary streams (HEVC / AVC).
+/// Uses bounded 64 KiB pinned `MovWindow` reads and two-pass streaming emission so
+/// multi-gigabyte inputs never load into RAM and automatically promote to `co64`.
+namespace floki_interop
+
+priv const STREAM_MOOV_LIMIT: u64 = 67_108_864u64
+priv const STREAM_MAX_FRAMES: u64 = 1_000_000u64
+
+@derive(Copy)
+priv struct AnnexNalSpan {
+    priv start: u64
+    priv end: u64
+    priv b0: u8
+    priv b1: u8
+    priv b2: u8
+    priv terminal_epb: bool = false
+}
+
+priv fn annex_detect_codec(b0: u8, b1: u8) -> Option<MuxCodec> {
+    if (b0 & 0x80u8) != 0u8 { return .None }
+    let hevc_type = hevc_nal_type(b0)
+    if (hevc_type == 32u8 || hevc_type == 33u8 || hevc_type == 34u8 || hevc_type == 35u8)
+        && (b0 & 1u8) == 0u8 && b1 == 1u8
+    {
+        return .Some(.Hevc)
+    }
+    let avc_type = b0 & 31u8
+    if (avc_type == 7u8 && (b0 & 0x60u8) != 0u8) || b0 == 0x09u8 {
+        return .Some(.H264)
+    }
+    .None
+}
+
+// Stream all Annex-B NAL unit spans from a pinned MovWindow in 64 KiB chunks.
+// Handles 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) start codes across 64 KiB
+// boundaries, records terminal `00 00 03` at EOF for active-PPS CABAC verification
+// (ITU-T H.264 section 7.4.1), and rejects illegal `00 00 02` and `00 00 03 XX` (`XX > 3`).
+priv fn scan_annex_window(
+    mut input: MovWindow,
+    accept: AnnexNalSpan -> () fails E,
+) needs { MovSource } fails { MovDeliveryError, E } {
+    let pos = 0u64
+    let end = input.length
+    let zeros = 0u64
+    let in_nal = false
+    let after_epb = false
+    let nal_start = 0u64
+    let b0 = 0u8
+    let b1 = 0u8
+    let b2 = 0u8
+    let got = 0u8
+    while pos < end {
+        let piece = mov_piece(mut input, pos, end) catch { reason => fail .Master(reason) }
+        let base = pos
+        let len = piece.len()
+        for i in 0..len {
+            let byte = piece[i]
+            let at = base + i
+            if after_epb {
+                after_epb = false
+                if byte > 3u8 { fail .Master(.Sample) }
+            }
+            if byte == 0u8 {
+                if in_nal && got < 3u8 {
+                    if got == 0u8 { b0 = 0u8 }
+                    else if got == 1u8 { b1 = 0u8 }
+                    else { b2 = 0u8 }
+                    got += 1u8
+                }
+                zeros += 1u64
+                continue
+            }
+            if byte == 1u8 && zeros >= 2u64 {
+                if in_nal {
+                    let nal_end = at - zeros
+                    if nal_end > nal_start {
+                        accept(AnnexNalSpan { start: nal_start, end: nal_end, b0, b1, b2 })?
+                    }
+                }
+                in_nal = true
+                after_epb = false
+                nal_start = at + 1u64
+                b0 = 0u8
+                b1 = 0u8
+                b2 = 0u8
+                got = 0u8
+                zeros = 0u64
+                continue
+            }
+            if in_nal && (zeros > 2u64 || (zeros == 2u64 && byte == 2u8)) {
+                fail .Master(.Sample)
+            }
+            if in_nal && zeros == 2u64 && byte == 3u8 {
+                after_epb = true
+            }
+            if in_nal && got < 3u8 {
+                if got == 0u8 { b0 = byte }
+                else if got == 1u8 { b1 = byte }
+                else { b2 = byte }
+                got += 1u8
+            }
+            zeros = 0u64
+        }
+        pos += len
+    }
+    if in_nal {
+        let nal_end = end - zeros
+        if nal_end > nal_start {
+            accept(AnnexNalSpan {
+                start: nal_start, end: nal_end, b0, b1, b2, terminal_epb: after_epb,
+            })?
+        }
+    }
+}
+
+priv fn annex_is_vcl(codec: MuxCodec, b0: u8) -> bool {
+    match codec {
+        .H264 => {
+            let k = b0 & 31u8
+            k >= 1u8 && k <= 5u8
+        }
+        .Hevc => hevc_nal_type(b0) <= 31u8
+    }
+}
+
+priv fn annex_is_param_or_aud(codec: MuxCodec, b0: u8) -> bool {
+    match codec {
+        .H264 => {
+            let k = b0 & 31u8
+            k == 7u8 || k == 8u8 || k == 9u8
+        }
+        .Hevc => {
+            let k = hevc_nal_type(b0)
+            k == 32u8 || k == 33u8 || k == 34u8 || k == 35u8
+        }
+    }
+}
+
+priv fn annex_is_sync_vcl(codec: MuxCodec, b0: u8) -> bool {
+    match codec {
+        .H264 => (b0 & 31u8) == 5u8
+        .Hevc => hevc_nal_is_irap(hevc_nal_type(b0))
+    }
+}
+
+priv fn annex_starts_new_au(codec: MuxCodec, span: AnnexNalSpan) -> bool {
+    match codec {
+        .H264 => {
+            let k = span.b0 & 31u8
+            if k == 6u8 || k == 7u8 || k == 8u8 || k == 9u8 { return true }
+            if k >= 1u8 && k <= 5u8 { return (span.b1 & 0x80u8) != 0u8 }
+            false
+        }
+        .Hevc => {
+            let k = hevc_nal_type(span.b0)
+            if k == 32u8 || k == 33u8 || k == 34u8 || k == 35u8 || k == 39u8
+                || (k >= 41u8 && k <= 44u8) || (k >= 48u8 && k <= 55u8)
+            {
+                return true
+            }
+            if k <= 31u8 { return (span.b2 & 0x80u8) != 0u8 }
+            false
+        }
+    }
+}
+
+priv struct AnnexIndex {
+    priv codec: Option<MuxCodec> = .None
+    priv vps: Vec<u8> = []
+    priv sps: Vec<u8> = []
+    priv pps: Vec<u8> = []
+    priv sizes: Vec<u32> = []
+    priv sync: Vec<u32> = []
+    priv payload_bytes: u64 = 0u64
+    priv au_has_vcl: bool = false
+    priv au_size: u64 = 0u64
+    priv au_sync: bool = false
+}
+
+priv fn annex_flush_au(mut idx: AnnexIndex) fails { MovDeliveryError } {
+    if !idx.au_has_vcl { return }
+    if idx.au_size == 0u64 || idx.au_size > std.u32.MAX.to_u64() { fail .Limit }
+    if idx.sizes.len() >= STREAM_MAX_FRAMES { fail .Limit }
+    idx.sizes.push(idx.au_size.to_u32())
+    if idx.au_sync { idx.sync.push(idx.sizes.len().to_u32()) }
+    idx.payload_bytes += idx.au_size
+    idx.au_has_vcl = false
+    idx.au_size = 0u64
+    idx.au_sync = false
+}
+
+priv fn capture_unique_window_param(mut input: MovWindow, pos: u64, nlen: u64, mut dst: Vec<u8>)
+    needs { MovSource } fails { MovDeliveryError } {
+    if nlen == 0u64 || nlen > 65535u64 { fail .Master(.ParameterSet) }
+    let bytes = mov_field(mut input, pos, nlen) catch { reason => fail .Master(reason) }
+    let _ = mux_keep_parameter(mut dst, bytes) catch {
+        MuxError.Limit => fail .Limit
+        _ => fail .Master(.ParameterSet)
+    }
+}
+
+priv fn annex_resolve_config(
+    codec: MuxCodec,
+    idx: AnnexIndex,
+    rate_opt: Option<(u32, u32)>,
+) -> (u32, u32, VideoClock, Vec<u8>) fails { MovDeliveryError } {
+    match codec {
+        .H264 => {
+            if idx.sps.len() < 5u64 || idx.pps.len() < 2u64 { fail .Master(.ParameterSet) }
+            let info = parse_h264_sps(idx.sps.view_of()) catch { _ => fail .Master(.ParameterSet) }
+            let (num, den) = match rate_opt {
+                .Some(pair) => pair
+                .None => match parse_avc_sps_vui_rate(idx.sps.view_of()) {
+                    .Some(pair) => pair
+                    .None => fail .Clock
+                }
+            }
+            let clock = VideoClock.from_rational(num, den) catch { _ => fail .Clock }
+            let mbs = (info.coded_width / 16u32).to_u64() * (info.coded_height / 16u32).to_u64()
+            if !avc_level_allows(idx.sps.view_of(), mbs, clock) { fail .Level }
+            let cfg = build_avcc_payload(idx.sps.view_of(), idx.pps.view_of())
+            (info.width, info.height, clock, cfg)
+        }
+        .Hevc => {
+            if idx.vps.len() < 4u64 || idx.sps.len() < 16u64 || idx.pps.len() < 3u64 {
+                fail .Master(.ParameterSet)
+            }
+            let info = parse_hevc_sps(idx.sps.view_of()) catch { _ => fail .Master(.ParameterSet) }
+            let (num, den) = match rate_opt {
+                .Some(pair) => pair
+                .None => match parse_hevc_sps_vui_rate(idx.sps.view_of()) {
+                    .Some(pair) => pair
+                    .None => fail .Clock
+                }
+            }
+            let clock = VideoClock.from_rational(num, den) catch { _ => fail .Clock }
+            if !hevc_level_allows(info.level_idc, info.coded_width, info.coded_height, clock) {
+                fail .Level
+            }
+            let cfg = build_hvcc_payload(idx.vps.view_of(), idx.sps.view_of(), idx.pps.view_of()) catch {
+                _ => fail .Master(.ParameterSet)
+            }
+            (info.width, info.height, clock, cfg)
+        }
+    }
+}
+
+priv fn remux_pinned_annex_b(
+    mut input: MovWindow,
+    expected_sha256: str,
+    codec_filter: Option<MuxCodec>,
+    rate_opt: Option<(u32, u32)>,
+    emit: (u64, [u8]) -> () fails E,
+) -> MovDelivery needs { MovSource } fails { MovDeliveryError, E } {
+    let idx = AnnexIndex { codec: codec_filter }
+    let param_reader = MovWindow { length: input.length, pins: input.pins.clone() }
+    scan_annex_window(mut input) { span =>
+        let len = span.end - span.start
+        if (span.b0 & 0x80u8) != 0u8 || len < 2u64 { fail MovDeliveryError.Master(.Sample) }
+        if idx.codec.is_none() {
+            let detected = annex_detect_codec(span.b0, span.b1)
+            if detected.is_none() { fail MovDeliveryError.Codec }
+            idx.codec = detected
+        }
+        let .Some(codec) = idx.codec else { fail MovDeliveryError.Codec }
+        if codec == .Hevc && len < 3u64 { fail MovDeliveryError.Master(.Sample) }
+        if span.terminal_epb {
+            let ok = terminal_cabac_nal(codec, idx.pps.view_of(), span.b0, len) catch {
+                _ => fail MovDeliveryError.Master(.Sample)
+            }
+            if !ok { fail MovDeliveryError.Master(.Sample) }
+        }
+        if idx.au_has_vcl && annex_starts_new_au(codec, span) {
+            annex_flush_au(mut idx)?
+        }
+        match codec {
+            .H264 => {
+                let k = span.b0 & 31u8
+                if k == 7u8 { capture_unique_window_param(mut param_reader, span.start, len, mut idx.sps)?; return }
+                if k == 8u8 { capture_unique_window_param(mut param_reader, span.start, len, mut idx.pps)?; return }
+                if k == 9u8 { return }
+            }
+            .Hevc => {
+                let k = hevc_nal_type(span.b0)
+                if k == 32u8 { capture_unique_window_param(mut param_reader, span.start, len, mut idx.vps)?; return }
+                if k == 33u8 { capture_unique_window_param(mut param_reader, span.start, len, mut idx.sps)?; return }
+                if k == 34u8 { capture_unique_window_param(mut param_reader, span.start, len, mut idx.pps)?; return }
+                if k == 35u8 { return }
+            }
+        }
+        if annex_is_vcl(codec, span.b0) {
+            idx.au_has_vcl = true
+            if annex_is_sync_vcl(codec, span.b0) { idx.au_sync = true }
+        }
+        idx.au_size += 4u64 + len
+    }?
+    annex_flush_au(mut idx)?
+    let .Some(codec) = idx.codec else { fail .Codec }
+    if idx.sizes.is_empty() { fail .Master(.Sample) }
+    let (width, height, clock, cfg) = annex_resolve_config(codec, idx, rate_opt)?
+    if width < 2u32 || height < 2u32 || width > 65535u32 || height > 65535u32 { fail .Master(.Extent) }
+    let layout = layout_tracks_for(
+        codec, width, height, clock, .None, cfg.view_of(),
+        idx.sizes.view_of(), idx.sync.view_of(), idx.payload_bytes, AudioIndex {},
+    ) catch { _ => fail .Limit }
+
+    let out_off = 0u64
+    let file_hash = std.crypto.Sha256.new()
+    let video_hash = std.crypto.Sha256.new()
+    emit(out_off, layout.ftyp.view_of())?
+    file_hash.update(layout.ftyp.view_of())
+    out_off += layout.ftyp.len()
+    emit(out_off, layout.moov.view_of())?
+    file_hash.update(layout.moov.view_of())
+    out_off += layout.moov.len()
+    emit_mdat_header(layout.payload) { bytes =>
+        emit(out_off, bytes)?
+        file_hash.update(bytes)
+        out_off += bytes.len()
+    }?
+
+    let written_video = 0u64
+    let copy_window = MovWindow { length: input.length, pins: input.pins.clone() }
+    let len_buf: [u8; 4] = [0u8; 4]
+    scan_annex_window(mut input) { span =>
+        if annex_is_param_or_aud(codec, span.b0) { return }
+        let nlen = span.end - span.start
+        if nlen > std.u32.MAX.to_u64() { fail MovDeliveryError.Limit }
+        let sz = nlen.to_u32()
+        len_buf[0] = ((sz >> 24u32) & 0xFFu32).to_u8()
+        len_buf[1] = ((sz >> 16u32) & 0xFFu32).to_u8()
+        len_buf[2] = ((sz >> 8u32) & 0xFFu32).to_u8()
+        len_buf[3] = (sz & 0xFFu32).to_u8()
+        emit(out_off, len_buf)?
+        file_hash.update(len_buf)
+        video_hash.update(len_buf)
+        out_off += 4u64
+        written_video += 4u64
+        let cur = span.start
+        while cur < span.end {
+            let piece = mov_piece(mut copy_window, cur, span.end) catch {
+                reason => fail MovDeliveryError.Master(reason)
+            }
+            emit(out_off, piece)?
+            file_hash.update(piece)
+            video_hash.update(piece)
+            out_off += piece.len()
+            written_video += piece.len()
+            cur += piece.len()
+        }
+    }?
+    if written_video != idx.payload_bytes { fail .Packet }
+    MovDelivery {
+        source_sha256: expected_sha256.clone(),
+        video_sha256: std.enc.hex_32(video_hash.finish()),
+        pcm_sha256: std.enc.hex_32(std.crypto.sha256("")),
+        file_bytes: out_off,
+        sha256: std.enc.hex_32(file_hash.finish()),
+        codec,
+        width,
+        height,
+        fps: clock.nominal_fps(),
+        fps_num: clock.fps_num,
+        fps_den: clock.fps_den,
+        timescale: clock.timescale,
+        sample_delta: clock.sample_delta,
+        frames: idx.sizes.len().to_u32(),
+        samples: 0u64,
+        packets: 0u32,
+    }
+}
+
+/// Stream-convert a raw Annex-B HEVC or AVC elementary stream into a fast-start
+/// (`moov < mdat`) `hvc1` or `avc1` MP4 with exact rational timing and `co64` support.
+pub fn remux_annex_b_source(
+    length: u64,
+    expected_sha256: str,
+    codec_filter: Option<MuxCodec>,
+    rate_opt: Option<(u32, u32)>,
+    emit: (u64, [u8]) -> () fails E,
+) -> MovDelivery needs { MovSource } fails { MovDeliveryError, E } {
+    let input = pin_master(length, expected_sha256)?
+    remux_pinned_annex_b(mut input, expected_sha256, codec_filter, rate_opt, emit)?
+}
+
+/// Owned-buffer convenience for raw Annex-B HEVC or AVC remuxing (`<= 1 GiB`).
+pub fn remux_annex_b_bytes(
+    bytes: [u8],
+    expected_sha256: str,
+    codec_filter: Option<MuxCodec>,
+    rate_opt: Option<(u32, u32)>,
+) -> Vec<u8> fails { MovDeliveryError } {
+    if bytes.len() > MUX_MAX_BYTES { fail .Limit }
+    let out = std.bytes.Bytes.new()
+    provide { MovieBytes(bytes) } {
+        let _ = remux_annex_b_source(bytes.len(), expected_sha256, codec_filter, rate_opt) { offset, part =>
+            if offset + part.len() > MUX_MAX_BYTES { fail MovDeliveryError.Limit }
+            out.push_bytes(part)
+        }?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

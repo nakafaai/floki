@@ -86,6 +86,8 @@ Exit 0 prints one schema 1 `film_remux` JSON record. Compare `source_sha256`, `v
 
 Exit 2 indicates invalid arguments. Exit 1 indicates a media, file or reporting error. If writing the report fails after publication, the verified MP4 remains in place. After an interruption inspect any existing files before retrying with a fresh name.
 
+The underlying [floki_interop container stack](../interop/README.md) unifies MOV and MP4 ISO-BMFF handling under `pkg/interop/container/`, preserves exact AAC packet durations and edit lists on MP4 passthrough, and satisfies the regular 25-module folder ceiling without a `pkg/interop` exception in [standards/limits.blood](standards/limits.blood).
+
 ## Inspect, check and map an edit list
 
 The CPU edit commands read canonical `floki_cinema` edit-list JSON without a GPU, media file or world file:
