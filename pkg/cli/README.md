@@ -8,6 +8,8 @@ The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural ge
 
 The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#build-a-room) to build the geometry behind each prop ID and decal count. Existing scene JSON and CLI arguments stay the same.
 
+The [OpenXR host](../xr/README.md) organizes its ABI, session tracking, and D3D11 runtime owner under `pkg/xr/openxr/`, `pkg/xr/session/`, and `pkg/xr/runtime/`, retiring the `pkg/xr` module ceilings from [the source limits table](standards/limits.blood).
+
 ## Scaffold, check and build a Blood film project
 
 A film project has one Blood package, `show`. It owns direction and tests with `caps: []`. Its four Git dependencies are `floki_core`, `floki_film`, `floki_audio` and `floki_film_show`. The workspace has no grants. The [starter](film/scaffold.blood) constructs its lens, triangle and volume in a [`floki_film.FilmScene`](../film/scene.blood) and supplies a `FilmExposure` for each sample.
