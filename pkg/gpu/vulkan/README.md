@@ -28,7 +28,7 @@ Point `FLOKI_VK_SHADER_DIR` to the audited SPIR-V shader directory before runnin
 
 ```powershell
 $env:FLOKI_VK_SHADER_DIR = (Resolve-Path $SHADER_DIR).Path
-.\floki.exe render examples/room.json opening.png --backend vulkan
+.\floki.exe render builtin:calibration-studio opening.png --backend vulkan
 ```
 
 ## Device boundary

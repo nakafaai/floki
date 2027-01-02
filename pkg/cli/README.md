@@ -140,7 +140,13 @@ For `coated-glass`, use the [glass CPU exporter](../film_host/README.md#publish-
 
 For [skin-wax](../../docs/skin-wax.md), the comparator also checks the two solids, lights, camera and reviewed shader. Add `--benchmark-sha256 HEX` to verify the optional timing, replay and peak process memory receipt against this exact capture.
 
-The other scene IDs are `macro-hair` and `simulation-volume`. Each needs its own capture, CPU reference and pins. The plan fixes frame 12 at tick 96, 1920 × 1080 at 30 fps, 64 candidate samples and 4096 CPU samples per pixel. Seeds in scene order are 1101, 1102, 1103 and 1104. The editorial scene has a [separate measurement](#measure-an-editorial-round-trip).
+For `macro-hair`, use the [hair CPU exporter](../film_host/README.md#publish-a-macro-hair-cpu-reference). The same comparison checks bind the canonical ribbons, fiber optics, lighting, camera, shader and four shutter periods. A calibration that borrows this slot remains a separate subject.
+
+```sh
+./floki linear-compare macro-hair captures/hair --reference-sha256 "$referencePin" --receipt-sha256 "$receiptPin"
+```
+
+The fourth rendering scene is `simulation-volume`. Each scene needs its own capture, CPU reference and pins. The plan fixes frame 12 at tick 96, 1920 × 1080 at 30 fps, 64 candidate samples and 4096 CPU samples per pixel. Seeds in scene order are 1101, 1102, 1103 and 1104. The editorial scene has a [separate measurement](#measure-an-editorial-round-trip).
 
 Use the [film host exporter](../film_host/README.md#export-a-raw-linear-candidate) to publish the three candidate files in a new directory. Add the two approved reference files there. Both JSON files use Blood 0.0.30 `std.json.encode` in declaration order, without a trailing newline. Keep the three planes in the same scene-linear RGB space and exposure, in raster order with no headers, row padding, tags, view transform or denoising. Each pixel has three little-endian binary32 values, so each file is exactly 24,883,200 bytes.
 
@@ -680,7 +686,7 @@ The [rendezvous camera](showcase_play_convoy.blood) tracks the trainer from the 
 
 ## Stage multi-platform exports offline
 
-Run `./floki export TARGET WORLD.json|WORKSPACE_DIR OUT_DIR [--opt z|3] [--lto full|thin]` (backed by [`pkg/mobile_web`](../mobile_web/README.md) and Pure Blood workspace detection in [`pkg/companion/workspace.blood`](../companion/workspace.blood)) to stage verified offline bundles for `windows-x64`, `macos-arm64`, `linux-x64`, `ios-arm64`, `android-arm64`, `web-wasm`, `xbox-gdk`, `ps5`, or `switch2`. Pass either an explicit ABI 1 `WORLD.json` file (such as `examples/room.json`) or a Pure Blood `floki film` or `floki game` workspace directory (`workspace.blood` + `show/`, `workspace.blood` + `rules/`/`game/`, or `package.blood` + `game.blood`) without requiring a legacy `WORLD.json`. Each export writes `target-profile.json`, `build-recipe.json` (exact Blood `0.0.30` `--target`, `--emit`, `--opt`, and `--lto` flags), target surface or Console HAL checklist manifests (`index.html`, `present.wgsl`, and `world.fpak.json` for `web-wasm`; `ios-surface.json`; `android-surface.json`; `desktop-surface.json`; or `console-hal-checklist.json`), and a readback-verified `export-manifest.json`.
+Run `./floki export TARGET WORLD.json|WORKSPACE_DIR OUT_DIR [--opt z|3] [--lto full|thin]` (backed by [`pkg/mobile_web`](../mobile_web/README.md) and Pure Blood workspace detection in [`pkg/companion/workspace.blood`](../companion/workspace.blood)) to stage verified offline bundles for `windows-x64`, `macos-arm64`, `linux-x64`, `ios-arm64`, `android-arm64`, `web-wasm`, `xbox-gdk`, `ps5`, or `switch2`. Pass a built-in Pure Blood scene spec (`builtin:calibration-studio` or `builtin:block-study`), an explicit ABI 1 `WORLD.json` file, or a Pure Blood `floki film` or `floki game` workspace directory (`workspace.blood` + `show/`, `workspace.blood` + `rules/`/`game/`, or `package.blood` + `game.blood`) without requiring a legacy `WORLD.json`. Each export writes `target-profile.json`, `build-recipe.json` (exact Blood `0.0.30` `--target`, `--emit`, `--opt`, and `--lto` flags), target surface or Console HAL checklist manifests (`index.html`, `present.wgsl`, and `world.fpak.json` for `web-wasm`; `ios-surface.json`; `android-surface.json`; `desktop-surface.json`; or `console-hal-checklist.json`), and a readback-verified `export-manifest.json`.
 
 Confirm [partner access](../../docs/steam.md#confirm-partner-access) separately before preparing a private preview. A private host must supply a complete list of mounted depots and preserve the original demo launch context through shutdown. The local package and review commands cannot establish a Steam license.
 
@@ -740,7 +746,7 @@ The [C35 through C42 trials](torture_impact.blood) drive thin obstacles through 
 
 ## Inspect a scene without a GPU
 
-Run `./floki plan --example gate.html` to measure a workshop gate and its stop. Open the new file locally and select the gate to see where it hits. For a world, run `./floki plan builtin:calibration-studio room.html` or `./floki plan examples/room.json detail.html 0 1000000000 0.35`. The [plan guide](../../docs/scene-plan.md) explains the drawing, exact geometry and envelope checks.
+Run `./floki plan --example gate.html` to measure a workshop gate and its stop. Open the new file locally and select the gate to see where it hits. For a world, run `./floki plan builtin:calibration-studio room.html` or `./floki plan builtin:calibration-studio detail.html 0 1000000000 0.35`. The [plan guide](../../docs/scene-plan.md) explains the drawing, exact geometry and envelope checks.
 
 Every command that accepts a `WORLD` input (`probe`, `catalog`, `scout`, `verify`, `render`, `storyboard`, `bench`, `plan`, `export`, `export-usda`, `session` and `daemon`) resolves built-in Pure Blood scene specs directly in memory with zero filesystem reads or JSON parsing: `builtin:calibration-studio` (aliases `preset:calibration-studio`, `preset:room`) and `builtin:block-study` (alias `preset:block-study`). Unrecognized `builtin:*` or `preset:*` specs fail closed with `invalid: world.builtin`. Disk JSON manifest paths continue to work as before.
 
@@ -799,11 +805,11 @@ The [game edit](showcase_sound_play.blood) reads each action in the seven saved 
 
 ## Edit a scene or serve an agent
 
-Run `./floki session --api focal_mm` to discover fields. Try `./floki session examples/room.json --name lab --rev 0 --op-id lens --set /parts/0/shots/0/camera/focal_mm=50` for one in-memory edit. Add `--state lab.session` to keep a private journal across invocations. Keep the original world unchanged.
+Run `./floki session --api focal_mm` to discover fields. Try `./floki session builtin:calibration-studio --name lab --rev 0 --op-id lens --set /parts/0/shots/0/camera/focal_mm=50` for one in-memory edit. Add `--state lab.session` to keep a private journal across invocations. Keep the original world unchanged.
 
-Run `./floki daemon --stdio examples/room.json --name lab --read-only` for a warm, read-only MCP session. Standard output carries one JSON-RPC reply per request. See [agent sessions](../../docs/agent-session.md) for revisions, Psychoscript, recovery, CPU sampling and the package-private [planner helpers](planner.blood) inside `floki_cli`.
+Run `./floki daemon --stdio builtin:calibration-studio --name lab --read-only` for a warm, read-only MCP session. Standard output carries one JSON-RPC reply per request. See [agent sessions](../../docs/agent-session.md) for revisions, Psychoscript, recovery, CPU sampling and the package-private [planner helpers](planner.blood) inside `floki_cli`.
 
-Run `./floki daemon --preview WORLD.json|WORKSPACE_DIR --name lab --port 0 --web-only --read-only` (for example with `examples/room.json` or a Pure Blood `floki film` or `floki game` workspace directory) for the [loopback inspector](../companion/README.md) and its versioned `/v1/s/{session}/control` and `/v1/s/{session}/events` routes. When pointed at a Pure Blood workspace directory (`workspace.blood` + `show/`, `workspace.blood` + `rules/`/`game/`, or `package.blood` + `game.blood`), the CLI synthesizes a validated live companion world descriptor directly from the Blood manifests and sources without requiring `WORLD.json`. Its readiness line reports the selected port. Read-only mode blocks all stepping changes, pins, seeks and control requests. Pass `--state FILE` to share a verified journal and viewport references with the [local agent methods](../../docs/agent-session.md#viewport-methods).
+Run `./floki daemon --preview WORLD.json|WORKSPACE_DIR --name lab --port 0 --web-only --read-only` (for example with `builtin:calibration-studio`, an explicit ABI 1 `WORLD.json`, or a Pure Blood `floki film` or `floki game` workspace directory) for the [loopback inspector](../companion/README.md) and its versioned `/v1/s/{session}/control` and `/v1/s/{session}/events` routes. When pointed at a Pure Blood workspace directory (`workspace.blood` + `show/`, `workspace.blood` + `rules/`/`game/`, or `package.blood` + `game.blood`), the CLI synthesizes a validated live companion world descriptor directly from the Blood manifests and sources without requiring `WORLD.json`. Its readiness line reports the selected port. Read-only mode blocks all stepping changes, pins, seeks and control requests. Pass `--state FILE` to share a verified journal and viewport references with the [local agent methods](../../docs/agent-session.md#viewport-methods).
 
 For a [live production still on Windows](../companion/README.md#review-a-production-still-on-windows), supply `--enable-hardware d3d12 --build-sha256 HEX` with `--web-only`, a persistent state and a new grant file. Use the reviewed executable from the repository root and reserve the adapter before starting. The [worker](session_cli.blood) shares the offline scene request, graphics submission, readback and verification path, and shares `floki_companion.CompanionClock` with the companion hub so draw issuance, revision acceptance and still publication check device freshness and timestamp retained stills on one monotonic clock. It leaves motion encoding and the native game loop disabled.
 
@@ -844,14 +850,14 @@ The two inputs route to channels 14 and 17 respectively. Each entry retains its 
 ## Check a scene and its media
 
 ```sh
-./floki verify examples/room.json
+./floki verify builtin:calibration-studio
 ./floki verify world.json --png opening.png --pcm mix.f32le --channels 2
 ./floki verify world.json --expect reviewed-job.json --png opening.png --pcm mix.f32le
 ```
 
 The current editorial policy has no tension-cue minimum. It checks authored cues, timing, physics inputs, rooms, poses and framing. There is no `--profile` flag; passing one exits 2.
 
-The [calibration studio](../../examples/room.json) command exits 1 because framing fails. It reports `framing_passed: false` and the timeline check passes with its one authored cue. Look under each shot's `framing` for the cause and failure time.
+The built-in [calibration studio](../graph/graph.blood) command exits 1 because framing fails. It reports `framing_passed: false` and the timeline check passes with its one authored cue. Look under each shot's `framing` for the cause and failure time.
 
 Without `--expect`, the CLI measures files without checking their production identity. Omitted media gates are null.
 
@@ -1199,9 +1205,9 @@ The [shared VideoToolbox pair](../../docs/videotoolbox.md#send-one-gpu-frame-to-
 The [production renderer](production.blood) keeps one session per backend and image size. Its [Windows parity test](production_tests.blood) exercises the same submission and readback path. On a reserved D3D12 device, set `BLOOD_NO_VERDICT_CACHE=1` and `FLOKI_RENDER_GPU=d3d12`, then run `blood --frozen test pkg/cli/production_tests.blood -k "native camera packets" --engine native --show-output`. The test compares both camera views, a close-up and simulated effects against the reference renderer. Add `FLOKI_RENDER_NATIVE=1` for full-size readback or `FLOKI_RENDER_FULL_PROOF=1` for full-size reference comparisons.
 
 ```sh
-./floki render examples/room.json opening.png --part 0 --shot wide --time-ns 0
-./floki storyboard examples/room.json cuts
-./floki bench examples/room.json --aspect vertical --iterations 3
+./floki render builtin:calibration-studio opening.png --part 0 --shot wide --time-ns 0
+./floki storyboard builtin:calibration-studio cuts
+./floki bench builtin:calibration-studio --aspect vertical --iterations 3
 ```
 
 Choose `--backend d3d12` on Windows or `--backend metal` on macOS, the Pure Blood defaults. For `--backend vulkan` on Windows, point `FLOKI_VK_SHADER_DIR` to an audited `vk-frame` SPIR-V shader directory (see the [Vulkan backend guide](../gpu/vulkan/README.md)). Device selection fails explicitly on unsupported paths.
@@ -1233,13 +1239,13 @@ Run `blood --frozen --read-only-store test --release --engine native pkg/cli/tor
 
 ## Inspect an offline asset pack
 
-Try `./floki provenance examples` on the [three original calibration fixtures](../../docs/provenance.md). Run `./floki provenance DIRECTORY` to validate the ledger, file coverage, raw bytes and declared origins. This inspection exits 1 with `review.missing` until a separate review pin is supplied. After review, use `./floki provenance DIRECTORY --reviewed-sha256 "$APPROVED_LEDGER_SHA256"`. A passing result requires matching bytes, an accepted distribution decision and a matching pin for the entire ledger. Keep the approved pin independent of the directory being tested.
+Try `./floki provenance builtin` on the [three built-in Pure Blood calibration recipes](../../docs/provenance.md), or run `./floki provenance DIRECTORY` on an external offline asset pack to validate its ledger, file coverage, raw bytes and declared origins. Both inspections exit 1 with `review.missing` until a separate review pin is supplied. After review, use `./floki provenance builtin --reviewed-sha256 "$APPROVED_LEDGER_SHA256"` or `./floki provenance DIRECTORY --reviewed-sha256 "$APPROVED_LEDGER_SHA256"`. A passing result requires matching bytes, an accepted distribution decision and a matching pin for the entire ledger. Keep the approved pin independent of the directory being tested.
 
 The [reader](provenance_files.blood) expects an immutable directory. It rejects links, ambiguous paths and changes observed during the walk. The [report](provenance.blood) uses one-based asset positions and omits local paths. File integrity alone cannot establish redistribution rights.
 
 ## Check an internal package
 
-Follow the [offline package guide](../../docs/candidate.md) to stage the executable, licenses, guides, lock and three examples. Run `floki candidate-plan TREE REVISION STAGE --ledger-sha256 SHA256` for the deterministic inventory. Exit 0 means the CPU preflight passed. Check `status` and `holds` separately. Replay the independently pinned evidence with `floki audit-candidate TREE REVISION STAGE --ledger-sha256 SHA256 EVIDENCE REVIEW --reviewed-sha256 SHA256`. An audit on hold exits 1. Neither command authorizes publication.
+Follow the [offline package guide](../../docs/candidate.md) to stage the executable, licenses, guides and lock (8 files total, while verifying the three built-in Pure Blood calibration recipes and `docs/provenance.md` directly in memory). Run `floki candidate-plan TREE REVISION STAGE --ledger-sha256 SHA256` for the deterministic inventory. Exit 0 means the CPU preflight passed. Check `status` and `holds` separately. Replay the independently pinned evidence with `floki audit-candidate TREE REVISION STAGE --ledger-sha256 SHA256 EVIDENCE REVIEW --reviewed-sha256 SHA256`. An audit on hold exits 1. Neither command authorizes publication.
 
 For a Pure Blood tree, leave the retired adapter digests out of the review index and the two adapter comparison files out of `EVIDENCE`. The [candidate tests](candidate_evidence_tests.blood) check each exclusion independently. All four recorded device proofs remain required.
 

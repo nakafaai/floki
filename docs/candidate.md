@@ -13,7 +13,7 @@ The active [source policy](source-boundary.md) enforces `only_blood_sources: tru
 
 ## Prepare a CPU preflight
 
-Use the [development checks](../README.md#development) on the exact commit. Set `FLOKI` to the built CLI and `APPROVED_LEDGER_SHA256` to the independently reviewed digest of [the original example ledger](../examples/provenance.json). Record the full commit and listing together. On Windows, preserve UTF-8 bytes with LF line endings and no BOM. The example uses a POSIX shell from the repository root.
+Use the [development checks](../README.md#development) on the exact commit. Set `FLOKI` to the built CLI and `APPROVED_LEDGER_SHA256` to the independently reviewed digest of the [built-in Pure Blood calibration ledger](provenance.md). Record the full commit and listing together. On Windows, preserve UTF-8 bytes with LF line endings and no BOM. The example uses a POSIX shell from the repository root.
 
 ```sh
 set -eu
@@ -26,14 +26,13 @@ git ls-tree -r --full-tree "$revision" > "$work/tree.txt"
 cp "$FLOKI" "$stage/floki"
 cp LICENSE-APACHE LICENSE-MIT README.md package.lock "$stage/"
 cp docs/benchmark.md docs/provenance.md docs/source-boundary.md "$stage/docs/"
-cp -R examples "$stage/examples"
 "$FLOKI" candidate-plan "$work/tree.txt" "$revision" "$stage" \
   --ledger-sha256 "$APPROVED_LEDGER_SHA256" > "$work/plan.json"
 jq -cj '.plan.sbom' "$work/plan.json" > "$work/evidence/sbom.json"
 jq '{preflight,status,publication_authorized,plan_sha256,holds}' "$work/plan.json"
 ```
 
-The example creates the exact twelve-file payload. The executable is stored as `floki` on every platform. Its header must identify a supported Windows, Linux or Apple binary. All other staged bytes must match their Git blobs. Both Floki licenses and the lock also have source-policy pins. The example pack must contain exactly the three approved recipes. The checker regenerates them, checks redistribution rights and compares each rights digest with the staged distribution record. An extra asset, SDK, hidden file, link or unlisted entry fails the inventory.
+The example creates the exact eight-file payload. The executable is stored as `floki` on every platform. Its header must identify a supported Windows, Linux or Apple binary. All other staged bytes must match their Git blobs. Both Floki licenses and the lock also have source-policy pins. The checker regenerates all three Pure Blood built-in recipes directly in memory (`verified_assets == 3`), checks redistribution rights and compares each rights digest with the staged distribution record (`docs/provenance.md`). An extra file, legacy `examples/` directory, SDK, hidden file, link or unlisted entry fails the inventory.
 
 The [SBOM](../pkg/cli/candidate_package.blood) lists file lengths and SHA-256 values, workspace manifests and guides, the zero-adapter Pure Blood boundary (`adapters: []`), and all [locked Blood records](../package.lock), including the audio and math packages and the private Companion dependencies. Blood inherits `walk` and `git.config` from the exact watch commit. Their `git_ref` is null, preserving the absence of a separate tag in the lock. Only `verify` carries `test_only: true`. Keep the SBOM next to the payload under `evidence/`. The artifact digest covers the compact Blood JSON encoding of this SBOM without a line ending. The plan digest also binds the revision, complete listing and adapter comparison plan. The same bytes must produce the same plan on a second machine. Re-run the command there with a trusted CLI.
 
