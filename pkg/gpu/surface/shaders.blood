@@ -1,0 +1,220 @@
+namespace floki_gpu.surface
+
+@derive(Copy, Eq)
+pub enum Language { Hlsl, Metal }
+
+/// Each row of the storage types below is exactly 16 bytes. Vector
+/// temporaries never appear as float3 in a buffer or constant record.
+priv fn declarations() -> str {
+    """
+    struct Dispatch { uint receivers, indices, volumes, layers; };
+    struct Finish { float4 colorRough; float4 f0Metal; };
+    struct Material { Finish finish; float4 normalOpacity; };
+    struct DecalVolume {
+        float cx, cy, cz; uint priority;
+        float4 rightWidth;
+        float4 upHeight;
+        float4 forwardDepth;
+        float4 settings;
+    };
+    struct Receiver {
+        float4 positionWidth;
+        float4 normalAge;
+        float4 tangent;
+        float4 dxHeight;
+        float4 dyHeight;
+        float4 uvFloorRadius;
+        float4 detailLength;
+        float nx, ny, nz; uint first;
+        float mx, my, mz; uint count;
+        float4 shape;
+        Material paint;
+        Finish metalLayer;
+        Finish oxide;
+    };
+    struct Frame { float3 t, b, n; };
+    """
+}
+
+priv fn normals() -> str {
+    """
+    float3 sdUnit(float3 v, float3 fallback) {
+        float q = dot(v, v);
+        return (q > 1e-30f && isfinite(q)) ? v * rsqrt(q) : fallback;
+    }
+    float3 sdPlane(float3 v, float3 n) { return v - dot(n, v) * n; }
+    Frame sdUnpack(float4 tangent, float3 n) {
+        float3 axis = abs(n.x) < 0.8f ? float3(1,0,0) : float3(0,1,0);
+        Frame f;
+        f.n = n;
+        f.t = sdUnit(sdPlane(tangent.xyz, n), normalize(sdPlane(axis, n)));
+        f.b = cross(n, f.t) * (tangent.w < 0.0f ? -1.0f : 1.0f);
+        return f;
+    }
+    float3 sdBump(float3 n, float4 dx, float4 dy) {
+        float3 x = cross(dy.xyz, n);
+        float3 y = cross(n, dx.xyz);
+        float det = dot(dx.xyz, x);
+        if (det * det <= 1e-14f * dot(dx.xyz, dx.xyz) * dot(dy.xyz, dy.xyz)) return n;
+        return sdUnit(abs(det) * n - sign(det) * (dx.w * x + dy.w * y), n);
+    }
+    float3 sdRNM(float3 base, float3 detail) {
+        float3 front = float3(0,0,1);
+        float3 t = sdUnit(base, front) + front;
+        float3 d = sdUnit(detail, front);
+        if (t.z <= 0.0f) return float3(d.x, -d.y, -d.z);
+        float3 u = float3(-d.xy, d.z);
+        return sdUnit(t * dot(t, u) - u * t.z, front);
+    }
+    float sdRoughness(float r, float minimum, float normalLength, float3 dx, float3 dy) {
+        float base = clamp(r, saturate(minimum), 1.0f);
+        float l = clamp(normalLength, 1e-6f, 1.0f);
+        float variance = (1.0f - l) / l + (dot(dx, dx) + dot(dy, dy)) / 12.0f;
+        float alpha = base * base;
+        return max(base, sqrt(sqrt(saturate(alpha * alpha + variance))));
+    }
+    Finish sdMix(Finish a, Finish b, float weight) {
+        Finish result;
+        result.colorRough = SD_MIX(a.colorRough, b.colorRough, weight);
+        result.f0Metal = SD_MIX(a.f0Metal, b.f0Metal, weight);
+        return result;
+    }
+    """
+}
+
+priv fn projection() -> str {
+    """
+    float2 sdUV(DecalVolume v, float3 p) {
+        return float2(dot(p, v.rightWidth.xyz) * v.rightWidth.w, dot(p, v.upHeight.xyz) * v.upHeight.w);
+    }
+    float3 sdProject(DecalVolume v, float3 p, float3 n) {
+        float3 diff = p - float3(v.cx, v.cy, v.cz) + n * v.settings.w;
+        float3 localP = float3(sdUV(v, diff), (dot(diff, v.forwardDepth.xyz) + v.settings.z) * v.forwardDepth.w);
+        float3 d = abs(localP);
+        float edge = 0.5f - max(d.x, max(d.y, d.z));
+        if (!(edge >= 0.0f)) return float3(0,0,0);
+        float fade = v.settings.x == 0.0f ? 1.0f : smoothstep(0.0f, v.settings.x, edge);
+        float angle = smoothstep(1e-6f, v.settings.y, dot(n, v.forwardDepth.xyz));
+        return float3(localP.xy + 0.5f, fade * angle);
+    }
+    Material sdOverlay(DecalVolume v, Material base, Material decal, Frame frame, float coverage) {
+        float alpha = saturate(decal.normalOpacity.w) * saturate(coverage);
+        if (alpha == 0.0f) return base;
+        float opacity = alpha + saturate(base.normalOpacity.w) * (1.0f - alpha);
+        float weight = alpha / opacity;
+        float3 d = decal.normalOpacity.xyz;
+        float3 slope = v.rightWidth.xyz * d.x + v.upHeight.xyz * d.y;
+        float3 front = float3(0,0,1);
+        float3 localN = sdUnit(float3(dot(slope, frame.t), dot(slope, frame.b), d.z), front);
+        float3 detail = sdUnit(SD_MIX(front, localN, weight), front);
+        Material result;
+        result.finish = sdMix(base.finish, decal.finish, weight);
+        result.normalOpacity = float4(sdRNM(base.normalOpacity.xyz, detail), opacity);
+        return result;
+    }
+    """
+}
+
+priv fn bindings(language: Language) -> str {
+    match language {
+        .Hlsl => """
+        [[vk::binding(0, 0)]] StructuredBuffer<Receiver> receivers : register(t0);
+        [[vk::binding(1, 0)]] StructuredBuffer<DecalVolume> volumes : register(t1);
+        [[vk::binding(2, 0)]] StructuredBuffer<uint> indices : register(t2);
+        [[vk::binding(3, 0)]] Texture2DArray<float4> colorRough : register(t3);
+        [[vk::binding(4, 0)]] Texture2DArray<float4> f0Metal : register(t4);
+        [[vk::binding(5, 0)]] Texture2DArray<float4> normalOpacity : register(t5);
+        [[vk::binding(6, 0)]] SamplerState decalSampler : register(s6);
+        [[vk::binding(7, 0)]] RWStructuredBuffer<Material> outputRows : register(u7);
+        [[vk::binding(8, 0)]] ConstantBuffer<Dispatch> limits : register(b8);
+        #define SD_SAMPLE(tex) tex.SampleGrad(decalSampler, float3(hit.xy, float(id)), gx, gy)
+        [numthreads(64,1,1)]
+        void surfaceKernel(uint3 tid : SV_DispatchThreadID)
+        """,
+        .Metal => """
+        static_assert(sizeof(Dispatch) == ${std.mem.size_of<Dispatch>()}, "dispatch stride");
+        static_assert(sizeof(Receiver) == ${std.mem.size_of<Receiver>()}, "receiver stride");
+        static_assert(sizeof(DecalVolume) == ${std.mem.size_of<DecalVolume>()}, "decal stride");
+        static_assert(sizeof(Finish) == ${std.mem.size_of<Finish>()}, "finish stride");
+        static_assert(sizeof(Material) == ${std.mem.size_of<Material>()}, "material stride");
+        #define SD_SAMPLE(tex) tex.sample(decalSampler, hit.xy, id, gradient2d(gx, gy))
+        kernel void surfaceKernel(
+            device const Receiver* receivers [[buffer(0)]],
+            device const DecalVolume* volumes [[buffer(1)]],
+            device const uint* indices [[buffer(2)]],
+            texture2d_array<float> colorRough [[texture(3)]],
+            texture2d_array<float> f0Metal [[texture(4)]],
+            texture2d_array<float> normalOpacity [[texture(5)]],
+            sampler decalSampler [[sampler(6)]],
+            device Material* outputRows [[buffer(7)]],
+            constant Dispatch& limits [[buffer(8)]],
+            uint3 tid [[thread_position_in_grid]])
+        """,
+    }
+}
+
+priv fn kernel() -> str {
+    """
+    {
+        if (tid.x >= limits.receivers) return;
+        Receiver r = receivers[tid.x];
+        float3 p = r.positionWidth.xyz;
+        float3 n = sdUnit(r.normalAge.xyz, float3(0,0,1));
+        float3 dx = float3(r.nx, r.ny, r.nz);
+        float3 dy = float3(r.mx, r.my, r.mz);
+        Frame frame = sdUnpack(r.tangent, sdBump(n, r.dxHeight, r.dyHeight));
+        float width = abs(r.positionWidth.w);
+        float4 mask = sdWeather(p, n, r.shape, r.uvFloorRadius.w, r.normalAge.w, width);
+        Material result = r.paint;
+        Finish exposed = sdMix(r.paint.finish, r.metalLayer, mask.x);
+        result.finish = sdMix(exposed, r.oxide, mask.w);
+        result.finish.colorRough.w = sdImperfections(r.uvFloorRadius.xy, width, n.y, mask.y, result.finish.colorRough.w);
+        result.normalOpacity.xyz = sdRNM(r.paint.normalOpacity.xyz, r.detailLength.xyz);
+        uint first = min(r.first, limits.indices);
+        uint count = min(r.count, limits.indices - first);
+        for (uint j = 0; j < count; ++j) {
+            uint id = indices[first + j];
+            if (id >= min(limits.volumes, limits.layers)) continue;
+            DecalVolume v = volumes[id];
+            float3 hit = sdProject(v, p, n);
+            if (hit.z <= 0.0f) continue;
+            float2 gx = sdUV(v, r.dxHeight.xyz + v.settings.w * dx);
+            float2 gy = sdUV(v, r.dyHeight.xyz + v.settings.w * dy);
+            Material texel;
+            texel.finish.colorRough = SD_SAMPLE(colorRough);
+            texel.finish.f0Metal = SD_SAMPLE(f0Metal);
+            texel.normalOpacity = SD_SAMPLE(normalOpacity);
+            result = sdOverlay(v, result, texel, frame, hit.z);
+        }
+        result.finish.colorRough.w = sdRoughness(result.finish.colorRough.w, r.uvFloorRadius.z, r.detailLength.w, dx, dy);
+        float3 localN = result.normalOpacity.xyz;
+        result.normalOpacity.xyz = sdUnit(frame.t * localN.x + frame.b * localN.y + frame.n * localN.z, frame.n);
+        outputRows[tid.x] = result;
+    }
+    #undef SD_SAMPLE
+    #undef SD_MIX
+    """
+}
+
+/// Standalone SM 6.6 or MSL 3.1 compute entry. Dispatch 64 lanes per
+/// group in X. Bind three mipmapped linear texture arrays, one layer per
+/// volume, with signed tangent-space normals and straight opacity.
+pub fn shaders(language: Language) -> str {
+    let source = match language {
+        .Metal => "#include <metal_stdlib>\nusing namespace metal;\n#define SD_MIX mix\n",
+        .Hlsl => "#define SD_MIX lerp\n",
+    }
+    source.push(declarations())
+    source.push("\n")
+    source.push(normals())
+    source.push("\n")
+    source.push(field_program())
+    source.push("\n")
+    source.push(projection())
+    source.push("\n")
+    source.push(bindings(language))
+    source.push("\n")
+    source.push(kernel())
+    source.push("\n")
+    source
+}
