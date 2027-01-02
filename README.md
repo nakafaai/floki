@@ -141,7 +141,7 @@ Floki is organized as a strict acyclic Blood workspace where core engine librari
 
 ### Development
 
-Read [AGENTS.md](AGENTS.md) and follow the [build and verification steps](docs/production-guide.md#development). Inspect a dressed set in a browser with `./floki plan --example gate.html` ([scene plans](docs/scene-plan.md)), verify architecture parity with `./floki check-arch` ([ARCHITECTURE.md](ARCHITECTURE.md)), check module standards with [`floki check-standards`](pkg/cli/README.md#source-standards), and review the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
+Read [AGENTS.md](AGENTS.md) and follow the [build and verification steps](docs/production-guide.md#development). Inspect a dressed set in a browser with `./floki plan --example gate.html` ([scene plans](docs/scene-plan.md)), verify architecture parity with `./floki check-arch` ([ARCHITECTURE.md](ARCHITECTURE.md)), enforce strict lint (`allow: []`, `lexicon: true`, and explicit `affine` GPU/session handles in [blood-lint.json](blood-lint.json)) with `blood --frozen --read-only-store lint`, check module standards with [`floki check-standards`](pkg/cli/README.md#source-standards), and review the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
 
 ## License
 
