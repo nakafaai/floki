@@ -1,101 +1,49 @@
 # Programme audio at 48 kHz
 
-Use absolute frame indices per channel. Half-open spans count stereo frames once. The existing `Pcm`, `MixGraph`, `FlokiMixer` and WAV APIs remain available. No filesystem, codec, sample bank or external audio dependency is required.
+`floki_audio` is a Pure Blood 48 kHz audio library for streaming WAV I/O, recorded-stem mixing, dialogue frame alignment, Foley/room/spatial rendering, BS.1770 loudness metering, speech alignment auditing, and modular DSP/HRTF/adaptive music blocks.
 
-## Stream and decode PCM WAV
+- **Capabilities (`package.blood`):** `caps: []` (zero filesystem, codec, sample-bank, or FFI requirements).
+- **Dependencies:** `audio` (`.Blood`), `math` (`.Blood`), `floki_core`, `floki_graph`.
+- **Clock contract:** absolute sample-frame indices per channel at 48 kHz; half-open spans count stereo frames once. Demonstration films require verified field recordings, Foley, and acoustic music with SHA-256 pins (no synthesized audio).
 
-Use [WavStream](wav.blood) when the total frame count is known. Construct `WavStream.new(channels, bits, frames)` for mono or stereo at 16 or 24 bits. Write `stream.bytes()` immediately for the 44-byte header. For each successive block of 1 through `WAV_BLOCK_FRAMES` (4,096) sample frames, call `stream.append(pcm)?` and consume `stream.bytes()` before the next append reuses that storage. An odd data length gets a single zero pad in the last block. A zero-frame stream needs only the header.
+## Module map
 
-`stream.finish()?` consumes the stream and fails if frames are missing. Its `WavDigest` gives the complete file length in `bytes`, the file hash in `wav_sha256` and the unquantized interleaved float32 little-endian hash in `pcm_sha256`. Use [update_pcm_digest](channels.blood) to hash a separate interval across block boundaries. The caller handles storage, I/O errors and publication.
+| Area | Modules | Purpose |
+| --- | --- | --- |
+| Core PCM and WAV | [`pcm.blood`](pcm.blood), [`wav.blood`](wav.blood), [`channels.blood`](channels.blood) | `Pcm`, `MixGraph`, `Mixer`, `db_to_lin`, `pcm_blake3`, `WavStream`, `encode_wav`, `decode_wav`, `decode_wav_pcm`, `update_pcm_digest` |
+| Field recordings | [`field.blood`](field.blood), [`field_edits.blood`](field_edits.blood), [`recordings.blood`](recordings.blood), [`wet_wick.blood`](wet_wick.blood), [`wick_edits.blood`](wick_edits.blood) | SHA-256-pinned `FieldSource.decode`, `mix_recording`, `field_track` (Spindrift/Cinder/Patina), `wet_wick_track` (Rainlight) |
+| Dialogue, Foley, mastering | [`automation.blood`](automation.blood), [`dialogue.blood`](dialogue.blood), [`foley.blood`](foley.blood), [`foley_stage.blood`](foley_stage.blood), [`spatial.blood`](spatial.blood), [`stems.blood`](stems.blood), [`tension.blood`](tension.blood), [`mixer.blood`](mixer.blood), [`master.blood`](master.blood), [`meter.blood`](meter.blood) | `SampleSpan.from_frames`, `DialogueTake`, `FoleyPlan`/`FoleyStage`, `Spatializer`, `StemCursor`, `MasterAssembly`, BS.1770-4/Rev5 `ProgrammeMeter` |
+| Signal chain and QA | [`signal/mix.blood`](signal/mix.blood), [`signal/master.blood`](signal/master.blood), [`signal/monitor.blood`](signal/monitor.blood), [`signal/analysis.blood`](signal/analysis.blood), [`signal/breaks.blood`](signal/breaks.blood), [`signal/holes.blood`](signal/holes.blood), [`signal/room.blood`](signal/room.blood) | `mix_and_master_full`, solo monitoring, two-stage 192-frame lookahead limiter, `run_bs1770_qa`, break/silence checks |
+| Speech alignment | [`speech/align.blood`](speech/align.blood), [`speech/alignment.blood`](speech/alignment.blood), [`speech/lipsync_score.blood`](speech/lipsync_score.blood), [`speech/reconcile.blood`](speech/reconcile.blood), [`speech/speech_audit.blood`](speech/speech_audit.blood), [`speech/speech_track.blood`](speech/speech_track.blood) | Phone/word alignment reconciliation and lip-sync scoring against 48 kHz dialogue takes |
+| DSP, HRTF, adaptive music | [`dsp/processors.blood`](dsp/processors.blood), [`dsp/graph.blood`](dsp/graph.blood), [`dsp/hrtf.blood`](dsp/hrtf.blood), [`dsp/music.blood`](dsp/music.blood) | `DspGraph`, `HrtfSpatializer`, `AdaptiveMusicSequencer` with deterministic `pcm_blake3` digests |
 
-The in-memory `encode_wav(pcm, bits)` shares the same header and sample conversion. Both paths reject nonfinite samples and require at most `floor((2^32 - 38) / (channels * bits / 8))` frames in classic RIFF. Neither writes RF64. Use `decode_wav(bytes)` in [wav.blood](wav.blood) to decode 16-, 24-, and 32-bit signed PCM and 32-bit IEEE float RIFF/WAVE files (including `WAVE_FORMAT_EXTENSIBLE` PCM and float subformats, odd-byte pad skipping, and unknown metadata chunks), or `decode_wav_pcm(bytes)` for 48 kHz mono or stereo `Pcm` buffers. Core `Pcm`, `MixGraph`, `Mixer`, `db_to_lin`, and `pcm_blake3` definitions live in [pcm.blood](pcm.blood). The [byte fixtures](wav_tests.blood) cover encoding, streaming, roundtrip decoding, padding, invalid blocks, and size boundaries.
+## Stream a PCM WAV
 
-## Mix recordings against a picture edit
+Use [`WavStream`](wav.blood) when total frame count is known: construct `WavStream.new(channels, bits, frames)` (mono/stereo, 16/24 bit), emit `stream.bytes()` for the 44-byte header, and append blocks of `1..=WAV_BLOCK_FRAMES` (4,096) frames via `stream.append(pcm)?` (consuming `stream.bytes()` before the next append). `stream.finish()?` checks completeness and returns `WavDigest` (`bytes`, `wav_sha256`, unquantized LE f32 `pcm_sha256`). Use [`update_pcm_digest`](channels.blood) across block boundaries.
 
-Run `floki study patina plan` to inspect the [sources and principal event](field.blood) before a mix. The [shot guide](../../docs/film-studies.md) shows how the camera interval maps to stereo pairs and how to check a delivered master.
+- **Classic RIFF limit:** `WavStream` and `encode_wav(pcm, bits)` reject non-finite samples and cap length at `floor((2^32 - 38) / (channels * bits / 8))` frames (no RF64; odd byte lengths pad one zero).
+- **Decoding ([`wav.blood`](wav.blood)):** `decode_wav(bytes)` decodes 16/24/32-bit signed PCM and 32-bit float RIFF/WAVE (including `WAVE_FORMAT_EXTENSIBLE`, pad bytes, and unknown chunks); `decode_wav_pcm(bytes)` yields a 48 kHz mono/stereo `Pcm`.
 
-Use [FieldSource.decode](field.blood) with a trusted SHA-256 pin for a prepared field recording. Read exactly eight bytes per stereo pair at 48 kHz. The decoder accepts headerless interleaved little-endian float32 samples in the range from -1 to 1. It checks the complete cut before returning a `Pcm`. The host verifies the source licence and bounds each file read.
+## Recordings, dialogue sync, and mastering
 
-For *Spindrift*, *Cinder* and *Patina*, follow the [recording credits and preparation table](../../docs/field-recordings.md). Pass the cuts in `field_sources` order to [field_track](field.blood) for two premaster stems, a stereo master, a meter report and the featured contact position. Encode the five-second buses with `encode_wav(pcm, 24)`.
+- **Field recordings:** [`FieldSource.decode`](field.blood) verifies SHA-256 on headerless 48 kHz interleaved f32 `[-1, 1]` cuts; [`mix_recording`](recordings.blood) places `RecordedCut` spans with `-1..1` pan and fade windows. Follow [film studies](../../docs/film-studies.md), [field recordings](../../docs/field-recordings.md), and [Rainlight credits](../../docs/rainlight-credits.md).
+- **Dialogue alignment ([`automation.blood`](automation.blood), [`dialogue.blood`](dialogue.blood)):** Map display cuts with `SampleSpan.from_frames(rate, start_frame, end_frame)?` (at `30000/1001` fps, frame 31 owns `49,649..51,250`; projecting via solver ticks starts 49 samples early). Share speaker IDs with [`../rig/speech_track.blood`](../rig/speech_track.blood) and [`../cinema/speakers.blood`](../cinema/speakers.blood). Bind full decoded float PCM to `TakeTrace` before trimming and subtract codec priming/padding once.
+- **Programme stems and checkpoints:** Schedule contacts via `contact_sample(tick, fraction)` (200 samples per 240 Hz tick), drive `StemCursor` in `Bus.index` order (`score`, `ambience`, `Foley`, `voice`, `tension`), and finalize in `MasterAssembly`. `StemCursor` rounds each bus to f32 before f64 summation so exported float stems reconstruct the pre-limiter master bit-for-bit via `reconstruct_stems` (never use quantized WAV stems). Clone stateful `Spatializer`/`FoleyStage`/`StemCursor` at shard boundaries and flush `Spatializer.tail_frames()` of silence.
+- **Monitoring and BS.1770 metering ([`signal/mix.blood`](signal/mix.blood), [`signal/master.blood`](signal/master.blood), [`meter.blood`](meter.blood)):** `MonitorMix.solo(.Voice)` runs an independent limiter; the two lookahead stages delay dry takes by 384 frames (2 x 192). `measure_pcm(pcm, .Bs1770Rev4 | .Bs1770Rev5)` and `ProgrammeMeter` support 48 kHz C, stereo, 5.0, and 5.1 (400 ms windows, 100 ms hop, `-70 LKFS` / `-10 dB` gating, 4x 192 kHz true-peak interpolator; LFE excluded from loudness only). Re-measure decoded delivery files after lossy encoding.
 
-Use [mix_recording](recordings.blood) to add a cut to a stereo bus. In `RecordedCut`, `at` is the destination pair, `from_sample` is the source pair, and `frames` is the number of pairs. `level` is a linear multiplier before stereo balance. Pan from -1 on the left through 0 at the centre to 1 on the right. Optional attack and release lengths use the [cue window](automation.blood) and count pairs. The cut must fit completely on both sides. A bad input sample rejects the entire cut before the bus changes. Keep floating headroom until the assembled mix is mastered.
+## Modular DSP, HRTF, and adaptive music
 
-## Render water and wick Foley
+The `dsp/` modules provide three zero-capability 48 kHz block processors (processing may allocate; measure host callback deadlines):
 
-Pass the [recordings](../../docs/rainlight-credits.md), thirteen edited contacts, wet sample and 240 shutter-averaged power values to [wet_wick_track](wet_wick.blood). It returns stereo ambience, Foley and score stems plus the limited eight-second master and its BS.1770-4 report. [The cut list](wick_edits.blood) uses 48 kHz stereo pairs throughout. The first and last pairs fade to zero. Measure the final codec decode independently.
+- **`DspGraph` ([`dsp/graph.blood`](dsp/graph.blood), [`dsp/processors.blood`](dsp/processors.blood)):** Kahn-validated acyclic stereo routing with RBJ biquads, fractional feedback delays (zero-delay wet gain `1 / (1 - feedback)`), 4x4 Hadamard FDN reverb, soft-knee compressor, brickwall limiter, and equal-power pan/mix buses.
+- **`HrtfSpatializer` ([`dsp/hrtf.blood`](dsp/hrtf.blood)):** Spherical-head Woodworth-Schlosberg ITD (cubic Hermite delay), Brown-Duda head-shadow ILD, pinna notch/shelf, and air absorption.
+- **`AdaptiveMusicSequencer` ([`dsp/music.blood`](dsp/music.blood)):** Sample-accurate BPM clock for vertical stem remixing (`Ambient`, `Tension`, `Chase`, `Stinger`) and horizontal transitions (`Immediate`, `NextBeat`, `NextBar`, `NextPhrase`). Interrupted fades start from the currently audible mix without resetting phase; `Next*` boundaries round exact binary BPM once (half-up) and reject `u64` clock overflow.
 
-Use recorded location sound, Foley and acoustic music for demonstration films. Keep a credit record and a digest for every input and stem. Generated diagnostics and oscillator tests belong in isolated verification runs.
+## Scope and verification
 
-## Match dialogue to a display cut
+Room spatialization caps dimensions at 250 m/axis, pre-delay at 48,000 frames, diffuse decay at `480..192,000` frames, and six first-order image sources (no geometry tracing, diffraction, resampling, or lossy codecs).
 
-Use [SampleSpan.from_frames](automation.blood) with the [core rate](../core/clock.blood) and absolute display boundaries. At 30000/1001 fps, display frame 31 owns audio samples 49,649 through 51,250. Projecting via its first solver tick would start 49 samples early.
-
-```blood
-let rate = floki_core.RationalRate.new(30000, 1001)?
-let block = floki_audio.SampleSpan.from_frames(rate, 31, 32)?
-let voice = take.render(block)?
+```sh
+blood --frozen test pkg/audio
+blood --frozen test pkg/audio/dsp
 ```
-
-Use the [take](dialogue.blood) speaker ID for the [rig speech source](../rig/speech_track.blood) and [camera target](../cinema/speakers.blood). Count offsets from the first audible frame after priming. Keep the original decoded PCM for `pcm_digest`. If `dialogue.digest` fails, check the interleave order and whether the hash includes priming and padding. For `dialogue.duration`, subtract those frame counts once from the decoded length and compare with `window.span.frames`.
-
-## Trace a voice transient
-
-Keep all cues, room impulses and automation in [mix_and_master_full](signal/mix.blood). Set the request's monitor to [MonitorMix.solo(.Voice)](signal/monitor.blood) to hear the processed dialogue at the full programme's gain. The solo runs its own peak limiting, so its waveform can differ from the voice in the sum.
-
-At 48 kHz the two [lookahead stages](signal/master.blood) delay the signal by 192 frames each. For an untrimmed dry take, subtract 384 and the cue's start frame from the output frame to find the corresponding source frame. Compare adjacent samples on the same channel.
-
-[run_bs1770_qa](signal/analysis.blood) checks both the size of a step and how much it exceeds recent changes. Programme gain can bring an existing quiet step above the detector's absolute floor. The [monitor test](signal/monitor_tests.blood) compares a smooth signal with a planted step at the same gain settings. A flagged master still needs review.
-
-## Rendering a programme
-
-1. Schedule contacts with `contact_sample(tick, fraction)`. At 240 Hz a tick spans 200 samples. Preserve the physics event ID, impulse magnitude in newton-seconds, relative speed and contact area. Bind the caller's material number to a `FoleySurface` with `SurfaceBinding`.
-2. Build each `FoleyPlan` using the project seed. For a dry mono source use `render_contacts`. For stereo use `FoleyStage.new` and feed the result to the Foley bus. Both require increasing sample order, increasing IDs at simultaneous onsets and globally unique event IDs. Add each hit to one route only. `MixGraph.events` still requests recorded material and tier matches.
-3. Use `AcousticRoom.from_set` for set dimensions. Choose reflection and diffuse sends explicitly. Supply a listener path in floor-centred metres with Y up. Yaw zero looks along negative Z and positive yaw turns right. For an independent moving mono source use `Spatializer.new` with emitter position and occlusion keys. Feed continuous blocks through `render` and supply silence for gaps.
-4. Schedule a `SoundBed` on a shared `TempoMap`. The tempo in quarter notes per minute and oscillator frequency integrate smooth curves from sample zero. Signature changes must fall on a bar line. Overlap matching cue shoulders for an equal-power crossfade. Identical correlated sources can add in level. Preserve headroom.
-5. For dialogue, bind the original decoded float PCM to a `TakeTrace` before trimming. `DialogueTake.new` requires a speaker and event ID, bank version, permission reference, channel count, sample rate, matching PCM SHA-256, and an exact window after codec priming and padding. Authorization is checked by the host. A digest only verifies the submitted bytes.
-6. Create `StemCursor.new()` at sample zero. Call `render` with block-local sources in `Bus.index` order (score, ambience, Foley, voice, tension). Pass existing shot cues on their absolute clock. Use zero samples inside missing buses and omit only trailing silent buses. Each present source spans the entire block. Supply the same full timeline of overlapping cues, including fade shoulders, at every cut. For `FlokiMixer.premix`, carry a `DialogueState.new()` through the consecutive blocks.
-7. Save the five stereo float stems in `StemBlock.buses` before mastering. Append contiguous blocks to `MasterAssembly` and call `finish` once. It checks ordered reconstruction before accepting a block, limits the joined programme and meters it under the chosen edition. `stem_sha256` follows bus order and covers the complete pre-limiter streams. `pcm_sha256` covers the limited master. Both use interleaved little-endian float32 bytes.
-
-`StemCursor` rounds each processed bus to float32 before summing in float64. This makes the exported floats reconstruct the master bit for bit via `reconstruct_stems`. The original `FlokiMixer.premix` retains its existing summation order. Small last-bit differences between these two paths are expected. WAV 16/24-bit delivery rounds and clamps samples. Do not use integer stems to prove exact float reconstruction.
-
-## Checkpoints and edits
-
-Independent dry renders evaluate oscillator phase and indexed noise from the programme clock. Stateful rendering needs a clone of the matching `Spatializer` or `FoleyStage`, plus `StemCursor`, immediately before a shard. Preserve that state through visual cuts. Restore a checkpoint from the same unedited prefix or replay that prefix. An arbitrary seek with zeroed delays loses the incoming tail.
-
-`Spatializer.tail_frames()` bounds propagation, obstruction filtering, pre-delay and the full finite diffuse response. Feed that much silence after the last source sample. `FoleyStage.end()` gives a conservative absolute end including modal decay. The host chooses how much tail fits the programme and owns revision matching and checkpoint persistence. Assemble cores in time order. Re-run lookahead, residual trim and integrated loudness over the complete edited programme.
-
-## Meter profiles
-
-`measure_pcm(pcm, .Bs1770Rev4)` selects the delivery profile. Request `.Bs1770Rev5` separately and retain the labelled report. The compatibility `measure` function pins revision 4 and represents unavailable levels with negative infinity. A `MeterReport` uses absent values for unmeasurable levels. Use `ProgrammeMeter.new`, contiguous `push` calls from frame zero and `report` for streamed or multichannel data. The accepted interleave orders are C, L R, L R C Ls Rs, and L R C LFE Ls Rs. Incorrect labels are rejected. Label metadata cannot detect a mislabelled waveform.
-
-The supported speaker profiles share the same arithmetic in [ITU-R BS.1770-4](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.1770-4-201510-S!!PDF-E.pdf) and [ITU-R BS.1770-5](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.1770-5-202311-S!!PDF-E.pdf). Annex 1 Tables 1 through 3 and equations 3 through 7 specify the filters, weights and gates. Each channel has its own two-stage K filter. Surround powers receive a factor of 1.41. LFE is excluded from loudness and included in peak and clip checks. Only complete 19,200-frame windows count, spaced 4,800 frames apart. First retain levels strictly above -70 LKFS. Then require levels strictly above both that floor and 10 dB below the retained power mean expressed in decibels.
-
-Annex 2 supplies the four-phase interpolator used at 192 kHz. Flush the eleven remaining input steps and take the maximum across all channels, retaining the original sample peak as a conservative floor. No fixed-point attenuation is needed in float64. A peak is an estimate. Re-measure the final decoded file before applying delivery policy. Check the expected duration, channel layout, codec delay, loudness and clipping separately. `within_peak` checks only the ceiling and clipped samples.
-
-## Scope
-
-- The spatial renderer uses equal-power stereo speakers, nominal 343 m/s sound speed, inverse-distance pressure beyond one metre, fractional delay, a short occlusion filter and six first-order image sources. Positions and heading are sampled at emission. There is no measured HRTF, geometry tracing, diffraction or receiver-motion solve. The finite diffusion network is a sound-design model.
-- The room supports dimensions up to 250 m each, pre-delay up to 48,000 frames and diffuse decay from 480 through 192,000 frames. Direct-only rendering permits zero decay. Peaks may exceed full scale before limiting.
-- Foley coefficients are original approximations. The sound bed is a seekable carrier with gain and pulse automation. No melodies, recordings or third-party assets are bundled.
-- The meter supports 48 kHz channel programmes through 5.1. Advanced layouts, object rendering and other editions are outside the implementation. No certification is claimed. See the [ITU revision history](https://www.itu.int/rec/R-REC-BS.1770/en) and [EBU test set](https://tech.ebu.ch/publications/ebu_loudness_test_set) for independent conformance work.
-- The host owns delivery profiles, source permissions, decoder alignment and final container checks. This package does not resample or encode lossy formats.
-
-Run `blood --frozen test pkg/audio` from the workspace root with Blood 0.0.30 and locked dependencies. The [dialogue tests](dialogue_tests.blood) split a take at a fractional frame boundary. The [programme test](programme_tests.blood) checks a continuous mix against five consecutive blocks, including the reconstructed stems and limited master.
-
-## Modular DSP graph, HRTF spatializer and adaptive music
-
-The `dsp/` modules ([processors.blood](dsp/processors.blood), [graph.blood](dsp/graph.blood), [hrtf.blood](dsp/hrtf.blood), and [music.blood](dsp/music.blood)) provide three 48 kHz Pure Blood block processors with zero capabilities and deterministic BLAKE3 block hashing (`pcm_blake3`). Processing can allocate buffers. Measure callback deadlines on the target host.
-
-- **Modular DSP graph (`DspGraph`):** acyclic stereo routing graph validated with Kahn topological cycle detection, implementing RBJ Audio EQ Cookbook biquad filters (LowPass, HighPass, BandPass, PeakEq, LowShelf, HighShelf in Direct Form II Transposed), fractional feedback delay lines, 4x4 unitary Hadamard FDN reverberation with per-line RT60 gains and lowpass damping, peak/RMS soft-knee dynamics compression, hard brickwall stereo limiting, equal-power gain/pan and mix buses.
-- **Binaural HRTF 3D spatializer (`HrtfSpatializer`):** listener-relative azimuth and elevation transform, Woodworth-Schlosberg spherical-head ITD with cubic Hermite fractional delay, Brown-Duda frequency-dependent head-shadow ILD filters, elevation pinna notch/shelf shaping and inverse-distance air absorption.
-- **Beat-synced adaptive music sequencer (`AdaptiveMusicSequencer`):** sample-accurate 48 kHz tempo clock supporting vertical stem remixing (`Ambient`, `Tension`, `Chase`, `Stinger` with linear or equal-power crossfades) and horizontal transitions quantized to `Immediate`, `NextBeat`, `NextBar` or `NextPhrase`.
-
-Delays below one sample interpolate the current input and previous stored sample, solving the current feedback contribution directly. At zero delay the wet gain is `1 / (1 - feedback)`. HRTF history covers the maximum lateral delay for the configured head radius and sound speed, including the Hermite interpolation taps.
-
-When a section interrupts a fade, the next fade starts from the mix audible at the trigger sample. Each stem keeps playing at its current phase. Returning to a section that is still audible interpolates its existing stem gains to the requested gains and plays each stem once. Equal-power fades interpolate squared gains, so an unchanged gain stays constant. A zero-length section change switches immediately at the trigger. Stingers keep their own weight ramp.
-
-`set_layer_weights` and transitions to the active section adjust the destination weights and stinger gain. A section fade already in progress keeps its captured starting gains. Setting the destination weights to zero immediately can leave the captured mix audible until that fade ends, including the contribution of a section being revisited.
-
-Each `Next` grid chooses the first rounded sample strictly after the current sample. The sequencer uses the exact binary value of the supplied BPM and rounds each absolute boundary once, with half samples rounded up. Construction and block processing return `OutOfRange` if a required future beat, bar or phrase cannot fit the `u64` sample clock.
-
-Run `blood --frozen test pkg/audio/dsp` to verify RBJ filter attenuation, FDN decay stability, 4:1 dynamics compression, fractional delays, HRTF ITD/ILD cues, section and layer fades, fractional tempo boundaries and BLAKE3 determinism.
