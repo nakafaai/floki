@@ -1,0 +1,532 @@
+/// Canonical `.ffont` (`FFNT`) binary font atlas codec and end-to-end cooker
+/// turning TrueType/OpenType font files into packed MSDF RGB8 or MTSDF RGBA8
+/// runtime atlases with deterministic BLAKE3 content digests.
+namespace floki_assets
+
+pub const FFONT_MAGIC: [u8; 4] = ['F', 'F', 'N', 'T']
+pub const FFONT_FLAG_MTSDF: u32 = 1u32
+pub const FFONT_HEADER_BYTES: u64 = 48
+pub const FFONT_GLYPH_BYTES: u64 = 40
+pub const FFONT_KERN_BYTES: u64 = 12
+pub const FFONT_MAX_ATLAS_DIM: u32 = 16384
+pub const FFONT_MAX_GLYPHS: u64 = 65536
+pub const FFONT_MAX_KERNING: u64 = 262144
+pub const FFONT_MAX_PIXEL_BYTES: u64 = 64 * 1024 * 1024
+
+/// Configuration for cooking a `.ttf` or `.otf` font into a packed MSDF/MTSDF atlas.
+@derive(Copy, Eq)
+pub struct FontCookConfig {
+    pub em_size_px: f64 = 32.0
+    pub distance_range_px: f64 = 4.0
+    pub padding_px: u32 = 2
+    pub angle_threshold_rad: f64 = 3.0
+    pub format: FontAtlasFormat = .MtsdfRgba8
+    pub max_atlas_dim_px: u32 = 4096
+}
+
+pub fn FontCookConfig.standard() -> FontCookConfig {
+    FontCookConfig {}
+}
+
+pub fn FontCookConfig.validate(config: FontCookConfig) -> () fails { Error } {
+    if !std.f64.is_finite(config.em_size_px) || config.em_size_px < 4.0 || config.em_size_px > 512.0 {
+        fail .InvalidParam { field: "font.em_size_px" }
+    }
+    if !std.f64.is_finite(config.distance_range_px) || config.distance_range_px < 1.0 || config.distance_range_px > 64.0 {
+        fail .InvalidParam { field: "font.distance_range_px" }
+    }
+    if config.padding_px > 64 {
+        fail .InvalidParam { field: "font.padding_px" }
+    }
+    if !std.f64.is_finite(config.angle_threshold_rad) || config.angle_threshold_rad <= 0.0 || config.angle_threshold_rad >= std.f64.PI {
+        fail .InvalidParam { field: "font.angle_threshold_rad" }
+    }
+    if config.max_atlas_dim_px < 64 || config.max_atlas_dim_px > FFONT_MAX_ATLAS_DIM {
+        fail .InvalidParam { field: "font.max_atlas_dim_px" }
+    }
+}
+
+/// Per-glyph plane and UV metrics encoded in `.ffont` (40 bytes on wire).
+@derive(Copy, Eq)
+pub struct FontGlyphMetrics {
+    pub codepoint: u32
+    pub advance_em: f32
+    pub plane_min_x: f32
+    pub plane_min_y: f32
+    pub plane_max_x: f32
+    pub plane_max_y: f32
+    pub uv_min_x: f32
+    pub uv_min_y: f32
+    pub uv_max_x: f32
+    pub uv_max_y: f32
+}
+
+/// Unicode kerning pair encoded in `.ffont` (12 bytes on wire).
+@derive(Copy, Eq)
+pub struct FontKerningPair {
+    pub left: u32
+    pub right: u32
+    pub adjust_em: f32
+}
+
+/// Cooked pixel-backed MSDF or MTSDF font atlas ready for `.ffont` encoding.
+@derive(Eq)
+pub struct CookedFontAtlas {
+    pub format: FontAtlasFormat
+    pub atlas_width_px: u32
+    pub atlas_height_px: u32
+    pub em_size_px: f32
+    pub distance_range_px: f32
+    pub line_height_em: f32
+    pub ascender_em: f32
+    pub descender_em: f32
+    pub glyphs: Vec<FontGlyphMetrics>
+    pub kerning: Vec<FontKerningPair>
+    pub pixels: Vec<u8>
+}
+
+/// Printable ASCII Unicode scalar codepoints (`32..=126`).
+pub fn ascii_codepoints() -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(95)
+    for cp in 32u32..=126u32 { out.push(cp) }
+    out
+}
+
+/// Printable ASCII plus Latin-1 Supplement (`32..=126`, `160..=255`) covering
+/// English, Indonesian, and accented Western European languages.
+pub fn latin1_codepoints() -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(191)
+    for cp in 32u32..=126u32 { out.push(cp) }
+    for cp in 160u32..=255u32 { out.push(cp) }
+    out
+}
+
+priv fn is_valid_unicode_scalar(cp: u32) -> bool {
+    cp <= 0x10_ffff && !(cp >= 0xd800 && cp <= 0xdfff)
+}
+
+priv fn ffont_kern_key(left: u32, right: u32) -> u64 {
+    (left.to_u64() << 32u64) | right.to_u64()
+}
+
+priv fn validate_cooked_atlas(atlas: CookedFontAtlas) -> () fails { Error } {
+    if atlas.atlas_width_px == 0 || atlas.atlas_height_px == 0 ||
+        atlas.atlas_width_px > FFONT_MAX_ATLAS_DIM || atlas.atlas_height_px > FFONT_MAX_ATLAS_DIM {
+        fail .InvalidParam { field: "ffont.dimensions" }
+    }
+    if !std.f32.is_finite(atlas.em_size_px) || atlas.em_size_px <= 0.0 ||
+        !std.f32.is_finite(atlas.distance_range_px) || atlas.distance_range_px <= 0.0 ||
+        !std.f32.is_finite(atlas.line_height_em) || atlas.line_height_em <= 0.0 ||
+        !std.f32.is_finite(atlas.ascender_em) || !std.f32.is_finite(atlas.descender_em) {
+        fail .NonFinite
+    }
+    if atlas.ascender_em < atlas.descender_em {
+        fail .InvalidParam { field: "ffont.vertical_metrics" }
+    }
+    if atlas.glyphs.len() > FFONT_MAX_GLYPHS {
+        fail .LimitExceeded { limit: FFONT_MAX_GLYPHS, declared: atlas.glyphs.len() }
+    }
+    if atlas.kerning.len() > FFONT_MAX_KERNING {
+        fail .LimitExceeded { limit: FFONT_MAX_KERNING, declared: atlas.kerning.len() }
+    }
+    let expected_pixels = atlas.atlas_width_px.to_u64() *
+        atlas.atlas_height_px.to_u64() *
+        atlas.format.bytes_per_pixel()
+    if expected_pixels > FFONT_MAX_PIXEL_BYTES {
+        fail .LimitExceeded { limit: FFONT_MAX_PIXEL_BYTES, declared: expected_pixels }
+    }
+    if atlas.pixels.len() != expected_pixels {
+        fail .CorruptStream { detail: "ffont.pixel_len" }
+    }
+
+    let seen_cp = Set.new<u32>()
+    for g in atlas.glyphs {
+        if !is_valid_unicode_scalar(g.codepoint) || !seen_cp.insert(g.codepoint) {
+            fail .InvalidParam { field: "ffont.glyph.codepoint" }
+        }
+        if !std.f32.is_finite(g.advance_em) ||
+            !std.f32.is_finite(g.plane_min_x) || !std.f32.is_finite(g.plane_min_y) ||
+            !std.f32.is_finite(g.plane_max_x) || !std.f32.is_finite(g.plane_max_y) ||
+            !std.f32.is_finite(g.uv_min_x) || !std.f32.is_finite(g.uv_min_y) ||
+            !std.f32.is_finite(g.uv_max_x) || !std.f32.is_finite(g.uv_max_y) {
+            fail .NonFinite
+        }
+        if g.advance_em < 0.0 ||
+            g.plane_min_x > g.plane_max_x || g.plane_min_y > g.plane_max_y ||
+            g.uv_min_x < 0.0 || g.uv_min_y < 0.0 || g.uv_max_x > 1.0 || g.uv_max_y > 1.0 ||
+            g.uv_min_x > g.uv_max_x || g.uv_min_y > g.uv_max_y {
+            fail .InvalidParam { field: "ffont.glyph.bounds" }
+        }
+    }
+
+    let seen_kern = Set.new<u64>()
+    for k in atlas.kerning {
+        if !is_valid_unicode_scalar(k.left) || !is_valid_unicode_scalar(k.right) ||
+            !seen_kern.insert(ffont_kern_key(k.left, k.right)) {
+            fail .InvalidParam { field: "ffont.kerning.pair" }
+        }
+        if !std.f32.is_finite(k.adjust_em) { fail .NonFinite }
+    }
+}
+
+priv struct PreparedGlyph {
+    priv codepoint: u32
+    priv glyph_id: u16
+    priv outline: GlyphOutline
+    priv cell_w: u32
+    priv cell_h: u32
+    priv plane_min_x: f64
+    priv plane_min_y: f64
+    priv plane_max_x: f64
+    priv plane_max_y: f64
+}
+
+/// Cook a TrueType (`.ttf`) or OpenType (`.otf`) binary font and target Unicode
+/// codepoint list into a tightly Skyline-packed MSDF RGB8 or MTSDF RGBA8 atlas.
+pub fn cook_font_atlas(
+    font_bytes: [u8],
+    codepoints: [u32],
+    config: FontCookConfig,
+) -> CookedFontAtlas fails { Error } {
+    config.validate()?
+    if codepoints.is_empty() {
+        fail .InvalidParam { field: "font.codepoints" }
+    }
+    let face = parse_font_face(font_bytes)?
+
+    // Canonicalize requested codepoints: validate Unicode scalar, deduplicate, sort ascending.
+    let unique_cps = Vec.with_capacity<u32>(codepoints.len())
+    let seen = Set.new<u32>()
+    for cp in codepoints {
+        if !is_valid_unicode_scalar(cp) {
+            fail .InvalidParam { field: "font.codepoint" }
+        }
+        if seen.insert(cp) { unique_cps.push(cp) }
+    }
+    unique_cps.sort()
+
+    let margin_em = (config.distance_range_px * 0.5 + 1.0) / config.em_size_px
+    let prepared = Vec.new<PreparedGlyph>()
+    let pack_reqs = Vec.new<PackRequest>()
+    let gid_to_cps = Map.new<u16, Vec<u32>>()
+
+    for cp in unique_cps {
+        let .Some(gid) = face.glyph_id(cp) else { continue }
+        let outline = face.glyph_outline(gid)?
+        let bounds = outline.bounds()
+        let cell_w = 0u32
+        let cell_h = 0u32
+        let pmin_x = 0.0
+        let pmin_y = 0.0
+        let pmax_x = 0.0
+        let pmax_y = 0.0
+
+        if !bounds.is_empty() {
+            color_glyph_edges(mut outline, config.angle_threshold_rad)
+            let raw_w = (bounds.max_x - bounds.min_x + 2.0 * margin_em) * config.em_size_px
+            let raw_h = (bounds.max_y - bounds.min_y + 2.0 * margin_em) * config.em_size_px
+            cell_w = std.num.max(1u32, std.f64.ceil(raw_w).to_u32())
+            cell_h = std.num.max(1u32, std.f64.ceil(raw_h).to_u32())
+            let cx = 0.5 * (bounds.min_x + bounds.max_x)
+            let cy = 0.5 * (bounds.min_y + bounds.max_y)
+            let half_w_em = 0.5 * cell_w.to_f64() / config.em_size_px
+            let half_h_em = 0.5 * cell_h.to_f64() / config.em_size_px
+            pmin_x = cx - half_w_em
+            pmax_x = cx + half_w_em
+            pmin_y = cy - half_h_em
+            pmax_y = cy + half_h_em
+        }
+
+        let idx = prepared.len().to_u32()
+        pack_reqs.push(PackRequest { id: idx, width: cell_w, height: cell_h })
+        prepared.push(PreparedGlyph {
+            codepoint: cp,
+            glyph_id: gid,
+            outline: move outline,
+            cell_w,
+            cell_h,
+            plane_min_x: pmin_x,
+            plane_min_y: pmin_y,
+            plane_max_x: pmax_x,
+            plane_max_y: pmax_y,
+        })
+
+        let list = gid_to_cps.lookup(gid) ?? []
+        list.push(cp)
+        gid_to_cps.insert(gid, move list)
+    }
+
+    let packed = pack_glyph_rects(pack_reqs.view_of(), config.padding_px, config.max_atlas_dim_px)?
+    let atlas_w = packed.atlas_width
+    let atlas_h = packed.atlas_height
+    let bpp = config.format.bytes_per_pixel()
+    let total_bytes = atlas_w.to_u64() * atlas_h.to_u64() * bpp
+    if total_bytes > FFONT_MAX_PIXEL_BYTES {
+        fail .LimitExceeded { limit: FFONT_MAX_PIXEL_BYTES, declared: total_bytes }
+    }
+    let pixels = Vec.filled<u8>(total_bytes, 0)
+    let glyphs = Vec.with_capacity<FontGlyphMetrics>(prepared.len())
+    let inv_w = 1.0 / atlas_w.to_f64()
+    let inv_h = 1.0 / atlas_h.to_f64()
+
+    for i in 0u64..prepared.len() {
+        let slot = packed.placements[i]
+        let g = prepared[i]
+        let uv_min_x = 0.0
+        let uv_min_y = 0.0
+        let uv_max_x = 0.0
+        let uv_max_y = 0.0
+        if g.cell_w > 0 && g.cell_h > 0 {
+            let cell_px = rasterize_glyph_msdf(
+                g.outline,
+                g.cell_w,
+                g.cell_h,
+                g.plane_min_x,
+                g.plane_max_y,
+                config.em_size_px,
+                config.distance_range_px,
+                config.angle_threshold_rad,
+                config.format,
+            )?
+            let cw = g.cell_w.to_u64()
+            let ch = g.cell_h.to_u64()
+            let aw = atlas_w.to_u64()
+            for py in 0u64..ch {
+                let dst_row = ((slot.y.to_u64() + py) * aw + slot.x.to_u64()) * bpp
+                let src_row = py * cw * bpp
+                for bx in 0u64..(cw * bpp) {
+                    pixels[dst_row + bx] = cell_px[src_row + bx]
+                }
+            }
+            uv_min_x = slot.x.to_f64() * inv_w
+            uv_min_y = slot.y.to_f64() * inv_h
+            uv_max_x = (slot.x + g.cell_w).to_f64() * inv_w
+            uv_max_y = (slot.y + g.cell_h).to_f64() * inv_h
+        }
+        glyphs.push(FontGlyphMetrics {
+            codepoint: g.codepoint,
+            advance_em: g.outline.advance_em.to_f32(),
+            plane_min_x: g.plane_min_x.to_f32(),
+            plane_min_y: g.plane_min_y.to_f32(),
+            plane_max_x: g.plane_max_x.to_f32(),
+            plane_max_y: g.plane_max_y.to_f32(),
+            uv_min_x: uv_min_x.to_f32(),
+            uv_min_y: uv_min_y.to_f32(),
+            uv_max_x: uv_max_x.to_f32(),
+            uv_max_y: uv_max_y.to_f32(),
+        })
+    }
+
+    let kerning = Vec.new<FontKerningPair>()
+    let seen_kern = Set.new<u64>()
+    for entry in face.kerning_entries() {
+        let .Some(lefts) = gid_to_cps.lookup(entry.left_glyph) else { continue }
+        let .Some(rights) = gid_to_cps.lookup(entry.right_glyph) else { continue }
+        for lcp in lefts {
+            for rcp in rights {
+                if seen_kern.insert(ffont_kern_key(lcp, rcp)) {
+                    kerning.push(FontKerningPair {
+                        left: lcp,
+                        right: rcp,
+                        adjust_em: entry.adjust_em.to_f32(),
+                    })
+                }
+            }
+        }
+    }
+    kerning.sort_by { a, b =>
+        if a.left < b.left { return .Less }
+        if a.left > b.left { return .Greater }
+        if a.right < b.right { return .Less }
+        if a.right > b.right { return .Greater }
+        .Equal
+    }
+
+    let cooked = CookedFontAtlas {
+        format: config.format,
+        atlas_width_px: atlas_w,
+        atlas_height_px: atlas_h,
+        em_size_px: config.em_size_px.to_f32(),
+        distance_range_px: config.distance_range_px.to_f32(),
+        line_height_em: face.line_height_em.to_f32(),
+        ascender_em: face.ascender_em.to_f32(),
+        descender_em: face.descender_em.to_f32(),
+        glyphs: move glyphs,
+        kerning: move kerning,
+        pixels: move pixels,
+    }
+    validate_cooked_atlas(cooked)?
+    cooked
+}
+
+/// Deterministically encode a `CookedFontAtlas` into the canonical little-endian
+/// `.ffont` (`FFNT`) binary container.
+pub fn encode_ffont(atlas: CookedFontAtlas) -> Vec<u8> fails { Error } {
+    validate_cooked_atlas(atlas)?
+
+    let sorted_glyphs = atlas.glyphs.clone()
+    sorted_glyphs.sort_by { a, b =>
+        if a.codepoint < b.codepoint { .Less } else if a.codepoint > b.codepoint { .Greater } else { .Equal }
+    }
+    let sorted_kerning = atlas.kerning.clone()
+    sorted_kerning.sort_by { a, b =>
+        if a.left < b.left { return .Less }
+        if a.left > b.left { return .Greater }
+        if a.right < b.right { return .Less }
+        if a.right > b.right { return .Greater }
+        .Equal
+    }
+
+    let total_len = FFONT_HEADER_BYTES +
+        sorted_glyphs.len() * FFONT_GLYPH_BYTES +
+        sorted_kerning.len() * FFONT_KERN_BYTES +
+        atlas.pixels.len()
+    let out = Vec.with_capacity<u8>(total_len)
+
+    for m in FFONT_MAGIC { out.push(m) }
+    let flags = match atlas.format {
+        .MsdfRgb8 => 0u32,
+        .MtsdfRgba8 => FFONT_FLAG_MTSDF,
+    }
+    out.push_u32_le(flags)
+    out.push_u32_le(atlas.atlas_width_px)
+    out.push_u32_le(atlas.atlas_height_px)
+    floki_core.push_f32_le(mut out, atlas.em_size_px)
+    floki_core.push_f32_le(mut out, atlas.distance_range_px)
+    floki_core.push_f32_le(mut out, atlas.line_height_em)
+    floki_core.push_f32_le(mut out, atlas.ascender_em)
+    floki_core.push_f32_le(mut out, atlas.descender_em)
+    out.push_u32_le(sorted_glyphs.len().to_u32())
+    out.push_u32_le(sorted_kerning.len().to_u32())
+    out.push_u32_le(atlas.pixels.len().to_u32())
+
+    for g in sorted_glyphs {
+        out.push_u32_le(g.codepoint)
+        floki_core.push_f32_le(mut out, g.advance_em)
+        floki_core.push_f32_le(mut out, g.plane_min_x)
+        floki_core.push_f32_le(mut out, g.plane_min_y)
+        floki_core.push_f32_le(mut out, g.plane_max_x)
+        floki_core.push_f32_le(mut out, g.plane_max_y)
+        floki_core.push_f32_le(mut out, g.uv_min_x)
+        floki_core.push_f32_le(mut out, g.uv_min_y)
+        floki_core.push_f32_le(mut out, g.uv_max_x)
+        floki_core.push_f32_le(mut out, g.uv_max_y)
+    }
+
+    for k in sorted_kerning {
+        out.push_u32_le(k.left)
+        out.push_u32_le(k.right)
+        floki_core.push_f32_le(mut out, k.adjust_em)
+    }
+
+    for b in atlas.pixels { out.push(b) }
+    out
+}
+
+/// Decode and strictly validate a canonical `.ffont` (`FFNT`) binary container.
+pub fn decode_ffont(bytes: [u8]) -> CookedFontAtlas fails { Error } {
+    if bytes.len() < FFONT_HEADER_BYTES { fail .Truncated { field: "ffont.header" } }
+    for i in 0u64..4 {
+        if bytes[i] != FFONT_MAGIC[i] { fail .InvalidMagic }
+    }
+    let r = std.bytes.Reader.new(bytes[4..bytes.len()])
+    let .Some(flags) = r.u32_le() else { fail .Truncated { field: "ffont.flags" } }
+    if flags != 0 && flags != FFONT_FLAG_MTSDF {
+        fail .UnsupportedFormat { detail: "ffont.flags" }
+    }
+    let format: FontAtlasFormat = if (flags & FFONT_FLAG_MTSDF) != 0 { .MtsdfRgba8 } else { .MsdfRgb8 }
+    let .Some(atlas_width_px) = r.u32_le() else { fail .Truncated { field: "ffont.width" } }
+    let .Some(atlas_height_px) = r.u32_le() else { fail .Truncated { field: "ffont.height" } }
+    let .Some(em_size_px) = floki_core.read_f32_le(mut r) else { fail .Truncated { field: "ffont.em_size" } }
+    let .Some(distance_range_px) = floki_core.read_f32_le(mut r) else { fail .Truncated { field: "ffont.distance_range" } }
+    let .Some(line_height_em) = floki_core.read_f32_le(mut r) else { fail .Truncated { field: "ffont.line_height" } }
+    let .Some(ascender_em) = floki_core.read_f32_le(mut r) else { fail .Truncated { field: "ffont.ascender" } }
+    let .Some(descender_em) = floki_core.read_f32_le(mut r) else { fail .Truncated { field: "ffont.descender" } }
+    let .Some(glyph_count_u32) = r.u32_le() else { fail .Truncated { field: "ffont.glyph_count" } }
+    let .Some(kern_count_u32) = r.u32_le() else { fail .Truncated { field: "ffont.kern_count" } }
+    let .Some(pixel_len_u32) = r.u32_le() else { fail .Truncated { field: "ffont.pixel_len" } }
+
+    if atlas_width_px == 0 || atlas_height_px == 0 ||
+        atlas_width_px > FFONT_MAX_ATLAS_DIM || atlas_height_px > FFONT_MAX_ATLAS_DIM {
+        fail .InvalidParam { field: "ffont.dimensions" }
+    }
+    let glyph_count = glyph_count_u32.to_u64()
+    let kern_count = kern_count_u32.to_u64()
+    let pixel_len = pixel_len_u32.to_u64()
+    if glyph_count > FFONT_MAX_GLYPHS {
+        fail .LimitExceeded { limit: FFONT_MAX_GLYPHS, declared: glyph_count }
+    }
+    if kern_count > FFONT_MAX_KERNING {
+        fail .LimitExceeded { limit: FFONT_MAX_KERNING, declared: kern_count }
+    }
+    let expected_pixels = atlas_width_px.to_u64() * atlas_height_px.to_u64() * format.bytes_per_pixel()
+    if expected_pixels > FFONT_MAX_PIXEL_BYTES {
+        fail .LimitExceeded { limit: FFONT_MAX_PIXEL_BYTES, declared: expected_pixels }
+    }
+    if pixel_len != expected_pixels {
+        fail .CorruptStream { detail: "ffont.pixel_len" }
+    }
+
+    let expected_remaining = glyph_count * FFONT_GLYPH_BYTES + kern_count * FFONT_KERN_BYTES + pixel_len
+    if r.remaining() < expected_remaining { fail .Truncated { field: "ffont.body" } }
+    if r.remaining() > expected_remaining { fail .TrailingBytes { count: r.remaining() - expected_remaining } }
+
+    let glyphs = Vec.with_capacity<FontGlyphMetrics>(glyph_count)
+    for _ in 0u64..glyph_count {
+        let .Some(codepoint) = r.u32_le() else { fail .Truncated { field: "ffont.glyph" } }
+        let .Some(advance_em) = floki_core.read_f32_le(mut r) else { fail .Truncated { field: "ffont.glyph" } }
+        let .Some(plane_min_x) = floki_core.read_f32_le(mut r) else { fail .Truncated { field: "ffont.glyph" } }
+        let .Some(plane_min_y) = floki_core.read_f32_le(mut r) else { fail .Truncated { field: "ffont.glyph" } }
+        let .Some(plane_max_x) = floki_core.read_f32_le(mut r) else { fail .Truncated { field: "ffont.glyph" } }
+        let .Some(plane_max_y) = floki_core.read_f32_le(mut r) else { fail .Truncated { field: "ffont.glyph" } }
+        let .Some(uv_min_x) = floki_core.read_f32_le(mut r) else { fail .Truncated { field: "ffont.glyph" } }
+        let .Some(uv_min_y) = floki_core.read_f32_le(mut r) else { fail .Truncated { field: "ffont.glyph" } }
+        let .Some(uv_max_x) = floki_core.read_f32_le(mut r) else { fail .Truncated { field: "ffont.glyph" } }
+        let .Some(uv_max_y) = floki_core.read_f32_le(mut r) else { fail .Truncated { field: "ffont.glyph" } }
+        glyphs.push(FontGlyphMetrics {
+            codepoint,
+            advance_em,
+            plane_min_x,
+            plane_min_y,
+            plane_max_x,
+            plane_max_y,
+            uv_min_x,
+            uv_min_y,
+            uv_max_x,
+            uv_max_y,
+        })
+    }
+
+    let kerning = Vec.with_capacity<FontKerningPair>(kern_count)
+    for _ in 0u64..kern_count {
+        let .Some(left) = r.u32_le() else { fail .Truncated { field: "ffont.kern" } }
+        let .Some(right) = r.u32_le() else { fail .Truncated { field: "ffont.kern" } }
+        let .Some(adjust_em) = floki_core.read_f32_le(mut r) else { fail .Truncated { field: "ffont.kern" } }
+        kerning.push(FontKerningPair { left, right, adjust_em })
+    }
+
+    let .Some(px_slice) = r.take(pixel_len) else { fail .Truncated { field: "ffont.pixels" } }
+    let pixels = Vec.with_capacity<u8>(pixel_len)
+    for b in px_slice { pixels.push(b) }
+
+    let atlas = CookedFontAtlas {
+        format,
+        atlas_width_px,
+        atlas_height_px,
+        em_size_px,
+        distance_range_px,
+        line_height_em,
+        ascender_em,
+        descender_em,
+        glyphs: move glyphs,
+        kerning: move kerning,
+        pixels: move pixels,
+    }
+    validate_cooked_atlas(atlas)?
+    atlas
+}
+
+/// Compute the deterministic 32-byte BLAKE3 digest of an encoded `.ffont` payload.
+pub fn ffont_blake3(bytes: [u8]) -> [u8; 32] {
+    std.hash.blake3(bytes)
+}
