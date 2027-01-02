@@ -83,3 +83,5 @@ For covered paths, [chart bounds](face_blocks.blood) enclose consecutive groups 
 The low 30 bits of each evidence word identify the one-based hit primitive. Bit 30 flags an undeclared equal-depth overlap and bit 31 records accepted physical paint. The probe tail uses original path indices and four-bit sample masks. Read before clearing. The separate one-sample owner texture retains the original parent for ambient occlusion.
 
 For isolated layers that share covered samples across dispatches, see [retaining samples between ink batches](../visibility/README.md#retaining-samples-between-ink-batches). Reserve the optional per-target color region after all probe words. Zero upper control bits require no extra allocation.
+
+A `.Transparent` path defers to the batch-end peel loop in [hlsl_raster](hlsl.blood) and [metal_raster](metal.blood). The [compiler](compiler/compile_state.blood) flushes any open raster batch that contains a `.Transparent` path before emitting subsequent unbound 2D paths, inline clips, or inline blend groups, and isolates clip or mask groups that inherit or contain `.Transparent` tags so the peel pass preserves painter order and clip boundaries.
