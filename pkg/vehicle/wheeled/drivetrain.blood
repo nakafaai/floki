@@ -1,0 +1,277 @@
+/// Ackermann steering geometry, linearized wheel spin balance, differential coupling, and transmission solve.
+namespace floki_vehicle
+
+priv const RAD_PER_SEC_TO_RPM: f64 = 60.0 / (2.0 * std.f64.PI)
+priv const RPM_TO_RAD_PER_SEC: f64 = (2.0 * std.f64.PI) / 60.0
+
+/// Compute Ackermann steering angle (rad) for wheel `spec` given normalized steer input in `[-1, 1]`.
+pub fn ackermann_steer_angle(
+    spec: WheelSpec,
+    steer_input: f64,
+    wheelbase_m: f64,
+    track_width_m: f64,
+) -> f64 {
+    if !spec.is_steered || spec.max_steer_rad <= 0.0 {
+        return 0.0
+    }
+    let s = std.f64.clamp(steer_input, -1.0, 1.0)
+    let center_angle = s * spec.max_steer_rad
+    let abs_c = std.f64.abs(center_angle)
+    if abs_c < 1.0e-6 || track_width_m <= 1.0e-6 || std.f64.abs(spec.local_mount.z) < 1.0e-6 {
+        return if spec.local_mount.x < 0.0 { -center_angle } else { center_angle }
+    }
+    let turn_radius = wheelbase_m / std.f64.tan(abs_c)
+    let half_track = track_width_m * 0.5
+    let inner_r = std.f64.max(0.25, turn_radius - half_track)
+    let outer_r = turn_radius + half_track
+    let inner_angle = std.f64.atan(wheelbase_m / inner_r)
+    let outer_angle = std.f64.atan(wheelbase_m / outer_r)
+    // Turning right (`s > 0`): right wheel (`z > 0`) is inner; turning left (`s < 0`): left wheel (`z < 0`) is inner.
+    let is_inner = (s > 0.0 && spec.local_mount.z > 0.0) || (s < 0.0 && spec.local_mount.z < 0.0)
+    let mag = if is_inner { inner_angle } else { outer_angle }
+    let signed = if s >= 0.0 { mag } else { -mag }
+    if spec.local_mount.x < 0.0 { -signed } else { signed }
+}
+
+priv fn project_onto_plane_unit(dir: floki_math.Vec3, normal: floki_math.Vec3, fallback: floki_math.Vec3) -> floki_math.Vec3 {
+    let proj = dir.sub(normal.scale(dir.dot(normal)))
+    let len = proj.length()
+    if std.f64.is_finite(len) && len > 1.0e-9 { proj.scale(1.0 / len) } else { fallback }
+}
+
+priv struct WheelContact {
+    priv forward: floki_math.Vec3
+    priv right: floki_math.Vec3
+    priv state: TireContactState
+    priv forces: TireForces
+    priv direction: f64
+    priv drive_slip: f64
+}
+
+// Linearized contact at fixed lateral force. The longitudinal interval is
+// the remaining ellipse chord. Solving on it keeps the reaction used by
+// the chassis identical to the angular impulse applied to the wheel.
+@derive(Copy)
+priv struct SpinBalance {
+    priv omega: f64
+    priv inertia_rate: f64
+    priv drive: f64
+    priv radius: f64
+    priv force: f64
+    priv stiffness: f64
+    priv capacity: f64
+}
+
+priv fn SpinBalance.force_at(s: SpinBalance, omega: f64) -> f64 {
+    std.f64.clamp(s.force + s.stiffness * (omega - s.omega), -s.capacity, s.capacity)
+}
+
+priv fn SpinBalance.torque_at(s: SpinBalance, omega: f64) -> f64 {
+    s.inertia_rate * (omega - s.omega) - s.drive + s.radius * s.force_at(omega)
+}
+
+// At the rolling boundary both sides of the contact have the same speed.
+// The chassis gains compliance * fx while the rim loses R^2 * fx / (I/dt).
+// Solve the three brake regimes (positive spin, held, negative spin) there.
+priv fn SpinBalance.rolling_force(s: SpinBalance, brake: f64, speed: f64, compliance: f64) -> f64 {
+    let free = s.inertia_rate * s.omega + s.drive
+    let stopped_force = -speed / compliance
+    let stopped_torque = free - s.radius * stopped_force
+    if std.f64.abs(stopped_torque) <= brake { return stopped_force }
+    let signed_brake = if stopped_torque > 0.0 { brake } else { -brake }
+    (s.radius * (free - signed_brake) - s.inertia_rate * speed) /
+        (s.radius * s.radius + s.inertia_rate * compliance)
+}
+
+priv fn SpinBalance.solve(s: SpinBalance, brake: f64, speed: f64, compliance: f64) -> (f64, f64) {
+    // The torque required to stop also gives the sign of a passive brake.
+    let stop = s.torque_at(0.0)
+    let torque = s.drive + std.f64.clamp(stop, -brake, brake)
+    let delta = (torque - s.radius * s.force) / (s.inertia_rate + s.radius * s.stiffness)
+    let candidate = if std.f64.abs(stop) <= brake { 0.0 } else { s.omega + delta }
+    let fx = s.force_at(candidate)
+    if fx != 0.0 {
+        // Past the slip peak the tangent can be flat. Limit the impulse
+        // itself, then recompute the brake reaction with that same force.
+        let rolling = s.rolling_force(brake, speed, compliance)
+        fx = std.f64.clamp(fx, std.f64.min(0.0, rolling), std.f64.max(0.0, rolling))
+    }
+    let momentum_rate = s.inertia_rate * s.omega + s.drive - s.radius * fx
+    let net = momentum_rate - std.f64.clamp(momentum_rate, -brake, brake)
+    (net / s.inertia_rate, fx)
+}
+
+// Apply equal and opposite angular impulses after external torques. Each
+// viscous pair solves J = dt * damping * (omega_i' - omega_j') implicitly.
+priv fn couple_axles(
+    config: WheeledVehicleConfig,
+    mut wheels: Vec<WheelState>,
+    drive_per_wheel: f64,
+    dt_s: f64,
+) {
+    let drive = config.drivetrain
+    if drive.differential == .Open { return }
+    for i in 0..wheels.len() {
+        let spec = config.wheels[i]
+        if !spec.is_driven { continue }
+        if drive.differential == .Locked {
+            // One common speed for the entire axle, including dual wheels.
+            let first = true
+            let inertia = 0.0
+            let momentum = 0.0
+            for j in 0..wheels.len() {
+                let other = config.wheels[j]
+                if !other.is_driven || other.axle_index != spec.axle_index { continue }
+                if j < i {
+                    first = false
+                    break
+                }
+                inertia += other.inertia_kg_m2
+                momentum += other.inertia_kg_m2 * wheels[j].angular_vel_rad_s
+            }
+            if !first { continue }
+            for j in i..wheels.len() {
+                if config.wheels[j].is_driven && config.wheels[j].axle_index == spec.axle_index {
+                    wheels[j].angular_vel_rad_s = momentum / inertia
+                }
+            }
+            continue
+        }
+        let limit = dt_s * (drive.lsd_locking_bias * 2.0 * std.f64.abs(drive_per_wheel) + 150.0)
+        let coupling = dt_s * drive.lsd_viscous_damping_nm_s_per_rad
+        for j in (i + 1)..wheels.len() {
+            let other = config.wheels[j]
+            if !other.is_driven || other.axle_index != spec.axle_index { continue }
+            let delta = wheels[i].angular_vel_rad_s - wheels[j].angular_vel_rad_s
+            let inverse_inertia = 1.0 / spec.inertia_kg_m2 + 1.0 / other.inertia_kg_m2
+            let impulse = std.f64.clamp(coupling * delta / (1.0 + coupling * inverse_inertia), -limit, limit)
+            wheels[i].angular_vel_rad_s -= impulse / spec.inertia_kg_m2
+            wheels[j].angular_vel_rad_s += impulse / other.inertia_kg_m2
+        }
+    }
+}
+
+priv struct WheelLoad {
+    priv spin: SpinBalance
+    priv brake: f64
+    priv handbrake: f64
+    priv abs_target: f64
+    priv speed: f64
+    priv compliance: f64
+}
+
+// Every trial starts at the same wheel state. Only the converged response
+// will contribute tire forces to the chassis or advance wheel phase.
+priv fn axle_response(
+    config: WheeledVehicleConfig,
+    loads: [WheelLoad],
+    mut wheels: Vec<WheelState>,
+    drive_per_wheel: f64,
+    dt_s: f64,
+) -> f64 {
+    for i in 0..loads.len() {
+        let load = loads[i]
+        let spin = load.spin
+        if config.wheels[i].is_driven { spin.drive = drive_per_wheel }
+        let brake = load.brake
+        wheels[i].abs_active = false
+        if load.abs_target != 0.0 {
+            let direction = if load.speed > 0.0 { 1.0 } else { -1.0 }
+            let available = std.f64.max(0.0, -direction * spin.torque_at(load.abs_target))
+            if brake > available {
+                brake = available
+                wheels[i].abs_active = true
+            }
+        }
+        let (omega, fx) = spin.solve(brake + load.handbrake, load.speed, load.compliance)
+        wheels[i].angular_vel_rad_s = omega
+        wheels[i].tire_forces.longitudinal_force_n = fx
+    }
+    couple_axles(config, mut wheels, drive_per_wheel, dt_s)
+    let sum = 0.0
+    for i in 0..wheels.len() {
+        if config.wheels[i].is_driven { sum += wheels[i].angular_vel_rad_s }
+    }
+    sum
+}
+
+// Refer axle torque and speed to the gearbox input. For clutch torque C
+// and axle torque A in this frame, loss is (C - A) * shaft_speed.
+// Positive final speed selects the lower torque endpoint, negative speed
+// the upper. At zero speed the entire interval is admissible.
+priv fn solve_transmission(
+    config: WheeledVehicleConfig,
+    loads: [WheelLoad],
+    mut wheels: Vec<WheelState>,
+    ratio_per_wheel: f64,
+    engine_free: f64,
+    stiffness: f64,
+    dt_s: f64,
+) -> f64 fails { floki_core.FlokiError } {
+    let d = config.drivetrain
+    let gain = stiffness / (1.0 + stiffness * dt_s / d.engine_inertia_kg_m2)
+    let limit = d.clutch_max_torque_nm
+    let eta = d.drivetrain_efficiency
+    let lo = -limit / eta
+    let hi = limit / eta
+    let lo_error = 0.0
+    let hi_error = 0.0
+    let lo_speed = 0.0
+    let hi_speed = 0.0
+    let torque: f64 = 0.0
+    let iteration: u64 = 0
+    while lo < hi {
+        let sum = axle_response(config, loads, mut wheels, torque * ratio_per_wheel, dt_s)
+        if stiffness == 0.0 { return 0.0 }
+        let speed = sum * ratio_per_wheel
+        let clutch = std.f64.clamp(gain * (engine_free - speed), -limit, limit)
+        let reduced = clutch * eta
+        let increased = clutch / eta
+        let lower = std.f64.min(reduced, increased)
+        let upper = std.f64.max(reduced, increased)
+        let target = if speed > 0.0 { lower } else if speed < 0.0 { upper } else {
+            std.f64.clamp(torque, lower, upper)
+        }
+        let error = torque - target
+        let magnitude = std.f64.max(std.f64.abs(torque), std.f64.abs(target))
+        if !std.f64.is_finite(magnitude) || !std.f64.is_finite(speed) {
+            fail .Invalid { field: "vehicle.transmission" }
+        }
+        if std.f64.abs(error) <= 16.0 * std.f64.EPSILON * magnitude { return clutch }
+        if error < 0.0 {
+            lo = torque
+            lo_error = error
+            lo_speed = speed
+        } else {
+            hi = torque
+            hi_error = error
+            hi_speed = speed
+        }
+        // The torque residual jumps when the shaft stops. Interpolate
+        // speed across that jump, then test the resulting torque against
+        // the same clutch interval and loaded wheel response as any trial.
+        let midpoint = lo + 0.5 * (hi - lo)
+        let next = if iteration == 0 {
+            target
+        } else if iteration < 8 && lo_error < 0.0 && hi_error > 0.0 {
+            let fraction = if lo_speed < 0.0 && hi_speed > 0.0 {
+                -lo_speed / (hi_speed - lo_speed)
+            } else {
+                -lo_error / (hi_error - lo_error)
+            }
+            lo + (hi - lo) * fraction
+        } else {
+            midpoint
+        }
+        // After the zero trial the bracket is one-sided. Each subsequent
+        // bisection either removes a representable endpoint or proves the
+        // two are adjacent, regardless of the initial efficiency ratio.
+        if iteration > 0 {
+            if !(next > lo && next < hi) { next = midpoint }
+            if next == lo || next == hi { return clutch }
+        }
+        torque = next
+        iteration += 1
+    }
+    fail .Invalid { field: "vehicle.transmission_convergence" }
+}

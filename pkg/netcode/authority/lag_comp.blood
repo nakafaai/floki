@@ -1,0 +1,272 @@
+/// Server-side hitbox history ring buffer, ray-vs-OBB intersection, and lag-compensated hit evaluation.
+namespace floki_netcode
+
+priv const DEFAULT_REWIND_CAPACITY: u64 = 64
+pub const MAX_REWIND_CAPACITY: u64 = 240
+
+/// World-space oriented hitbox pose for one entity at a single server tick.
+@derive(Eq, std.Json)
+pub struct HitboxPose {
+    pub entity_id: u64
+    pub center: floki_math.Vec3
+    pub half_extents: floki_math.Vec3
+    pub orientation: floki_math.Quat
+}
+
+pub fn HitboxPose.to_obb(pose: HitboxPose) -> floki_math.Obb {
+    floki_math.Obb {
+        center: pose.center,
+        half_extents: pose.half_extents,
+        orientation: pose.orientation,
+    }
+}
+
+/// Complete hitbox snapshot of all targetable entities at `tick`.
+@derive(Eq, std.Json)
+pub struct HitboxSnapshot {
+    pub tick: u64
+    pub poses: Vec<HitboxPose>
+}
+
+/// Result of a lag-compensated rewound raycast against historical hitboxes.
+@derive(Copy, Eq, std.Json)
+pub struct LagCompHit {
+    pub entity_id: u64
+    pub distance: f64
+    pub hit_point: floki_math.Vec3
+    pub applied_rewind_ticks: f64
+    pub clamped_by_anticheat: bool
+}
+
+/// Circular server-side hitbox history ring buffer for lag compensation.
+pub struct RewindHistory {
+    priv capacity: u64
+    priv slots: Vec<HitboxSnapshot> = []
+    priv head: u64 = 0
+    priv count: u64 = 0
+    priv latest_tick_val: u64 = 0
+}
+
+pub fn RewindHistory.new(capacity: u64) -> RewindHistory fails { floki_core.FlokiError } {
+    if capacity == 0 || capacity > MAX_REWIND_CAPACITY {
+        fail .Invalid { field: "rewind.capacity" }
+    }
+    RewindHistory { capacity }
+}
+
+pub fn RewindHistory.len(h: RewindHistory) -> u64 { h.count }
+
+pub fn RewindHistory.latest_tick(h: RewindHistory) -> Option<u64> {
+    if h.count == 0 { .None } else { .Some(h.latest_tick_val) }
+}
+
+priv fn rewind_at_chrono(h: RewindHistory, chrono_idx: u64) -> view HitboxSnapshot {
+    let start = if h.count < h.capacity { 0 } else { h.head }
+    let idx = (start + chrono_idx) % h.capacity
+    h.slots[idx]
+}
+
+pub fn RewindHistory.oldest_tick(h: RewindHistory) -> Option<u64> {
+    if h.count == 0 { .None } else { .Some(rewind_at_chrono(h, 0).tick) }
+}
+
+/// Record a new tick's hitbox snapshot. Ticks must be strictly increasing.
+pub fn RewindHistory.record(
+    mut h: RewindHistory, snapshot: HitboxSnapshot,
+) -> () fails { floki_core.FlokiError } {
+    if h.count > 0 && snapshot.tick <= h.latest_tick_val {
+        fail .Invalid { field: "rewind.tick_order" }
+    }
+    for pose in snapshot.poses {
+        if !pose.center.is_finite() || !pose.half_extents.is_finite() ||
+            pose.half_extents.x <= 0.0 || pose.half_extents.y <= 0.0 || pose.half_extents.z <= 0.0 {
+            fail .Invalid { field: "rewind.pose" }
+        }
+        let _ = pose.orientation.normalized()?
+    }
+    let sorted = snapshot.poses.clone()
+    sorted.sort_by { a, b => a.entity_id.cmp(b.entity_id) }
+    let clean = HitboxSnapshot { tick: snapshot.tick, poses: move sorted }
+    if h.slots.len() < h.capacity {
+        h.slots.push(move clean)
+        h.head = h.slots.len() % h.capacity
+        h.count += 1
+    } else {
+        h.slots[h.head] = move clean
+        h.head = (h.head + 1) % h.capacity
+        h.count = h.capacity
+    }
+    h.latest_tick_val = snapshot.tick
+}
+
+/// Exact ray-vs-OBB slab intersection in OBB local frame returning earliest `t in [0, max_range]`.
+pub fn ray_intersect_obb(
+    ray: floki_math.Ray, obb: floki_math.Obb, max_range: f64,
+) -> Option<f64> {
+    if !ray.origin.is_finite() || !ray.direction.is_finite() ||
+        !obb.center.is_finite() || !obb.half_extents.is_finite() ||
+        !obb.orientation.is_finite() || !std.f64.is_finite(max_range) || max_range <= 0.0 {
+        return .None
+    }
+    let dir_len = ray.direction.length()
+    if !std.f64.is_finite(dir_len) || dir_len <= 1.0e-12 { return .None }
+    let dir_unit = ray.direction.scale(1.0 / dir_len)
+
+    let rot = floki_math.Mat3.from_quat(obb.orientation)
+    let inv_rot = rot.transpose()
+    let local_o = inv_rot.transform(ray.origin.sub(obb.center))
+    let local_d = inv_rot.transform(dir_unit)
+
+    let t_min = 0.0
+    let t_max = max_range
+
+    let o_arr: [f64; 3] = [local_o.x, local_o.y, local_o.z]
+    let d_arr: [f64; 3] = [local_d.x, local_d.y, local_d.z]
+    let h_arr: [f64; 3] = [obb.half_extents.x, obb.half_extents.y, obb.half_extents.z]
+
+    for axis in 0u64..3u64 {
+        let o = o_arr[axis]
+        let d = d_arr[axis]
+        let h = h_arr[axis]
+        if std.f64.abs(d) < 1.0e-12 {
+            if o < -h || o > h { return .None }
+        } else {
+            let inv = 1.0 / d
+            let t1 = (-h - o) * inv
+            let t2 = (h - o) * inv
+            let lo = std.f64.min(t1, t2)
+            let hi = std.f64.max(t1, t2)
+            t_min = std.f64.max(t_min, lo)
+            t_max = std.f64.min(t_max, hi)
+            if t_min > t_max { return .None }
+        }
+    }
+    if t_min >= 0.0 && t_min <= max_range { .Some(t_min) } else { .None }
+}
+
+/// Interpolate historical hitbox poses at fractional tick `target_tick` using
+/// `Vec3.lerp` for positions/extents and `Quat.slerp` for orientations.
+pub fn RewindHistory.interpolated_poses(
+    h: RewindHistory, target_tick: f64,
+) -> Vec<HitboxPose> fails { floki_core.FlokiError } {
+    if h.count == 0 || !std.f64.is_finite(target_tick) {
+        fail .Invalid { field: "rewind.empty_or_tick" }
+    }
+    if h.count == 1 {
+        return rewind_at_chrono(h, 0).poses.clone()
+    }
+    let oldest = rewind_at_chrono(h, 0)
+    if target_tick <= oldest.tick.to_f64() {
+        return oldest.poses.clone()
+    }
+    let newest = rewind_at_chrono(h, h.count - 1)
+    if target_tick >= newest.tick.to_f64() {
+        return newest.poses.clone()
+    }
+
+    let lo_idx: u64 = 0
+    for i in 0u64..(h.count - 1) {
+        let a = rewind_at_chrono(h, i)
+        let b = rewind_at_chrono(h, i + 1)
+        if target_tick == b.tick.to_f64() { return b.poses.clone() }
+        if target_tick > a.tick.to_f64() && target_tick < b.tick.to_f64() {
+            lo_idx = i
+            break
+        }
+    }
+    let snap_a = rewind_at_chrono(h, lo_idx)
+    let snap_b = rewind_at_chrono(h, lo_idx + 1)
+    let span = (snap_b.tick - snap_a.tick).to_f64()
+    let alpha = if span > 0.0 {
+        std.f64.clamp((target_tick - snap_a.tick.to_f64()) / span, 0.0, 1.0)
+    } else {
+        0.0
+    }
+
+    let out: Vec<HitboxPose> = []
+    let ia: u64 = 0
+    let ib: u64 = 0
+    // Membership changes at the later sample. Hold a departing pose until then.
+    while ia < snap_a.poses.len() {
+        let pa = snap_a.poses[ia].clone()
+        if ib == snap_b.poses.len() || pa.entity_id < snap_b.poses[ib].entity_id {
+            out.push(move pa)
+            ia += 1
+            continue
+        }
+        let pb = snap_b.poses[ib].clone()
+        if pb.entity_id < pa.entity_id {
+            ib += 1
+        } else {
+            let rot = pa.orientation.slerp(pb.orientation, alpha)?
+            out.push(HitboxPose {
+                entity_id: pa.entity_id,
+                center: pa.center.lerp(pb.center, alpha),
+                half_extents: pa.half_extents.lerp(pb.half_extents, alpha),
+                orientation: rot,
+            })
+            ia += 1
+            ib += 1
+        }
+    }
+    out
+}
+
+/// Evaluate a hitscan ray against the server's rewound hitbox history at `client_render_tick`.
+/// Enforces the anti-cheat `max_rewind_ticks` cap (clamping excessive spoofed rewinds and
+/// rejecting future-tick spoofs).
+pub fn evaluate_hit_rewound(
+    history: RewindHistory,
+    shot_origin: floki_math.Vec3,
+    shot_dir: floki_math.Vec3,
+    max_range: f64,
+    client_render_tick: f64,
+    max_rewind_ticks: f64,
+    shooter_entity_id: Option<u64>,
+) -> Option<LagCompHit> fails { floki_core.FlokiError } {
+    if !shot_origin.is_finite() || !std.f64.is_finite(max_range) || max_range <= 0.0 ||
+        !std.f64.is_finite(client_render_tick) ||
+        !std.f64.is_finite(max_rewind_ticks) || max_rewind_ticks < 0.0 {
+        fail .Invalid { field: "lag_comp.args" }
+    }
+    let unit_dir = shot_dir.normalized()?
+    let .Some(latest_u64) = history.latest_tick() else {
+        return .None
+    }
+    let .Some(oldest_u64) = history.oldest_tick() else {
+        return .None
+    }
+    let latest = latest_u64.to_f64()
+    let oldest = oldest_u64.to_f64()
+    if client_render_tick > latest + 1.0e-9 {
+        fail .Invalid { field: "lag_comp.future_tick" }
+    }
+    let requested_rewind = std.f64.max(0.0, latest - client_render_tick)
+    let clamped_by_anticheat = requested_rewind > max_rewind_ticks
+    let bounded_rewind = if clamped_by_anticheat { max_rewind_ticks } else { requested_rewind }
+    let eval_tick = std.f64.max(oldest, latest - bounded_rewind)
+    let applied_rewind = latest - eval_tick
+
+    let poses = history.interpolated_poses(eval_tick)?
+    let ray = floki_math.Ray { origin: shot_origin, direction: unit_dir }
+    let best: Option<LagCompHit> = .None
+    for pose in poses {
+        if shooter_entity_id == .Some(pose.entity_id) { continue }
+        if ray_intersect_obb(ray, pose.to_obb(), max_range) is .Some(dist) {
+            let take = match best {
+                .None => true,
+                .Some(prev) => dist < prev.distance,
+            }
+            if take {
+                best = .Some(LagCompHit {
+                    entity_id: pose.entity_id,
+                    distance: dist,
+                    hit_point: ray.at(dist),
+                    applied_rewind_ticks: applied_rewind,
+                    clamped_by_anticheat,
+                })
+            }
+        }
+    }
+    best
+}

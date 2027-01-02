@@ -1,0 +1,469 @@
+/// GGPO-style deterministic rollback netcode with circular BLAKE3 state
+/// snapshot rings, live confirmed-frame desync detection, and 10k-unit
+/// fixed-point RTS deterministic lockstep turn scheduling.
+namespace floki_netcode
+
+pub const MAX_ROLLBACK_PLAYERS: u8 = 8
+pub const MAX_ROLLBACK_FRAMES: u64 = 16
+pub const MAX_INPUT_DELAY_FRAMES: u64 = 8
+/// Number of recent confirmed frames or executed turns available for consensus.
+pub const CHECKSUM_HISTORY: u64 = 64
+priv const LAST_INPUT_FRAME: u64 = std.u64.MAX >> 4
+priv const LAST_BATCH_TURN: u64 = std.u64.MAX >> 16
+
+/// Deterministic single-player input sample for one rollback simulation frame.
+@derive(Copy, Eq, std.Json)
+pub struct PlayerFrameInput {
+    pub generation: u64 = 0
+    pub player_id: u8
+    pub frame: u64
+    pub buttons: u32 = 0
+    pub axis_x: i16 = 0
+    pub axis_y: i16 = 0
+}
+
+/// Report emitted when a remote peer's confirmed-frame BLAKE3 digest disagrees with local state.
+@derive(Eq, std.Json)
+pub struct DesyncReport {
+    pub frame: u64
+    pub local_hash: str
+    pub remote_hash: str
+}
+
+/// Configuration for a GGPO deterministic rollback session.
+@derive(Copy, Eq, std.Json)
+pub struct RollbackConfig {
+    pub num_players: u8 = 2
+    pub local_player: u8 = 0
+    pub input_delay: u64 = 2
+    pub max_rollback_frames: u64 = 8
+}
+
+pub fn RollbackConfig.validate(config: RollbackConfig) -> () fails { floki_core.FlokiError } {
+    if config.num_players < 2 || config.num_players > MAX_ROLLBACK_PLAYERS {
+        fail .Invalid { field: "rollback.num_players" }
+    }
+    if config.local_player >= config.num_players {
+        fail .Invalid { field: "rollback.local_player" }
+    }
+    if config.input_delay > MAX_INPUT_DELAY_FRAMES {
+        fail .Invalid { field: "rollback.input_delay" }
+    }
+    if config.max_rollback_frames == 0 || config.max_rollback_frames > MAX_ROLLBACK_FRAMES {
+        fail .Invalid { field: "rollback.max_rollback_frames" }
+    }
+}
+
+/// Result produced by advancing or flushing a `RollbackSession`.
+@derive(Eq, std.Json)
+pub struct RollbackStepReport {
+    pub frame: u64
+    pub rolled_back_from: Option<u64>
+    pub replay_frames: u64
+    pub confirmed_frame: u64
+    pub state_blake3_hex: str
+}
+
+priv struct RollbackStateSlot {
+    priv valid: bool = false
+    priv frame: u64 = 0
+    priv state_bytes: Vec<u8> = []
+    priv blake3_hex: str = ""
+}
+
+priv struct RollbackInputSlot {
+    priv valid: bool = false
+    priv frame: u64 = 0
+    priv inputs: Vec<PlayerFrameInput> = []
+}
+
+priv fn rollback_input_key(player_id: u8, frame: u64) -> u64 {
+    (frame << 4) | (player_id.to_u64() & 0x0Fu64)
+}
+
+priv fn blake3_bytes_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(std.hash.blake3(bytes))
+}
+
+/// GGPO deterministic rollback session managing local input delay, remote input
+/// prediction, misprediction rewind/replay, and confirmed-frame BLAKE3 checksums.
+pub struct RollbackSession {
+    priv config: RollbackConfig
+    priv generation: u64
+    priv ring_cap: u64
+    priv state_ring: Vec<RollbackStateSlot>
+    priv input_ring: Vec<RollbackInputSlot>
+    priv confirmed_inputs: Map<u64, PlayerFrameInput> = Map.new()
+    priv confirmed_hashes: Map<u64, str> = Map.new()
+    priv current_frame: u64 = 0
+    priv confirmed_frame: u64 = 0
+    priv earliest_dirty_frame: Option<u64> = .None
+    priv needs_resync: bool = false
+    priv rollback_count: u64 = 0
+    priv max_observed_rollback: u64 = 0
+    priv mispredictions: u64 = 0
+    priv predicted_frames: u64 = 0
+}
+
+pub fn RollbackSession.new(
+    config: RollbackConfig, initial_state: [u8],
+) -> RollbackSession fails { floki_core.FlokiError } {
+    start_rollback(config, 0, initial_state, 0)?
+}
+
+/// All peers restart from their preceding session at the same boundary.
+/// A replay of the same state and frame is still a new input generation.
+pub fn RollbackSession.from_checkpoint(
+    previous: RollbackSession, frame: u64, initial_state: [u8],
+) -> RollbackSession fails { floki_core.FlokiError } {
+    let generation = previous.generation.checked_add(1) catch { _ => fail .OutOfRange }
+    start_rollback(previous.config, frame, initial_state, generation)?
+}
+
+priv fn start_rollback(
+    config: RollbackConfig, frame: u64, initial_state: [u8], generation: u64,
+) -> RollbackSession fails { floki_core.FlokiError } {
+    config.validate()?
+    if frame > LAST_INPUT_FRAME - config.input_delay { fail .OutOfRange }
+    let ring_cap = config.max_rollback_frames + 3
+    let state_ring: Vec<RollbackStateSlot> = Vec.with_capacity(ring_cap)
+    let input_ring: Vec<RollbackInputSlot> = Vec.with_capacity(ring_cap)
+    for _ in 0u64..ring_cap {
+        state_ring.push(RollbackStateSlot {})
+        input_ring.push(RollbackInputSlot {})
+    }
+    let init_owned = initial_state.to_vec()
+    let init_hash = blake3_bytes_hex(init_owned.view_of())
+    state_ring[frame % ring_cap] = RollbackStateSlot {
+        valid: true,
+        frame,
+        state_bytes: move init_owned,
+        blake3_hex: init_hash.clone(),
+    }
+
+    let confirmed_inputs = Map.new<u64, PlayerFrameInput>()
+    for f in frame..(frame + config.input_delay) {
+        for p in 0u8..config.num_players {
+            let neutral = PlayerFrameInput { generation, player_id: p, frame: f }
+            confirmed_inputs.insert(rollback_input_key(p, f), neutral)
+        }
+    }
+    let confirmed_hashes = Map.new<u64, str>()
+    confirmed_hashes.insert(frame, init_hash)
+
+    RollbackSession {
+        config,
+        generation,
+        ring_cap,
+        state_ring: move state_ring,
+        input_ring: move input_ring,
+        confirmed_inputs: move confirmed_inputs,
+        confirmed_hashes: move confirmed_hashes,
+        current_frame: frame,
+        confirmed_frame: frame,
+    }
+}
+
+pub fn RollbackSession.generation(s: RollbackSession) -> u64 { s.generation }
+pub fn RollbackSession.current_frame(s: RollbackSession) -> u64 { s.current_frame }
+pub fn RollbackSession.confirmed_frame(s: RollbackSession) -> u64 { s.confirmed_frame }
+pub fn RollbackSession.rollback_count(s: RollbackSession) -> u64 { s.rollback_count }
+pub fn RollbackSession.max_observed_rollback(s: RollbackSession) -> u64 { s.max_observed_rollback }
+pub fn RollbackSession.mispredictions(s: RollbackSession) -> u64 { s.mispredictions }
+pub fn RollbackSession.predicted_frames(s: RollbackSession) -> u64 { s.predicted_frames }
+pub fn RollbackSession.requires_resync(s: RollbackSession) -> bool { s.needs_resync }
+pub fn RollbackSession.retained_input_count(s: RollbackSession) -> u64 { s.confirmed_inputs.len() }
+
+priv fn prediction_lookback(config: RollbackConfig) -> u64 {
+    config.max_rollback_frames + config.input_delay + MAX_INPUT_DELAY_FRAMES
+}
+
+pub fn RollbackSession.current_state_bytes(s: RollbackSession) -> [u8] {
+    s.state_ring[s.current_frame % s.ring_cap].state_bytes.view_of()
+}
+
+pub fn RollbackSession.current_blake3_hex(s: RollbackSession) -> str {
+    s.state_ring[s.current_frame % s.ring_cap].blake3_hex.clone()
+}
+
+pub fn RollbackSession.confirmed_blake3_hex(s: RollbackSession, frame: u64) -> Option<str> {
+    if frame > s.confirmed_frame { return .None }
+    s.confirmed_hashes.lookup(frame)
+}
+
+priv fn mark_dirty_frame(mut s: RollbackSession, frame: u64) -> () {
+    s.earliest_dirty_frame = match s.earliest_dirty_frame {
+        .None => .Some(frame),
+        .Some(prev) => .Some(if frame < prev { frame } else { prev }),
+    }
+}
+
+/// Predict player `player_id`'s input at `frame` by repeating the most recent
+/// confirmed input for that player strictly before `frame` (or neutral if none).
+priv fn resolve_player_input(
+    s: RollbackSession, player_id: u8, frame: u64,
+) -> (PlayerFrameInput, bool) {
+    if s.confirmed_inputs.lookup(rollback_input_key(player_id, frame)) is .Some(exact) {
+        return (exact, true)
+    }
+    let lookback_limit = prediction_lookback(s.config)
+    let steps: u64 = 1
+    while steps <= frame && steps <= lookback_limit {
+        let f = frame - steps
+        if s.confirmed_inputs.lookup(rollback_input_key(player_id, f)) is .Some(prev) {
+            return (
+                PlayerFrameInput {
+                    generation: s.generation,
+                    player_id,
+                    frame,
+                    buttons: prev.buttons,
+                    axis_x: prev.axis_x,
+                    axis_y: prev.axis_y,
+                },
+                false,
+            )
+        }
+        steps += 1
+    }
+    (PlayerFrameInput { generation: s.generation, player_id, frame }, false)
+}
+
+/// Submit the local player's input for `current_frame + input_delay` and return
+/// the authoritative `PlayerFrameInput` packet for transmission to remote peers.
+pub fn RollbackSession.submit_local_input(
+    mut s: RollbackSession, buttons: u32, axis_x: i16, axis_y: i16,
+) -> PlayerFrameInput fails { floki_core.FlokiError } {
+    if s.needs_resync || s.current_frame > LAST_INPUT_FRAME - s.config.input_delay { fail .OutOfRange }
+    let target_frame = s.current_frame + s.config.input_delay
+    let inp = PlayerFrameInput {
+        generation: s.generation,
+        player_id: s.config.local_player,
+        frame: target_frame,
+        buttons,
+        axis_x,
+        axis_y,
+    }
+    let key = rollback_input_key(s.config.local_player, target_frame)
+    if s.confirmed_inputs.lookup(key) is .Some(existing) {
+        if existing != inp {
+            fail .Invalid { field: "rollback.duplicate_local_input" }
+        }
+        return inp
+    }
+    s.confirmed_inputs.insert(key, inp)
+    inp
+}
+
+/// Deliver a remote peer's confirmed input (may arrive late or out of order).
+/// Schedules a rollback whenever the confirmed input invalidates a previously
+/// simulated predicted frame.
+pub fn RollbackSession.receive_remote_input(
+    mut s: RollbackSession, input: PlayerFrameInput,
+) -> () fails { floki_core.FlokiError } {
+    if input.generation != s.generation {
+        fail .Invalid { field: "rollback.generation" }
+    }
+    if input.player_id >= s.config.num_players || input.player_id == s.config.local_player {
+        fail .Invalid { field: "rollback.remote_player_id" }
+    }
+    if input.frame > LAST_INPUT_FRAME ||
+        input.frame > s.current_frame + s.config.input_delay + s.config.max_rollback_frames {
+        fail .OutOfRange
+    }
+    let key = rollback_input_key(input.player_id, input.frame)
+    if s.confirmed_inputs.lookup(key) is .Some(existing) {
+        if existing == input { return }
+        fail .Invalid { field: "rollback.conflicting_remote_input" }
+    }
+    if input.frame < s.confirmed_frame { fail .OutOfRange }
+    // A rejected correction must never become a successful duplicate. The
+    // unconfirmed span is shorter than prediction lookback, so a matching
+    // sample cannot change repeat-last predictions later in that span.
+    if input.frame < s.current_frame {
+        let slot = s.input_ring[input.frame % s.ring_cap]
+        if !slot.valid || slot.frame != input.frame {
+            s.needs_resync = true
+            fail .OutOfRange
+        }
+        if slot.inputs[input.player_id.to_u64()] != input {
+            if s.current_frame - input.frame > s.config.max_rollback_frames {
+                s.needs_resync = true
+                fail .OutOfRange
+            }
+            mark_dirty_frame(mut s, input.frame)
+        }
+    }
+    s.confirmed_inputs.insert(key, input)
+}
+
+priv fn build_frame_inputs(s: RollbackSession, frame: u64) -> (Vec<PlayerFrameInput>, bool) {
+    let n = s.config.num_players.to_u64()
+    let inputs = Vec.with_capacity<PlayerFrameInput>(n)
+    let any_predicted = false
+    for p in 0u8..s.config.num_players {
+        let (inp, confirmed) = resolve_player_input(s, p, frame)
+        if !confirmed { any_predicted = true }
+        inputs.push(inp)
+    }
+    (inputs, any_predicted)
+}
+
+priv fn advance_confirmed_frontier(mut s: RollbackSession) -> () {
+    if s.needs_resync || s.earliest_dirty_frame.is_some() { return }
+    while s.confirmed_frame < s.current_frame {
+        let f = s.confirmed_frame
+        let all_confirmed = for p in 0u8..s.config.num_players {
+            if !s.confirmed_inputs.contains(rollback_input_key(p, f)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if !all_confirmed { break }
+        s.confirmed_frame = f + 1
+        let slot = s.state_ring[s.confirmed_frame % s.ring_cap]
+        if slot.valid && slot.frame == s.confirmed_frame {
+            s.confirmed_hashes.insert(s.confirmed_frame, slot.blake3_hex.clone())
+            if s.confirmed_frame >= CHECKSUM_HISTORY {
+                let _ = s.confirmed_hashes.remove(s.confirmed_frame - CHECKSUM_HISTORY)
+            }
+        }
+    }
+}
+
+priv fn execute_pending_rollback(
+    mut s: RollbackSession,
+    step_fn: ([u8], [PlayerFrameInput]) -> Vec<u8> fails E,
+) -> (Option<u64>, u64) fails { floki_core.FlokiError, E } {
+    let .Some(dirty_f) = s.earliest_dirty_frame else {
+        return (.None, 0)
+    }
+    if dirty_f >= s.current_frame {
+        s.earliest_dirty_frame = .None
+        return (.None, 0)
+    }
+    let anchor = s.state_ring[dirty_f % s.ring_cap]
+    if !anchor.valid || anchor.frame != dirty_f {
+        fail .OutOfRange
+    }
+    let state = anchor.state_bytes.clone()
+    let replay_count: u64 = 0
+    for f in dirty_f..s.current_frame {
+        let (frame_inputs, _) = build_frame_inputs(s, f)
+        s.input_ring[f % s.ring_cap] = RollbackInputSlot {
+            valid: true,
+            frame: f,
+            inputs: frame_inputs.clone(),
+        }
+        state = step_fn(state.view_of(), frame_inputs.view_of())?
+        let hash = blake3_bytes_hex(state.view_of())
+        s.state_ring[(f + 1) % s.ring_cap] = RollbackStateSlot {
+            valid: true,
+            frame: f + 1,
+            state_bytes: state.clone(),
+            blake3_hex: hash,
+        }
+        replay_count += 1
+    }
+    s.earliest_dirty_frame = .None
+    s.rollback_count += 1
+    s.mispredictions += 1
+    if replay_count > s.max_observed_rollback {
+        s.max_observed_rollback = replay_count
+    }
+    (.Some(dirty_f), replay_count)
+}
+
+/// Replay any pending misprediction rollbacks and advance `confirmed_frame`
+/// without advancing `current_frame`.
+pub fn RollbackSession.flush_rollbacks(
+    mut s: RollbackSession,
+    step_fn: ([u8], [PlayerFrameInput]) -> Vec<u8> fails E,
+) -> RollbackStepReport fails { floki_core.FlokiError, E } {
+    let (rolled_from, replay_frames) = execute_pending_rollback(mut s, step_fn)?
+    advance_confirmed_frontier(mut s)
+    RollbackStepReport {
+        frame: s.current_frame,
+        rolled_back_from: rolled_from,
+        replay_frames,
+        confirmed_frame: s.confirmed_frame,
+        state_blake3_hex: s.current_blake3_hex(),
+    }
+}
+
+/// Replay any pending rollback, simulate `current_frame` deterministically using
+/// `step_fn`, store the new snapshot + BLAKE3 checksum, and advance `confirmed_frame`.
+pub fn RollbackSession.advance_frame(
+    mut s: RollbackSession,
+    step_fn: ([u8], [PlayerFrameInput]) -> Vec<u8> fails E,
+) -> RollbackStepReport fails { floki_core.FlokiError, E } {
+    if s.needs_resync || s.current_frame > LAST_INPUT_FRAME - s.config.input_delay { fail .OutOfRange }
+    // A delayed sample can only be submitted at this boundary. Do not lose
+    // the chance to submit it by predicting a local frame or replaying first.
+    let target = s.current_frame + s.config.input_delay
+    if !s.confirmed_inputs.contains(rollback_input_key(s.config.local_player, target)) {
+        fail .Invalid { field: "rollback.missing_local_input" }
+    }
+    let (rolled_from, replay_frames) = execute_pending_rollback(mut s, step_fn)?
+    advance_confirmed_frontier(mut s)
+    // Keep every unconfirmed frame addressable, including late matches just
+    // outside the replay window. Stall before overwriting the oldest anchor.
+    if s.current_frame - s.confirmed_frame >= s.ring_cap - 1 { fail .OutOfRange }
+    let f = s.current_frame
+    let cur_slot = s.state_ring[f % s.ring_cap]
+    if !cur_slot.valid || cur_slot.frame != f {
+        fail .Invalid { field: "rollback.missing_state" }
+    }
+    let (frame_inputs, any_predicted) = build_frame_inputs(s, f)
+    if any_predicted { s.predicted_frames += 1 }
+    s.input_ring[f % s.ring_cap] = RollbackInputSlot {
+        valid: true,
+        frame: f,
+        inputs: frame_inputs.clone(),
+    }
+    let next_state = step_fn(cur_slot.state_bytes.view_of(), frame_inputs.view_of())?
+    let next_hash = blake3_bytes_hex(next_state.view_of())
+    s.state_ring[(f + 1) % s.ring_cap] = RollbackStateSlot {
+        valid: true,
+        frame: f + 1,
+        state_bytes: move next_state,
+        blake3_hex: next_hash.clone(),
+    }
+    s.current_frame = f + 1
+    // The oldest replay can itself predict from an earlier confirmed input.
+    let retained = s.config.max_rollback_frames + prediction_lookback(s.config)
+    if f >= retained {
+        for p in 0u8..s.config.num_players {
+            let _ = s.confirmed_inputs.remove(rollback_input_key(p, f - retained))
+        }
+    }
+    advance_confirmed_frontier(mut s)
+    RollbackStepReport {
+        frame: s.current_frame,
+        rolled_back_from: rolled_from,
+        replay_frames,
+        confirmed_frame: s.confirmed_frame,
+        state_blake3_hex: next_hash,
+    }
+}
+
+/// Verify local confirmed-frame BLAKE3 checksum against a remote peer's digest.
+/// Returns `.None` when synced, or `.Some(DesyncReport)` on hash mismatch.
+pub fn RollbackSession.verify_remote_checksum(
+    s: RollbackSession, frame: u64, remote_hash: str,
+) -> Option<DesyncReport> fails { floki_core.FlokiError } {
+    if frame > s.confirmed_frame {
+        fail .OutOfRange
+    }
+    let .Some(local_hash) = s.confirmed_hashes.lookup(frame) else {
+        fail .OutOfRange
+    }
+    if local_hash != remote_hash {
+        return .Some(DesyncReport {
+            frame,
+            local_hash,
+            remote_hash: remote_hash.clone(),
+        })
+    }
+    .None
+}

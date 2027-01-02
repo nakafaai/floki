@@ -1,0 +1,289 @@
+/// Generic data-oriented SoA Archetype ECS with generational entity handles,
+/// `floki_core.StableId` persistence index, Large World Coordinates (`i64` mm),
+/// Flecs-inspired non-fragmenting `RelIndex` hierarchy, and deterministic
+/// deferred command buffers sorted by `StableId`.
+namespace floki_graph
+
+/// Generational runtime entity handle. Persist `floki_core.StableId` across sessions.
+@derive(Copy, Eq, Ord, Hash, std.Json)
+pub struct EntityId {
+    pub slot: u64
+    pub generation: u64
+}
+
+/// Authoritative Large World Coordinates in integer millimetres (+-9.2B km).
+@derive(Copy, Eq, Ord, Hash, std.Json)
+pub struct PointMm {
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub z: i64 = 0
+}
+
+pub fn point_mm(x: i64, y: i64, z: i64) -> PointMm { PointMm { x, y, z } }
+
+/// Spatial transform with `i64` mm Large World Coordinates, unit quaternion
+/// rotation, and positive finite scale.
+@derive(Eq, std.Json)
+pub struct TransformMm {
+    pub pos_mm: PointMm = PointMm {}
+    pub rotation: floki_math.Quat = floki_math.Quat.IDENTITY
+    pub scale: floki_math.Vec3 = floki_math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+pub fn TransformMm.identity() -> TransformMm { TransformMm {} }
+
+pub fn TransformMm.from_pos_mm(x: i64, y: i64, z: i64) -> TransformMm {
+    TransformMm { pos_mm: PointMm { x, y, z } }
+}
+
+priv fn validate_quat(q: floki_math.Quat) -> () fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(q.x) || !std.f64.is_finite(q.y) ||
+        !std.f64.is_finite(q.z) || !std.f64.is_finite(q.w) {
+        fail .Invalid { field: "ecs.transform.quat_nonfinite" }
+    }
+    let norm2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if std.f64.abs(norm2 - 1.0) > 1.0e-3 {
+        fail .Invalid { field: "ecs.transform.quat_norm" }
+    }
+}
+
+priv fn normalize_quat(q: floki_math.Quat) -> floki_math.Quat fails { floki_core.FlokiError } {
+    validate_quat(q)?
+    if q == floki_math.Quat.IDENTITY ||
+        (q.x == 0.0 && q.y == 0.0 && q.z == 0.0 && q.w == -1.0) {
+        return q
+    }
+    let norm = std.f64.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if !std.f64.is_finite(norm) || norm < 1.0e-12 {
+        fail .Invalid { field: "ecs.transform.quat_zero" }
+    }
+    let inv = 1.0 / norm
+    floki_math.Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+priv fn round_mm_i64(value: f64) -> i64 fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(value) { fail .OutOfRange }
+    let rounded = std.f64.round(value)
+    // -2^63 is exact in IEEE 754 binary64; +2^63 exceeds i64.MAX by 1.
+    if !std.f64.is_finite(rounded) ||
+        rounded < -9223372036854775808.0 ||
+        rounded >= 9223372036854775808.0 {
+        fail .OutOfRange
+    }
+    rounded.to_i64()
+}
+
+priv fn vec3_norm_scaled(v: floki_math.Vec3) -> f64 {
+    let m = std.f64.max(std.f64.abs(v.x), std.f64.max(std.f64.abs(v.y), std.f64.abs(v.z)))
+    if !std.f64.is_finite(m) || m == 0.0 { return m }
+    let nx = v.x / m
+    let ny = v.y / m
+    let nz = v.z / m
+    m * std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+}
+
+priv fn row_signed_axis(row: floki_math.Vec3) -> Option<(u8, i8)> {
+    let axis: u8 = 0
+    let sign: i8 = 0
+    let nz: u8 = 0
+    if row.x != 0.0 {
+        if row.x == 1.0 { axis = 0; sign = 1; nz += 1 }
+        else if row.x == -1.0 { axis = 0; sign = -1; nz += 1 }
+        else { return .None }
+    }
+    if row.y != 0.0 {
+        if row.y == 1.0 { axis = 1; sign = 1; nz += 1 }
+        else if row.y == -1.0 { axis = 1; sign = -1; nz += 1 }
+        else { return .None }
+    }
+    if row.z != 0.0 {
+        if row.z == 1.0 { axis = 2; sign = 1; nz += 1 }
+        else if row.z == -1.0 { axis = 2; sign = -1; nz += 1 }
+        else { return .None }
+    }
+    if nz == 1 { .Some((axis, sign)) } else { .None }
+}
+
+priv fn apply_linear_row_mm(row: floki_math.Vec3, p: PointMm) -> i64 fails { floki_core.FlokiError } {
+    if p.x == 0 && p.y == 0 && p.z == 0 { return 0 }
+    if row_signed_axis(row) is .Some((axis, sign)) {
+        let v = if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z }
+        if sign > 0 { return v }
+        if v == std.i64.MIN { fail .OutOfRange }
+        return -v
+    }
+    // Split each i64 coordinate into high (<= 37 significant bits) and low (< 2^26)
+    // components so both convert bit-exactly to binary64 before linear projection.
+    let split: i64 = 67_108_864
+    let x_lo = p.x % split
+    let x_hi = p.x - x_lo
+    let y_lo = p.y % split
+    let y_hi = p.y - y_lo
+    let z_lo = p.z % split
+    let z_hi = p.z - z_lo
+    let hi_sum = row.x * x_hi.to_f64() + row.y * y_hi.to_f64() + row.z * z_hi.to_f64()
+    let lo_sum = row.x * x_lo.to_f64() + row.y * y_lo.to_f64() + row.z * z_lo.to_f64()
+    round_mm_i64(hi_sum + lo_sum)?
+}
+
+priv fn local_linear_mat3(q: floki_math.Quat, scale: floki_math.Vec3) -> floki_math.Mat3 fails { floki_core.FlokiError } {
+    let unit_q = normalize_quat(q)?
+    if !scale.is_finite() || scale.x <= 0.0 || scale.y <= 0.0 || scale.z <= 0.0 {
+        fail .Invalid { field: "ecs.transform.scale" }
+    }
+    if unit_q == floki_math.Quat.IDENTITY ||
+        (unit_q.x == 0.0 && unit_q.y == 0.0 && unit_q.z == 0.0 && unit_q.w == -1.0) {
+        return floki_math.Mat3.diagonal(scale)
+    }
+    let rot = floki_math.Mat3.from_quat(unit_q)
+    let linear = rot.mul(floki_math.Mat3.diagonal(scale))
+    if !linear.is_finite() {
+        fail .Invalid { field: "ecs.transform.linear_nonfinite" }
+    }
+    linear
+}
+
+/// Full affine Large World Coordinates transform pairing an authoritative
+/// `i64` millimetre translation with the accumulated `3x3` linear map
+/// (`M_world = M_parent * (R_local * diag(S_local))`), preserving shear across
+/// arbitrary non-uniformly scaled hierarchies.
+@derive(Eq, std.Json)
+pub struct WorldAffineMm {
+    pub pos_mm: PointMm = PointMm {}
+    pub linear: floki_math.Mat3 = floki_math.Mat3.IDENTITY
+}
+
+pub fn WorldAffineMm.identity() -> WorldAffineMm { WorldAffineMm {} }
+
+pub fn WorldAffineMm.from_transform(t: TransformMm) -> WorldAffineMm fails { floki_core.FlokiError } {
+    t.validate()?
+    let linear = local_linear_mat3(t.rotation, t.scale)?
+    WorldAffineMm { pos_mm: t.pos_mm, linear }
+}
+
+/// Transform a local `i64` mm point by this full affine world transform, keeping
+/// exact integer arithmetic along identity and signed axis-permutation rows.
+pub fn WorldAffineMm.transform_point_mm(a: WorldAffineMm, local_mm: PointMm) -> PointMm fails { floki_core.FlokiError } {
+    if !a.linear.is_finite() {
+        fail .Invalid { field: "ecs.transform.linear_nonfinite" }
+    }
+    let dx = apply_linear_row_mm(a.linear.r0, local_mm)?
+    let dy = apply_linear_row_mm(a.linear.r1, local_mm)?
+    let dz = apply_linear_row_mm(a.linear.r2, local_mm)?
+    let wx = a.pos_mm.x.checked_add(dx) catch { _ => fail .OutOfRange }
+    let wy = a.pos_mm.y.checked_add(dy) catch { _ => fail .OutOfRange }
+    let wz = a.pos_mm.z.checked_add(dz) catch { _ => fail .OutOfRange }
+    PointMm { x: wx, y: wy, z: wz }
+}
+
+/// Compose a parent `WorldAffineMm` with a child local `TransformMm` in exact
+/// parent-first order `M_world = M_parent * (R_local * diag(S_local))`.
+pub fn WorldAffineMm.compose(parent: WorldAffineMm, local: TransformMm) -> WorldAffineMm fails { floki_core.FlokiError } {
+    if !parent.linear.is_finite() {
+        fail .Invalid { field: "ecs.transform.linear_nonfinite" }
+    }
+    local.validate()?
+    let world_pos = parent.transform_point_mm(local.pos_mm)?
+    let local_linear = local_linear_mat3(local.rotation, local.scale)?
+    let world_linear = if parent.linear == floki_math.Mat3.IDENTITY {
+        local_linear
+    } else if local_linear == floki_math.Mat3.IDENTITY {
+        parent.linear
+    } else {
+        parent.linear.mul(local_linear)
+    }
+    if !world_linear.is_finite() {
+        fail .Invalid { field: "ecs.transform.linear_nonfinite" }
+    }
+    WorldAffineMm { pos_mm: world_pos, linear: world_linear }
+}
+
+/// Decompose a shear-free `WorldAffineMm` into an exact `TransformMm`.
+/// Rejects sheared or reflected linear maps that cannot be represented losslessly
+/// as `R * diag(S)` with a unit quaternion and positive diagonal scale.
+pub fn WorldAffineMm.to_trs_checked(a: WorldAffineMm) -> TransformMm fails { floki_core.FlokiError } {
+    if !a.linear.is_finite() {
+        fail .Invalid { field: "ecs.transform.linear_nonfinite" }
+    }
+    let c0 = a.linear.col0()
+    let c1 = a.linear.col1()
+    let c2 = a.linear.col2()
+    let sx = vec3_norm_scaled(c0)
+    let sy = vec3_norm_scaled(c1)
+    let sz = vec3_norm_scaled(c2)
+    if !std.f64.is_finite(sx) || !std.f64.is_finite(sy) || !std.f64.is_finite(sz) ||
+        sx <= 0.0 || sy <= 0.0 || sz <= 0.0 {
+        fail .Invalid { field: "ecs.transform.composed_scale" }
+    }
+    let u0 = c0.scale(1.0 / sx)
+    let u1 = c1.scale(1.0 / sy)
+    let u2 = c2.scale(1.0 / sz)
+    if std.f64.abs(u0.dot(u1)) > 1.0e-6 ||
+        std.f64.abs(u0.dot(u2)) > 1.0e-6 ||
+        std.f64.abs(u1.dot(u2)) > 1.0e-6 ||
+        u0.dot(u1.cross(u2)) <= 0.0 {
+        fail .Invalid { field: "ecs.transform.shear_unrepresentable" }
+    }
+    let rotation = if u0.x == 1.0 && u0.y == 0.0 && u0.z == 0.0 &&
+        u1.x == 0.0 && u1.y == 1.0 && u1.z == 0.0 &&
+        u2.x == 0.0 && u2.y == 0.0 && u2.z == 1.0 {
+        floki_math.Quat.IDENTITY
+    } else {
+        normalize_quat(floki_math.Mat3.from_cols(u0, u1, u2).to_quat())?
+    }
+    TransformMm { pos_mm: a.pos_mm, rotation, scale: floki_math.vec3(sx, sy, sz) }
+}
+
+priv fn world_affine_to_trs_approx(a: WorldAffineMm) -> TransformMm fails { floki_core.FlokiError } {
+    match try a.to_trs_checked() {
+        .Ok(exact) => return exact,
+        .Err(_) => {},
+    }
+    if !a.linear.is_finite() {
+        fail .Invalid { field: "ecs.transform.linear_nonfinite" }
+    }
+    let c0 = a.linear.col0()
+    let c1 = a.linear.col1()
+    let c2 = a.linear.col2()
+    let sx = vec3_norm_scaled(c0)
+    let sy = vec3_norm_scaled(c1)
+    let sz = vec3_norm_scaled(c2)
+    if !std.f64.is_finite(sx) || !std.f64.is_finite(sy) || !std.f64.is_finite(sz) ||
+        sx <= 0.0 || sy <= 0.0 || sz <= 0.0 {
+        fail .Invalid { field: "ecs.transform.composed_scale" }
+    }
+    let u0 = c0.scale(1.0 / sx)
+    let u1_raw = c1.scale(1.0 / sy)
+    let u1_orth = u1_raw.sub(u0.scale(u0.dot(u1_raw)))
+    let u1_norm = vec3_norm_scaled(u1_orth)
+    let rotation = if std.f64.is_finite(u1_norm) && u1_norm > 1.0e-12 {
+        let u1 = u1_orth.scale(1.0 / u1_norm)
+        let u2 = u0.cross(u1)
+        let u2_norm = vec3_norm_scaled(u2)
+        if std.f64.is_finite(u2_norm) && u2_norm > 1.0e-12 {
+            normalize_quat(floki_math.Mat3.from_cols(u0, u1, u2.scale(1.0 / u2_norm)).to_quat())?
+        } else {
+            floki_math.Quat.IDENTITY
+        }
+    } else {
+        floki_math.Quat.IDENTITY
+    }
+    TransformMm { pos_mm: a.pos_mm, rotation, scale: floki_math.vec3(sx, sy, sz) }
+}
+
+pub fn TransformMm.validate(t: TransformMm) -> () fails { floki_core.FlokiError } {
+    validate_quat(t.rotation)?
+    if !t.scale.is_finite() || t.scale.x <= 0.0 || t.scale.y <= 0.0 || t.scale.z <= 0.0 {
+        fail .Invalid { field: "ecs.transform.scale" }
+    }
+}
+
+/// Compose `parent` world transform with `local` child transform in exact
+/// parent-first order while preserving integer millimetre precision on identity
+/// and signed axis-permutation parents. Rejects unrepresentable shear; use
+/// `WorldAffineMm.compose` when non-uniform scale and oblique rotation combine.
+pub fn TransformMm.compose(parent: TransformMm, local: TransformMm) -> TransformMm fails { floki_core.FlokiError } {
+    let parent_affine = WorldAffineMm.from_transform(parent)?
+    let composed = parent_affine.compose(local)?
+    composed.to_trs_checked()?
+}

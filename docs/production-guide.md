@@ -71,7 +71,7 @@ Planning, audio mixing, and receipt verification run offline on any host; frame 
 | [Kestrel](../docs/station.md) | Eight-second two-camera orbital fracture with 1,440 visibility samples across 240 frames, momentum conservation checks, and procedural stereo Foley. | `./floki station-audit` |
 | [After Rain](../docs/after-rain.md) | Ten-second dusk clearing take across 43:30 and 9:16 gates sharing 2,400 simulation ticks, 480,000 stereo pairs, and paired light checks. | `./floki rain-audit` |
 | [Helio](../docs/helio.md) | Offline CPU regression exporting GLB snapshots, USDA/OpenVDB volume, mixed-precision EXR plates, composited PNGs, 24-bit WAV, and a SHA-256 manifest. | `./floki helio out-helio` |
-| [Calibration studio](../pkg/graph/graph.blood) | Built-in Pure Blood two-shot world (`builtin:calibration-studio`) for [CPU inspection](../pkg/cli/README.md#inspect-a-scene-without-a-gpu) and agent sessions; fails the current framing gate by design. Tracked in [provenance](../docs/provenance.md). | `./floki probe builtin:calibration-studio` |
+| [Calibration studio](../pkg/graph/manifest.blood) | Built-in Pure Blood two-shot world (`builtin:calibration-studio`) for [CPU inspection](../pkg/cli/README.md#inspect-a-scene-without-a-gpu) and agent sessions; fails the current framing gate by design. Tracked in [provenance](../docs/provenance.md). | `./floki probe builtin:calibration-studio` |
 
 ## Agent workflow
 

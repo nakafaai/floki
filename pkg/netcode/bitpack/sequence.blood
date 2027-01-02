@@ -1,0 +1,239 @@
+/// Wraparound-safe 16-bit sequence tracking, 64-bit selective ACK bitfields,
+/// RTT EWMA, RFC 3550 interarrival jitter, and sliding-window packet loss.
+namespace floki_netcode
+
+priv const ACK_RING_CAPACITY: u64 = 256
+priv const ACK_LOSS_WINDOW: u64 = 64
+
+/// RFC 1982 wraparound-safe 16-bit sequence comparison (`true` iff `s1` is strictly newer than `s2`).
+pub fn seq_greater_than(s1: u16, s2: u16) -> bool {
+    let distance = seq_distance(s1, s2)
+    distance > 0 && distance < 32_768
+}
+
+/// Unsigned wraparound distance `newer - older` modulo `65536`.
+pub fn seq_distance(newer: u16, older: u16) -> u16 {
+    let a = newer.to_u32()
+    let b = older.to_u32()
+    ((a + 65_536 - b) % 65_536).to_u16()
+}
+
+/// Wraparound-safe 16-bit sequence increment.
+pub fn seq_wrapping_add(seq: u16, delta: u16) -> u16 {
+    ((seq.to_u32() + delta.to_u32()) % 65_536).to_u16()
+}
+
+/// Outcome of submitting an incoming packet sequence header to `SequenceAckTracker`.
+@derive(Eq)
+pub enum PacketReceiveOutcome {
+    Accepted { newly_acked: Vec<u16> },
+    Duplicate,
+    Stale,
+}
+
+@derive(Copy, Eq)
+priv struct SentPacketRecord {
+    priv active: bool = false
+    priv seq: u16 = 0
+    priv sent_ms: f64 = 0.0
+    priv acked: bool = false
+    priv settled_lost: bool = false
+}
+
+/// Wraparound-safe 16-bit sequence tracker with 64-bit sliding ACK bitfield,
+/// duplicate/stale rejection, RTT EWMA, RFC 3550 interarrival jitter, and
+/// sliding-window packet loss ratio.
+pub struct SequenceAckTracker {
+    priv next_local_seq: u16 = 0
+    priv has_remote: bool = false
+    priv remote_seq: u16 = 0
+    priv remote_ack_bits: u64 = 0
+    priv sent_ring: Vec<SentPacketRecord>
+    priv rtt_initialized: bool = false
+    priv rtt_ms: f64 = 0.0
+    priv transit_initialized: bool = false
+    priv last_transit_ms: f64 = 0.0
+    priv jitter_ms: f64 = 0.0
+    priv loss_ring: Vec<u8>
+    priv loss_cursor: u64 = 0
+    priv loss_samples: u64 = 0
+    priv total_sent: u64 = 0
+    priv total_acked: u64 = 0
+    priv total_lost: u64 = 0
+    priv duplicates_rejected: u64 = 0
+    priv stale_rejected: u64 = 0
+}
+
+pub fn SequenceAckTracker.new(initial_seq: u16) -> SequenceAckTracker {
+    SequenceAckTracker {
+        next_local_seq: initial_seq,
+        sent_ring: Vec.filled<SentPacketRecord>(ACK_RING_CAPACITY, SentPacketRecord {}),
+        loss_ring: Vec.filled<u8>(ACK_LOSS_WINDOW, 0),
+    }
+}
+
+pub fn SequenceAckTracker.rtt_ms(t: SequenceAckTracker) -> f64 { t.rtt_ms }
+pub fn SequenceAckTracker.jitter_ms(t: SequenceAckTracker) -> f64 { t.jitter_ms }
+pub fn SequenceAckTracker.remote_seq(t: SequenceAckTracker) -> u16 { t.remote_seq }
+pub fn SequenceAckTracker.remote_ack_bits(t: SequenceAckTracker) -> u64 { t.remote_ack_bits }
+pub fn SequenceAckTracker.duplicates_rejected(t: SequenceAckTracker) -> u64 { t.duplicates_rejected }
+pub fn SequenceAckTracker.stale_rejected(t: SequenceAckTracker) -> u64 { t.stale_rejected }
+pub fn SequenceAckTracker.total_acked(t: SequenceAckTracker) -> u64 { t.total_acked }
+pub fn SequenceAckTracker.total_lost(t: SequenceAckTracker) -> u64 { t.total_lost }
+
+pub fn SequenceAckTracker.current_ack_pair(t: SequenceAckTracker) -> (u16, u64) {
+    (t.remote_seq, t.remote_ack_bits)
+}
+
+/// Return `.Some((remote_seq, remote_ack_bits))` once at least one remote packet
+/// has been received, or `.None` before handshake so `seq == 0` is never phantom-acked.
+pub fn SequenceAckTracker.current_ack_state(t: SequenceAckTracker) -> Option<(u16, u64)> {
+    if t.has_remote {
+        .Some((t.remote_seq, t.remote_ack_bits))
+    } else {
+        .None
+    }
+}
+
+/// Sliding-window packet loss ratio over the most recent settled packets in `[0.0, 1.0]`.
+pub fn SequenceAckTracker.packet_loss_ratio(t: SequenceAckTracker) -> f64 {
+    if t.loss_samples == 0 { return 0.0 }
+    let count = if t.loss_samples < ACK_LOSS_WINDOW { t.loss_samples } else { ACK_LOSS_WINDOW }
+    let lost: u64 = 0
+    for i in 0u64..count {
+        if t.loss_ring[i] == 1 { lost += 1 }
+    }
+    lost.to_f64() / count.to_f64()
+}
+
+priv fn record_loss_sample(mut t: SequenceAckTracker, is_lost: bool) -> () {
+    t.loss_ring[t.loss_cursor] = if is_lost { 1 } else { 0 }
+    t.loss_cursor = (t.loss_cursor + 1) % ACK_LOSS_WINDOW
+    t.loss_samples += 1
+}
+
+/// Allocate the next outgoing 16-bit sequence number and record its send timestamp.
+pub fn SequenceAckTracker.next_send_seq(
+    mut t: SequenceAckTracker, now_ms: f64,
+) -> u16 fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(now_ms) { fail .Invalid { field: "ack.now_ms" } }
+    let seq = t.next_local_seq
+    let slot = seq.to_u64() % ACK_RING_CAPACITY
+    let prev = t.sent_ring[slot]
+    if prev.active && !prev.acked && !prev.settled_lost {
+        record_loss_sample(mut t, true)
+        t.total_lost += 1
+    }
+    t.sent_ring[slot] = SentPacketRecord {
+        active: true,
+        seq,
+        sent_ms: now_ms,
+        acked: false,
+        settled_lost: false,
+    }
+    t.next_local_seq = seq_wrapping_add(seq, 1)
+    t.total_sent += 1
+    seq
+}
+
+/// Process a received packet's `(seq, ack, ack_bits)` header, updating the local
+/// receive window, RFC 3550 jitter, RTT EWMA, and settled loss window.
+/// Pass `has_ack = false` when the remote sender has not yet received any packet
+/// from us, preventing phantom acknowledgement of initial `seq == 0`.
+pub fn SequenceAckTracker.on_receive_packet(
+    mut t: SequenceAckTracker,
+    seq: u16,
+    ack: u16,
+    ack_bits: u64,
+    remote_sent_ms: f64,
+    now_ms: f64,
+    has_ack: bool = true,
+) -> PacketReceiveOutcome fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(remote_sent_ms) || !std.f64.is_finite(now_ms) {
+        fail .Invalid { field: "ack.timestamp" }
+    }
+    if !t.has_remote {
+        t.has_remote = true
+        t.remote_seq = seq
+        t.remote_ack_bits = 0
+    } else if seq == t.remote_seq {
+        t.duplicates_rejected += 1
+        return .Duplicate
+    } else if seq_greater_than(seq, t.remote_seq) {
+        let delta = seq_distance(seq, t.remote_seq).to_u64()
+        if delta >= 65 {
+            t.remote_ack_bits = 0
+        } else if delta == 64 {
+            t.remote_ack_bits = 1u64 << 63
+        } else {
+            t.remote_ack_bits = (t.remote_ack_bits << delta) | (1u64 << (delta - 1))
+        }
+        t.remote_seq = seq
+    } else {
+        let dist = seq_distance(t.remote_seq, seq).to_u64()
+        if dist == 0 || dist > 64 {
+            t.stale_rejected += 1
+            return .Stale
+        }
+        let bit = 1u64 << (dist - 1)
+        if (t.remote_ack_bits & bit) != 0 {
+            t.duplicates_rejected += 1
+            return .Duplicate
+        }
+        t.remote_ack_bits = t.remote_ack_bits | bit
+    }
+
+    // RFC 3550 interarrival jitter estimator: J = J + (|D| - J) / 16.
+    let transit = now_ms - remote_sent_ms
+    if !t.transit_initialized {
+        t.transit_initialized = true
+        t.last_transit_ms = transit
+    } else {
+        let d = std.f64.abs(transit - t.last_transit_ms)
+        t.last_transit_ms = transit
+        t.jitter_ms = t.jitter_ms + (d - t.jitter_ms) / 16.0
+    }
+
+    // Reconcile incoming (ack, ack_bits) against our sent ring buffer only when valid.
+    let newly_acked: Vec<u16> = []
+    if !has_ack {
+        return .Accepted { newly_acked }
+    }
+    for i in 0u64..ACK_RING_CAPACITY {
+        let rec = t.sent_ring[i]
+        if !rec.active || rec.acked || rec.settled_lost { continue }
+        let is_acked = if rec.seq == ack {
+            true
+        } else if seq_greater_than(ack, rec.seq) {
+            let d = seq_distance(ack, rec.seq).to_u64()
+            if d <= 64 {
+                (ack_bits & (1u64 << (d - 1))) != 0
+            } else {
+                // Past the 64-packet ACK bitmask horizon -> definitively lost.
+                rec.settled_lost = true
+                t.sent_ring[i] = rec
+                record_loss_sample(mut t, true)
+                t.total_lost += 1
+                false
+            }
+        } else {
+            false
+        }
+        if is_acked {
+            rec.acked = true
+            t.sent_ring[i] = rec
+            newly_acked.push(rec.seq)
+            record_loss_sample(mut t, false)
+            t.total_acked += 1
+            let sample_rtt = std.f64.max(0.0, now_ms - rec.sent_ms)
+            if !t.rtt_initialized {
+                t.rtt_initialized = true
+                t.rtt_ms = sample_rtt
+            } else {
+                t.rtt_ms = 0.875 * t.rtt_ms + 0.125 * sample_rtt
+            }
+        }
+    }
+
+    .Accepted { newly_acked }
+}

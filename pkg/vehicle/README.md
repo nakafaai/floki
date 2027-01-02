@@ -13,7 +13,7 @@ All three domains use Floki's right-handed Y-up body frame.
 
 ## Pacejka MF5.2 / PAC2002 combined-slip tire model
 
-[tire.blood](tire.blood) implements pure-slip and combined-slip tire forces (`TireParams`, `TireContactState`, `TireForces`, `SurfaceKind`).
+[wheeled/tire.blood](wheeled/tire.blood) implements pure-slip and combined-slip tire forces (`TireParams`, `TireContactState`, `TireForces`, `SurfaceKind`).
 
 - Pure longitudinal `F_x0(kappa, F_z)` and pure lateral `F_y0(alpha, F_z)` Magic Formula curves with vertical load sensitivity `mu(F_z)` and surface friction/rolling-resistance multipliers (`Asphalt`, `WetAsphalt`, `Gravel`, `Snow`, `Ice`).
 - PAC2002 cosine combined-slip weighting (`G_xa`, `G_yk`) paired with strict friction-ellipse enforcement (`sqrt((F_x/D_x)^2 + (F_y/D_y)^2) <= 1.0`).
@@ -23,7 +23,7 @@ All three domains use Floki's right-handed Y-up body frame.
 
 ## Multi-wheel suspension, drivetrain, differential, and ABS/TCS/ESC
 
-[wheeled.blood](wheeled.blood) provides a 6-DoF N-wheel vehicle solver (`WheeledVehicleConfig`, `WheelSpec`, `WheelState`, `DrivetrainConfig`, `DifferentialKind`, `VehicleInput`, `WheeledVehicle`, `GroundSample`).
+[`wheeled/config.blood`](wheeled/config.blood), [`wheeled/presets.blood`](wheeled/presets.blood), [`wheeled/drivetrain.blood`](wheeled/drivetrain.blood), and [`wheeled/solver.blood`](wheeled/solver.blood) provide a 6-DoF N-wheel vehicle solver (`WheeledVehicleConfig`, `WheelSpec`, `WheelState`, `DrivetrainConfig`, `DifferentialKind`, `VehicleInput`, `WheeledVehicle`, `GroundSample`).
 
 - Arbitrary N-wheel topologies with presets for 4-wheel RWD sedan (`sport_sedan_4w`), 6x6 truck (`truck_6x6`), 8x8 armored carrier (`armored_8x8`), and 2-wheel motorcycle (`motorcycle_2w`).
 - Asymmetric bump/rebound spring-damper struts, progressive bump-stops, axle anti-roll bars, and Ackermann steering geometry (`atan(L / (R +/- W/2))`).
@@ -96,11 +96,11 @@ The [reader](../cli/torture_vehicle_device.blood) checks each complete frame in 
 
 ## Archimedes marine buoyancy and hydrodynamics
 
-[marine.blood](marine.blood) provides pontoon/voxel and submerged-triangle marine simulation (`WaterSurfaceSample`, `BuoyancyPoint`, `HullTriangle`, `MarineHullConfig`, `MarineControls`, `MarineVessel`).
+[`marine/hydrostatics.blood`](marine/hydrostatics.blood), [`marine/config.blood`](marine/config.blood), and [`marine/vessel.blood`](marine/vessel.blood) provide pontoon/voxel and submerged-triangle marine simulation (`WaterSurfaceSample`, `BuoyancyPoint`, `HullTriangle`, `MarineHullConfig`, `MarineControls`, `MarineVessel`).
 
 - Wave surface abstraction (`WaterSurfaceSample` with height, normal, and orbital velocity) plus progressive gravity-wave helper (`plane_wave`).
 - Pontoons use submerged cell volumes, anisotropic drag and entry damping. Closed, outward-wound meshes use signed tetrahedra when the entire hull lies below the lowest water sample. Partial immersion uses signed vertical columns for volume and all three first moments. Upward buoyancy acts at the displaced-volume centroid. Mixed hulls add the two contributions, so model distinct volumes.
-- `step_with_water` samples the three corners and three edge midpoints of each triangle. [Water mesh integration](water_mesh.blood) triangulates the projected samples into one piecewise-linear height field shared by overlapping panels. The sweep sorts horizontal coordinates and resolves turns with exact orientation signs before omitting triangles too thin to distinguish at projection precision. Panel bounds and edge clipping allow for rotation roundoff. Volume and buoyancy moments use the shared water surface even for steep walls, so raising water above an already submerged column adds no displacement. Subdivide the hull to resolve shorter waves. `step_with_samples` accepts one sample per pontoon followed by optional groups of six per triangle (A, B, C, AB, BC, CA). Repeated horizontal locations must agree on height. Without these groups the stern sample defines uniform mesh water.
+- `step_with_water` samples the three corners and three edge midpoints of each triangle. [Water mesh integration](marine/water_mesh.blood) triangulates the projected samples into one piecewise-linear height field shared by overlapping panels. The sweep sorts horizontal coordinates and resolves turns with exact orientation signs before omitting triangles too thin to distinguish at projection precision. Panel bounds and edge clipping allow for rotation roundoff. Volume and buoyancy moments use the shared water surface even for steep walls, so raising water above an already submerged column adds no displacement. Subdivide the hull to resolve shorter waves. `step_with_samples` accepts one sample per pontoon followed by optional groups of six per triangle (A, B, C, AB, BC, CA). Repeated horizontal locations must agree on height. Without these groups the stern sample defines uniform mesh water.
 - Mesh resistance uses dynamic pressure on leading panels. If a panel’s projected area can lose half or more of its precision, the solver clips its four subtriangles directly in 3D for wetted area, drag and entry. This uses only the panel’s six samples and counts wall pressure once even if the horizontal projection disappears. The relative velocity at each clipped centroid accounts for local water flow, hull translation and hull rotation. Newly wet area adds normal momentum flux estimated from the previous depth on the local tangent plane. This is a panel approximation without skin friction or a wake solver.
 - Both representations support wetted angular damping, submerged propeller thrust and a propwash-coupled stern rudder. Drag, water entry and angular damping share one impulse limit based on their work relative to the water and the hull’s translational and rotational inertia.
 

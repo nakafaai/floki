@@ -4,7 +4,7 @@
 
 ## Open-world CDLOD heightfield and Surface Nets voxel caves
 
-[terrain.blood](terrain.blood) provides:
+[`heightfield/grid.blood`](heightfield/grid.blood), [`heightfield/cdlod.blood`](heightfield/cdlod.blood), and [`heightfield/caves.blood`](heightfield/caves.blood) provide:
 
 - **Heightfield.** `TerrainHeightfield.from_cell` uses integer millimetre bounds from `floki_graph.CellCoord`. Both tile endpoints are valid for `sample_height_strict`. CDLOD bounds and height queries share a grid projection, including fractional millimetre lines. Internal grid lines belong to the positive side and the last cell owns the outer edge. `HoleMask` cutouts return `.None`. `sample_height` clamps and interpolates bilinearly.
 - **Slopes and normals.** `sample_gradient` and `sample_normal` use central differences and quadratic boundary stencils. For a common quadratic surface, derivatives agree across neighbouring tiles when each has at least three samples along the differentiated axis. Two samples give a secant. For example, the secants of `x²` on `[-1, 0]` and `[0, 1]` are -1 and +1. General terrain can need neighbouring samples for matching normals.
@@ -13,7 +13,7 @@
 
 ## Hydraulic erosion, thermal talus relaxation, and road/river splines
 
-[erosion_splines.blood](erosion_splines.blood) provides:
+[`erosion/hydraulic.blood`](erosion/hydraulic.blood), [`erosion/thermal.blood`](erosion/thermal.blood), and [`erosion/splines.blood`](erosion/splines.blood) provide:
 
 - **Hydraulic erosion.** `erode_hydraulic` uses deterministic droplets, a radial erosion brush and bilinear deposition. Expiry and evaporation deposit the remaining sediment at the last interior position. Reaching any edge exports the load. `HydraulicErosionReport` records summed elevation changes in metres. Within rounding error, `total_eroded = total_deposited + total_exported`. Multiply by the cell area to convert the ledger to cubic metres.
 - **Thermal erosion.** `erode_thermal` redistributes material along eight neighbour directions. Each transfer uses the smaller of the donor and receiver weights, limiting aggregate motion at either end to the relaxation fraction of its largest excess over the local talus threshold. The report measures the residual in the sum of elevations.
@@ -57,7 +57,7 @@ The binary32 inverse uses a convergence bound of 2 micrometres. [Generator tests
 
 ## Hillaire (2020) atmospheric sky, volumetric clouds, and ephemeris
 
-[atmosphere.blood](atmosphere.blood) provides:
+[`atmosphere/lut.blood`](atmosphere/lut.blood), [`atmosphere/sky.blood`](atmosphere/sky.blood), [`atmosphere/clouds.blood`](atmosphere/clouds.blood), and [`atmosphere/ephemeris.blood`](atmosphere/ephemeris.blood) provide:
 
 - **Atmospheric scattering.** `AtmosphereLut` precomputes Rayleigh, Mie and ozone transmittance and Hillaire isotropic multi-scattering. `sample_transmittance` accepts altitude in kilometres and a zenith cosine. Rays through the planet return zero. At sea level a horizontal ray reaches the sky. Above the atmosphere, a ray that misses the shell has unit transmittance. For a ray that enters the shell, the lookup uses its zenith cosine at entry.
 - **Local sky and aerial perspective.** `eval_sky` and `eval_aerial_perspective` take a local Y-up frame in metres. Only the observer's altitude changes the radial origin, with negative heights clamped to sea level. The cloud field retains horizontal world coordinates.

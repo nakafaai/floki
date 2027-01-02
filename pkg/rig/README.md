@@ -1,6 +1,6 @@
 # Character rig
 
-The rig builds body geometry, expression controls and speech poses for the renderer. The [morphology rules](morphology.blood) and [data-driven wardrobe specs](wardrobe.blood) use body dimensions, posture, garment cuts, pigments and accessory attachments without show-specific or natural-language hardcoding. [Facial actions](face_facs.blood) determine the pose of the eyes, mouth and accessories.
+The rig builds [body poses](pose.blood), geometry, expression controls and speech poses for the renderer. The [morphology rules](morphology.blood) and [data-driven wardrobe specs](wardrobe.blood) use body dimensions, posture, garment cuts, pigments and accessory attachments without show-specific or natural-language hardcoding. [Facial actions](face_facs.blood) determine the pose of the eyes, mouth and accessories.
 
 The [pose solver](ik.blood) constructs X, Y and Z rotations from paired sine and cosine values in double precision. Rotations compose with the [Hamilton product](../math/README.md). A rotation about one axis stores the sine of the half angle in that component and the cosine in the scalar component.
 
@@ -114,7 +114,7 @@ The [motion tests](retarget_tests.blood), [contact tests](contacts_tests.blood) 
 
 ## Motion matching, blend spaces, FABRIK IK and foot locking
 
-[Motion matching and IK](motion_matching.blood) adds four zero-capability locomotion subsystems:
+Motion matching and IK (`motion_matching/`) add four zero-capability locomotion subsystems across [`database.blood`](motion_matching/database.blood), [`inertializer.blood`](motion_matching/inertializer.blood), [`blend_space.blood`](motion_matching/blend_space.blood), [`delaunay.blood`](motion_matching/delaunay.blood), and [`fabrik.blood`](motion_matching/fabrik.blood):
 
 - **Motion matching (`MotionDatabase`):** stores 29-dimensional normalized pose and future trajectory features (root velocity, future 0.2s/0.4s/0.6s positions and facing directions, foot positions, foot velocities and contact flags) with weighted Euclidean scoring, continuation bias against frame thrashing, two-level AABB accelerated nearest-neighbor search (`search_best_frame`), and canonical BLAKE3 pose hashing (`pose_blake3`).
 - **Inertialization (`Inertializer`)** matches pose and velocity at a cut without evaluating the outgoing clip again. Pass world angular velocities in radians per second and the target pose at the evaluation time. The spring tracks the rotation vector of the relative orientation and converts its derivative to world angular velocity using the SO(3) left Jacobian.
@@ -129,4 +129,4 @@ The 2D weights retain the original sample indices. An exact vertex query assigns
 
 When the two leading rotations of a joint differ by a half-turn, both arcs are equally short. On an edge and inside a triangle, the sampler starts that pair with the rotation closest to identity. Equal angles use the larger canonical quaternion components in X, Y, Z order. This keeps the arc stable as the two weights cross. The order returned by `BlendSpace2D.weights` stays unchanged.
 
-Run `blood --frozen test pkg/rig/motion_matching_tests.blood` to verify AABB search equivalence against the linear oracle, C1 inertialization continuity, 2D blend-space vertex reproduction and rotation near edges, FABRIK convergence and zero-slide stance locking. The default manifest placement test in [`rig_tests.blood`](rig_tests.blood) uses `floki_graph.calibration_studio()` directly when `FLOKI_RIG_WORLDS` is unset.
+Run `blood --frozen test pkg/rig/motion_matching` to verify AABB search equivalence against the linear oracle, C1 inertialization continuity, 2D blend-space vertex reproduction and rotation near edges, FABRIK convergence and zero-slide stance locking. The default manifest placement test in [`rig_tests.blood`](rig_tests.blood) uses `floki_graph.calibration_studio()` directly when `FLOKI_RIG_WORLDS` is unset.
