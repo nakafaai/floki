@@ -59,7 +59,7 @@ The [seven executable recordings](../pkg/cli/README.md#record-a-decision-and-rep
   - Live editing covers 6 numeric paths (`/exposure`, light intensity, `focal_mm`, `roll_deg`, `/style/gouache`, `/style/paper_contrast`) and a bounded 32 KiB assignment-only Psychoscript subset.
   - Session caps: 256 changes per edit, 8 immutable snapshots, 512 committed writes, 256 frames per CPU sampling job (2,048 planned frames per session), and 4,096 tool calls per stdio MCP connection. MCP serves only protocol 2026-07-28 with per-request metadata.
   - `floki_inspect` uses a CPU bounding-box and room-slab ray proxy; `floki_clearance` uses bounding spheres.
-- **Current formats only:** frame packets use the 48-byte v2 record, game saves use schema 2, runtime speech uses `visemeSchema` 2 and canonical EXR decoding requires an explicit ACEScg profile. Explicit offline helpers (`migrate_visemes`, `decode_ap1_offline`) are separate from runtime defaults.
+- **Current formats only:** frame packets use the 48-byte v2 record, game saves use schema 2, runtime speech uses `visemeSchema` 2 and canonical EXR decoding requires an explicit ACEScg profile.
 - **Offline bridges only:** `floki studio` and `floki forge` (Roblox Studio bridge) operate strictly offline without network requests or publishing permissions. `floki steam` assembles and verifies local packages offline without launching executables or establishing Steam licenses.
 
 ## 6. Toolchain and Cryptographic Caveats

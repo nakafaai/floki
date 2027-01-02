@@ -19,7 +19,7 @@
 
 ## Build a room
 
-The [room builder](world.blood) lives in `floki_graph.world` (update legacy `floki_world` references to `floki_graph.world`). Given a `floki_graph.SetRoom`, build and audit geometry directly in Blood:
+The [room builder](world.blood) lives in `floki_graph.world`. Given a `floki_graph.SetRoom`, build and audit geometry directly in Blood:
 
 ```blood
 let geometry = floki_graph.world.build_room(room)?
