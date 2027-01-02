@@ -1,104 +1,53 @@
 # Procedural geometry and stages
 
-Build a scene directly in Blood from geometry, layers and timed edits. The [light plate example](../cli/light_plate_tests.blood) constructs a solid and assigns its material without parsing a world file. The [CLI](../cli/README.md) also accepts serialized manifests for the room and shot evaluator.
+`floki_graph` is the Pure Blood procedural scene library for room building, built-in study worlds, solid modeling and mesh editing, layered stage composition, incremental `CookCache` evaluation, zero-copy BLAS/TLAS refit planning, 10M-instance LOD, physical box placement, generic SoA ECS, and Large World Coordinates World Partition.
+
+- **Capabilities (`package.blood`):** `caps: []` (`test_caps: [.Fs]`).
+- **Dependencies:** `math` (`.Blood`), `abi` (`.Blood`), `floki_core`, `floki_math`, `floki_ink`.
+- **Canonical guides:** [scene plans](../../docs/scene-plan.md), [CLI guide](../cli/README.md), [light plate example](../cli/light_plate_tests.blood).
+
+## Module map
+
+| Area | Modules | Purpose |
+| --- | --- | --- |
+| Rooms and study worlds | [`world.blood`](world.blood), [`manifest.blood`](manifest.blood) | `floki_graph.world.build_room`/`audit`, in-memory `calibration_studio()`, `block_study()`, `builtin_world(spec)` |
+| Dual-lens projection | [`camera/projection.blood`](camera/projection.blood), [`camera/opening.blood`](camera/opening.blood), [`camera/aperture.blood`](camera/aperture.blood), [`camera/sight.blood`](camera/sight.blood), [`camera/support.blood`](camera/support.blood), [`camera/volume.blood`](camera/volume.blood) | `ArtCamera.from_lens_pair`, `art_depth_clip`, axial `ArtSpace.depth` vs sightline distance |
+| Solids and mesh edits | [`mesh.blood`](mesh.blood), [`extrude.blood`](extrude.blood), [`cut.blood`](cut.blood), [`binding.blood`](binding.blood), [`edge_edit.blood`](edge_edit.blood), [`subdivision.blood`](subdivision.blood), [`sculpt.blood`](sculpt.blood) | `extrude`, `box_mesh`, `clip_mesh`, `SopMesh.fan_root`, `GraphId`/`binding` digests, `MeshEdit` split/join/bevel/subdivide/sculpt |
+| Stage, scatter, and cook | [`stage.blood`](stage.blood), [`compose.blood`](compose.blood), [`scatter.blood`](scatter.blood), [`plan.blood`](plan.blood), [`cook.blood`](cook.blood), [`dependencies.blood`](dependencies.blood), [`operators.blood`](operators.blood), [`timeline.blood`](timeline.blood) | Layered prim composition (in-memory profile, no external OpenUSD), `scatter`, 240 Hz `plan_cook`, bounded `CookCache` |
+| GPU refit and 10M LOD | [`blas_refit.blood`](blas_refit.blood), [`instancing.blood`](instancing.blood) | Zero-copy `BlasRefitPlanner` (`host_readback_bytes == 0`), 64 B `GpuInstanceDesc`, `HierarchicalInstanceWorld`, HLSL/Metal `floki_instanced_cull_lod` |
+| Placement, ECS, LWC | [`placement/solid.blood`](placement/solid.blood), [`world_ecs/world.blood`](world_ecs/world.blood), [`world_ecs/components.blood`](world_ecs/components.blood), [`world_ecs/transforms.blood`](world_ecs/transforms.blood), [`world_ecs/relationships.blood`](world_ecs/relationships.blood), [`world_ecs/commands.blood`](world_ecs/commands.blood), [`world_partition.blood`](world_partition.blood) | `LocalBox` / `place_boxes` / `bearing_on`, SoA `WorldEcs`, non-fragmenting `RelIndex`, `WorldCommandBuffer`, `i64` mm `CellCoord` / `WorldPartition` |
 
 ## Build a room
 
-The [room builder](world.blood) lives in `floki_graph.world` so the same declarations work in this workspace and in a consumer that pins `pkg/graph` by Git revision. Update old `floki_world` references to `floki_graph.world`. The serialized recipe and the generated geometry are unchanged.
+The [room builder](world.blood) lives in `floki_graph.world` (update legacy `floki_world` references to `floki_graph.world`). Given a `floki_graph.SetRoom`, build and audit geometry directly in Blood:
 
-Given a `floki_graph.SetRoom` called `room`, build the geometry once and audit the result against the recipe.
-
-~~~blood
+```blood
 let geometry = floki_graph.world.build_room(room)?
 let gate = floki_graph.world.audit(room, geometry)
-~~~
+```
 
-The [room tests](graph_tests.blood) compare repeated builds and exercise the texture and clutter requirements.
+For disk-free tests and presets, [`manifest.blood`](manifest.blood) provides `calibration_studio()`, `block_study()`, and `builtin_world(spec)` (`"builtin:calibration-studio"`, `"preset:calibration-studio"`, `"preset:room"`, `"builtin:block-study"`, `"preset:block-study"`).
 
-## Built-in Pure Blood study worlds
+## Modeling, stage cooking, and GPU instancing contracts
 
-[`manifest.blood`](manifest.blood) provides typed in-memory `WorldManifest` constructors and lookup without disk I/O or JSON parsing:
+- **Dual-lens projection (`camera/`):** Construct `ArtCamera.from_lens_pair(pair, format)` from [`../math/camera/lens.blood`](../math/camera/lens.blood) and run `art_depth_clip` before projecting vertices. Axial `ArtSpace.depth` differs off-axis from `ContactShape.ray_depth` measured from `ArtCamera.world_eye()`.
+- **Solids and edits (`mesh.blood`, `extrude.blood`, `cut.blood`, `edge_edit.blood`):** `extrude` requires counterclockwise convex profiles in metres; `clip_mesh` seals convex single-rim cuts and rejects open/misoriented meshes. `SopMesh.fan_root` pins deterministic triangulation winding shared with [GLB export](../interop/README.md#export-an-edited-polygon-mesh-to-glb). Use `binding` content digests for exact revision checks; stale sculpt strokes fail after topology changes.
+- **Layered stage and `CookCache` (`stage.blood`, `plan.blood`, `cook.blood`):** Asset/shot/session layers resolve later opinions first within a strength class while retaining provenance. `plan_cook` validates 240 Hz intervals, typed ports, and acyclicity (including disconnected cycles). Material edits update bindings while keeping collision bounds cached; failed slices publish no partial state.
+- **Zero-copy BLAS refit and 10M-instance LOD (`blas_refit.blood`, `instancing.blood`):** `BlasRefitPlanner` coalesces `DirtyVertexSpan`s into 48 B `GpuBlasRefitJob` schedules, forces immediate `Rebuild` on topology mutation (cloth tear, rigid fracture) and periodic rebuilds on AABB bloat, and guarantees zero host readback. `HierarchicalInstanceWorld` streams 10M+ instances via `VirtualInstanceTile` descriptors and Pure Blood HLSL/Metal `floki_instanced_cull_lod`.
 
-- `calibration_studio()` constructs the two-shot calibration studio world (`wide` and `detail`) with one mannequin actor, one wind directive, one gauge-block prop and one sync-tick cue at tick 90.
-- `block_study()` constructs the neutral single-shot tracking study using `floki_core.gray_steps()`.
-- `builtin_world(spec)` resolves `"builtin:calibration-studio"`, `"preset:calibration-studio"`, `"preset:room"`, `"builtin:block-study"` and `"preset:block-study"`, returning `.None` for unrecognized names.
+## Placement, SoA ECS, and World Partition
 
-## Project a room through both lenses
+- **Physical solid placement ([`placement/solid.blood`](placement/solid.blood)):** `world.place_boxes(parts, datum, tolerance_m)` propagates transforms relative to a nearby integer millimetre datum and rejects duplicate IDs, shear, or f32 corner spacing exceeding `tolerance_m`. Specify each board of a hollow case separately and re-check `item.bearing_on(shelf)` after any motion.
+- **Generic SoA ECS (`world_ecs/`):** `WorldEcs` stores `TransformMm` (`i64` mm LWC + unit `Quat` + `Vec3`), exact 3x3 `WorldAffineMm`, `BoundsMm`, `MeshRef`, `MaterialRef`, `RigidTag`, `TriggerVolume`, `WorldLight`, `AudioEmitter`, and `CustomTag` in contiguous SoA columns indexed by generational `EntityId` and `floki_core.StableId`. `RelIndex` (`non_fragmenting_childof`) tracks parent-child order without migrating children across archetypes. Stage edits with `WorldCommandBuffer.extend_checked` (validates full hierarchy acyclicity and `i64` mm range before mutating live state; re-validates on flush).
+- **World Partition ([`world_partition.blood`](world_partition.blood)):** `CellCoord` spatial hashes cover `+-9.2B km` with half-open `[min, max)` bounds (`cell_bounds_half_open_mm` handles `i64.MIN`/`i64.MAX` edge cells), floating-origin `to_camera_relative_m` / `world_affine_to_camera_relative`, and bounded-budget `CellState` (`Unloaded`, `Queued`, `Resident`, `Evicting`) hysteresis streaming via `sync_from_ecs`.
 
-Use one [lens pair](../math/camera/lens.blood) for the world camera. Build each [art camera](camera/projection.blood) with `ArtCamera.from_lens_pair(pair, format)` and pass the world polygon through `art_depth_clip` before projecting its vertices. The [plane clipper](camera/opening.blood) emits a vertex on the plane once. This keeps the clipped boundary free of repeated intersections.
+## Verification
 
-Use `ArtSpace.depth` for the axial depth used in projection and `ContactShape.ray_depth` for distance along a sightline from `ArtCamera.world_eye()`. They differ off the optical axis. The [two-format tests](camera/depth_clip_tests.blood) exercise both planes, displaced optics and a rolled view.
+Run from the workspace root:
 
-## Construct a solid
-
-Use [`extrude`](extrude.blood) to turn a counterclockwise, convex profile into an indexed solid. [`box_mesh`](extrude.blood) accepts room slabs and boxes. Positions use metres. Each [mesh](mesh.blood) stores logical point and face identifiers, origin IDs, point weights, per-face styles and per-corner UVs and creases. Moving a profile knot keeps its logical identity.
-
-[`clip_mesh`](cut.blood) intersects the solid with a plane, interpolates split edges and creates a sealed cap with its own face style. The supported profile is a convex cut with one rim. Open, orphaned or misoriented geometry fails validation.
-
-`GraphId.from_stable` and `GraphId.stable` preserve both 64-bit words across the graph boundary. A [geometry binding](binding.blood) carries the provider ID, mesh ID, bounds and content digest. Use the digest when checking an exact revision. Vertex and GPU buffer indices can change when a mesh is rebuilt.
-
-Run `blood test pkg/graph/mesh_tests.blood` for geometry validation, material transfer, placement and cut volume.
-
-For a validated polygon, [SopMesh.fan_root](mesh.blood) returns the corner with the smallest full point ID. Topology records, rasterization and [GLB projection](../interop/README.md#export-an-edited-polygon-mesh-to-glb) follow the same winding from that corner. Pass each ordered triple of point IDs to `MeshFace.triangle_id`. Moving a point changes the binding digest while preserving the identities of triangles with the same face and points.
-
-## Refine and replay edits
-
-[`MeshEdit`](edge_edit.blood) applies an edge split, join, local planar bevel, [subdivision](subdivision.blood) or [sculpt stroke](sculpt.blood). Use the same operation ID when replaying the same edit. Preserve per-corner attributes at UV seams. A stroke addresses the expected topology and carries a mask. Applying it after a connectivity change fails.
-
-Run `blood test pkg/graph/edge_edit_tests.blood pkg/graph/refinement_tests.blood` for round trips, crease rules, local identity and stale stroke rejection.
-
-## Compose layers
-
-Author [prim properties](stage.blood) in asset, shot and session layers. Within a strength class, later inputs win. [Composition](compose.blood) retains the source of each resolved field. Keep variants, inherited values, references, specialization and explicitly loaded payloads separate from the authored layers.
-
-The stage is an in-memory Floki profile. It does not resolve external OpenUSD files. [Surface scatter](scatter.blood) produces stable weighted instances tied to their prototype bindings. Use `blood test pkg/graph/stage_tests.blood` to check conflicting opinions, cycles and payload budgets.
-
-## Evaluate edits over time
-
-Pass typed nodes, root IDs and a half-open interval of 240 Hz ticks to [`plan_cook`](plan.blood). Wire by input slot. Overlay expects weak then strong inputs. A plan rejects type mismatches, missing ports, overlapping edits and cycles, even if a cycle is disconnected from the requested roots.
-
-Keep a bounded [`CookCache`](cook.blood) between calls. `cache.cook(plan)` returns one slice per interval of constant inputs. Include each mesh provider among the roots when resolving `slice.geometry(binding)`. A material edit changes the binding while allowing unchanged collision bounds to stay cached. A failed slice publishes no partial update. The entry cap limits retained history. Working memory also depends on live slices and mesh sizes.
-
-Run `blood test pkg/graph/plan_tests.blood pkg/graph/cook_tests.blood` to exercise ordered ports, interval boundaries, partial recomputation and rollback.
-
-## Zero-copy in-VRAM BLAS/TLAS refit and 10M-instance LOD
-
-- **Zero-copy acceleration structure refit (`blas_refit.blood`):** `BlasRefitPlanner` maps device-local VRAM `SimBufferHandle` buffers directly to 48-byte `@repr(C)` `GpuBlasRefitJob` schedules with coalesced `DirtyVertexSpan` tracking, hysteresis-guarded `Refit` vs `Rebuild` selection (forcing immediate `Rebuild` on topology mutations such as cloth tearing or rigid fracture, and periodic rebuilds on excessive AABB bloat or refit streaks), and strict zero host readback enforcement (`host_readback_bytes == 0`).
-- **10M-instance hierarchical LOD (`instancing.blood`):** `GpuInstanceDesc` (64-byte `@repr(C)` ABI), `ViewFrustum`, `LodThresholds`, `HierarchicalInstanceWorld`, and Pure Blood HLSL (`cs_5_1` / `cs_6_0`) + Metal 3 compute shaders (`floki_instanced_cull_lod`) scale procedural foliage, crowd, and debris worlds to 10,000,000+ instances via compact `VirtualInstanceTile` descriptors within strictly bounded resident memory.
-
-Run `blood test pkg/graph/instancing_tests.blood` to verify ABI layouts, zero-copy refit hysteresis, and the 10,000,000-instance streaming cull and LOD suite.
-
-## Measure solid parts in one frame
-
-Give each physical box its own transformed entity and nonzero contact owner.
-Specify full local edge lengths and a center offset in metres with
-[`LocalBox`](placement/solid.blood). Call `world.place_boxes(parts, datum, tolerance_m)`
-with one nearby integer millimetre datum. The call propagates the hierarchy
-and preserves input order. It rejects duplicate identities, missing transforms,
-invalid extents, unrepresentable shear and corner conversion errors above the
-requested metre tolerance. Floating-point spacing at the center, half sizes
-and corners must also meet that tolerance, even on an exactly representable
-grid point. The conversion check starts from the propagated
-affine transform. It cannot recover submillimetre detail lost to integer
-translations. Keep fine offsets local.
-
-Use the returned `shape` for the plan and contact queries. A placed box
-reports its immediate parent, physical edge lengths and solid volume.
-For a box on a shelf, call `item.bearing_on(shelf)` and inspect the minimum
-and maximum gaps, edge margin and contact area before accepting the pose.
-Check every candidate again after motion. Support is independent of parenting.
-The [cabinet tests](placement/solid_tests.blood) cover a turned shelf and a
-book that rises, sinks or hangs over an edge. For a hollow case, specify each
-solid board separately. A box enclosing the case would fill the opening.
-Curved props need their own shape queries and load checks.
-
-## Generic SoA ECS, non-fragmenting hierarchy, and World Partition
-
-Use `WorldCommandBuffer.extend_checked(world, additions)` to stage commands before committing other effects. It checks the entire queue against the current world and preserves earlier commands on failure. Validation follows the final parent edges through non-spatial groups and composes local transforms before accepting the batch. A move can fail if it puts an unchanged descendant outside the signed 64-bit millimetre range. Even an empty queue checks the hierarchy so a host can stage events without a later propagation failure. [Flushing](world_ecs/commands.blood) checks the queue again, because the world may have changed since staging.
-
-- **Generic SoA Archetype ECS (`world_ecs/transforms.blood`, `world_ecs/components.blood`, `world_ecs/world.blood`, `world_ecs/commands.blood`):** `WorldEcs` provides generational `EntityId` handles, a `floki_core.StableId` persistence index, and `ArchetypeKey` bitmasks over `TransformMm` (`i64` millimetre Large World Coordinates plus unit `Quat` and `Vec3`), exact `3x3` linear world maps (`WorldAffineMm` / `world_linears`), `BoundsMm`, `MeshRef`, `MaterialRef`, `RigidTag`, `TriggerVolume`, `WorldLight`, `AudioEmitter`, and title-agnostic `CustomTag` stored in separate contiguous Structure-of-Arrays columns. `WorldCommandBuffer` validates all spawns, despawns, transforms, and final planned hierarchy acyclicity before mutating any live state, detaching affected edges before attaching final edges atomically in deterministic `StableId` order. Hierarchical propagation composes full `3x3` linear maps parent-first (`M_world = M_parent * (R_local * diag(S_local))`), keeps exact `i64` integer translation fast-paths for identity and signed axis permutations, and normalizes accepted quaternions before rotating translations.
-- **Non-fragmenting relationships (`world_ecs/relationships.blood`):** `RelIndex` (`non_fragmenting_childof`) tracks parent-child edges, ordered children, cycle rejection, and two-phase atomic reparent batches (`apply_reparent_batch`) outside `ArchetypeKey`, enabling hierarchical `WorldEcs.propagate_transforms` without moving child entities out of their contiguous SoA archetype chunk.
-- **Large World Coordinates World Partition (`world_partition.blood`):** `CellCoord` spatial-hash grids operate safely across `+-9.2B km` (`i64` mm) with half-open `[min, max)` cell bounds (`cell_bounds_mm` for interior cells, `cell_bounds_half_open_mm` for full-domain clipped bounds including `i64.MIN` and `i64.MAX` partial edge cells) and floating-origin `to_camera_relative_m` / `world_affine_to_camera_relative` preserving sub-millimetre precision millions of kilometres from origin. `WorldPartition` drives deterministic `CellState` (`Unloaded`, `Queued`, `Resident`, `Evicting`) hysteresis rings with bounded per-tick load and unload budgets and deterministic actor-to-cell migration (`sync_from_ecs`).
-
-Run `blood --frozen --read-only-store test pkg/graph/world_ecs pkg/graph/world_partition_tests.blood --engine native` to verify SoA archetype non-fragmentation, hierarchical LWC propagation, and cell streaming budgets.
-
+```sh
+blood --frozen test pkg/graph/mesh_tests.blood pkg/graph/edge_edit_tests.blood pkg/graph/refinement_tests.blood
+blood --frozen test pkg/graph/stage_tests.blood pkg/graph/plan_tests.blood pkg/graph/cook_tests.blood
+blood --frozen test pkg/graph/instancing_tests.blood
+blood --frozen --read-only-store test pkg/graph/world_ecs pkg/graph/world_partition_tests.blood --engine native
+```
