@@ -1,0 +1,239 @@
+namespace floki_runtime
+
+priv fn make_live_test_config(title_id: str) -> StandaloneConfig {
+    StandaloneConfig {
+        vendor: "Nakafa",
+        title_id: title_id.clone(),
+        window_title: "Live Session Test",
+        backend_kind: .D3d12,
+        gpu_vendor_id: 0x10DE,
+        gpu_device_id: 0x2782,
+        gpu_adapter_name: "CPU Mock Presenter",
+        gpu_driver_version: "566.14",
+        shader_blake3: std.enc.hex_32(std.hash.blake3(std.bytes.of_str("live-session-test-shaders"))),
+        dialog_mode: .Headless,
+        save_slot: 0,
+    }
+}
+
+priv fn make_live_test_pcm(frames: u64, amp: f32) -> floki_audio.Pcm {
+    floki_audio.Pcm { channels: 2, samples: Vec.filled<f32>(frames * 2, amp) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pacer_steady_state_zero_alloc(mut pacer: RuntimeTimestepPacer) -> u64 fails { floki_core.FlokiError } {
+    let now: u64 = 1_000_000_000
+    let total: u64 = 0
+    for _ in 0u64..60u64 {
+        total += pacer.advance(now)?
+        now += RUNTIME_FRAME_BUDGET_NS
+    }
+    total
+}
+
+test "RuntimeTimestepPacer enforces 240 Hz exact integer accumulation and 1..=16 catch-up clamping with zero allocs" {
+    let pacer = RuntimeTimestepPacer.new(RUNTIME_MAX_CATCHUP_TICKS)?
+    assert (try RuntimeTimestepPacer.new(0)).is_err()
+    assert (try RuntimeTimestepPacer.new(17)).is_err()
+
+    assert pacer.advance(0)? == 0
+    assert pacer.advance(16_666_667)? == 4
+    // Large stall (200 ms = 48 ticks) clamps strictly to 16 ticks per frame.
+    assert pacer.advance(216_666_667)? == 16
+    assert pacer.advance(216_666_667)? == 16
+    assert pacer.advance(216_666_667)? == 16
+    assert pacer.advance(216_666_667)? == 0
+    // Backward clock must fail closed.
+    assert (try pacer.advance(200_000_000)).is_err()
+    pacer.pause()
+    assert pacer.advance(9_000_000_000)? == 0
+    assert pacer.advance(9_016_666_667)? == 4
+
+    let steady = RuntimeTimestepPacer.new(RUNTIME_MAX_CATCHUP_TICKS)?
+    let ticks_in_1s = pacer_steady_state_zero_alloc(mut steady)?
+    assert ticks_in_1s >= 235 && ticks_in_1s <= 240
+}
+
+test "StandaloneLiveSession runs async loading, 240 Hz sim, Esc Pause, Alt+Enter, Settings->Audio gain, and atomic .bak exit save" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("floki-live-session")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let dirs = UserDataDirs.under_root(dir.path(), "Nakafa", "live-demo")?
+
+        let cfg = make_live_test_config("live-demo")
+        let boot = minimal_self_check_boot("live-demo")
+        let rt = StandaloneRuntime.boot(cfg, boot, dirs)?
+
+        // Register continuous audio asset in live RealtimeAudioMixer to verify real bus gain ramp.
+        let tone_id = rt.mixer.register_pcm(make_live_test_pcm(4800, 0.5))?
+        assert rt.mixer.try_enqueue(.PlayVoice {
+            voice_id: 1,
+            asset_id: tone_id,
+            bus: .Sfx,
+            spatial_mode: .NonSpatial,
+            looping: true,
+            gain: 0.8,
+        })
+
+        // Seed an existing save so clean exit verifies .bak rotation too.
+        let _ = rt.save_atomic(0)?
+
+        let session = StandaloneLiveSession.new(mut rt, true)?
+        let extent = floki_core.Extent { width: 1280, height: 720 }
+
+        // 1. Run non-blocking async loading screen pumping events and rendering loading HUD quads.
+        let fpak = build_diagnostic_fpak("runtime/core.fmesh", Vec.filled<u8>(2048, 0x33u8).view_of(), 512)?
+        let loader = session.begin_loading(rt, .Some(fpak.view_of()))?
+        let loading_hud_quads: u64 = 0
+        while !loader.is_ready() && !loader.is_failed() {
+            let (canvas, out) = session.step_loading_frame(
+                mut loader,
+                rt,
+                floki_gpu.DesktopInput { focused: true, extent },
+            )?
+            assert !out.quit_requested
+            loading_hud_quads += canvas.rects.len()
+        }
+        session.finish_loading(mut loader, mut rt)?
+        assert loading_hud_quads > 0 && rt.pso_warm && session.psos_warmed == 4
+
+        // 2. Step two active 60 Hz gameplay frames -> 4 ticks each = 800 stereo frames per frame.
+        let now_ns: u64 = 1_000_000_000
+        let catalogs_seen: u64 = 0
+        let canvases_seen: u64 = 0
+        let audio_words_seen: u64 = 0
+        let last_peak_before: f32 = 0.0
+
+        let move_in = floki_gpu.DesktopInput {
+            focused: true,
+            extent,
+            events: [.Key { code: 0x57, down: true }, .RawLook { dx: 12, dy: -4 }],
+        }
+        let r0 = session.step_frame(
+            mut rt, move_in.clone(), now_ns, [],
+            { cat_opt, canvas =>
+                if cat_opt.is_some() { catalogs_seen += 1 }
+                assert canvas.world.is_some()
+                canvases_seen += 1
+            },
+            { samples => audio_words_seen += samples.len() },
+        )?
+        assert !r0.paused && !r0.should_exit && r0.ticks_stepped == 0 && r0.catalog_uploaded
+
+        now_ns += RUNTIME_FRAME_BUDGET_NS
+        let r1 = session.step_frame(
+            mut rt, move_in, now_ns, [],
+            { cat_opt, _canvas => if cat_opt.is_some() { catalogs_seen += 1 } },
+            { samples =>
+                audio_words_seen += samples.len()
+                for s in samples {
+                    let a = std.f32.abs(s)
+                    if a > last_peak_before { last_peak_before = a }
+                }
+            },
+        )?
+        assert r1.ticks_stepped == 4 && r1.audio_frames_pumped == 800 && !r1.catalog_uploaded
+        assert catalogs_seen == 1 && canvases_seen == 1 && audio_words_seen == 1600
+        assert last_peak_before > 0.20
+
+        // 3. Press Esc -> opens Pause Menu, unlocks cursor, emits Pause Menu GPU HUD quads, freezes simulation ticks!
+        now_ns += RUNTIME_FRAME_BUDGET_NS
+        let esc_in = floki_gpu.DesktopInput {
+            focused: true,
+            extent,
+            events: [.Key { code: 0x1b, down: true }],
+        }
+        let r_pause = session.step_frame(
+            mut rt, esc_in.clone(), now_ns, [],
+            { _cat, canvas => assert !canvas.rects.is_empty() },
+            { _samples => assert false },
+        )?
+        assert r_pause.paused && !r_pause.should_exit && r_pause.ticks_stepped == 0
+        assert r_pause.cursor_mode == .Visible && r_pause.cursor_changed
+        assert r_pause.hud_quads_emitted > 0 && rt.menus.screen == .Pause
+
+        // 4. Press Alt+Enter -> toggles Borderless fullscreen cleanly.
+        now_ns += RUNTIME_FRAME_BUDGET_NS
+        let alt_enter = floki_gpu.DesktopInput {
+            focused: true,
+            extent,
+            events: [.Key { code: 0x12, down: true }, .Key { code: 0x0d, down: true }, .Key { code: 0x12, down: false }],
+        }
+        let r_fs = session.step_frame(
+            mut rt, alt_enter, now_ns, [],
+            { _cat, _canvas => () },
+            { _samples => () },
+        )?
+        assert r_fs.fullscreen_changed && r_fs.fullscreen_mode == .Borderless && !r_fs.should_exit
+
+        // 5. Navigate Pause -> Settings -> Audio -> lower Master slider to 10% and Apply -> live mixer bus gain updates!
+        rt.menus.open_screen(.Settings)
+        rt.menus.settings_tab = .Audio
+        rt.menus.audio.master_pct = 10
+        session.ui_ctx.focused_id = .Some(3030)
+        now_ns += RUNTIME_FRAME_BUDGET_NS
+        let confirm_in = floki_gpu.DesktopInput {
+            focused: true,
+            extent,
+            events: [.Key { code: 0x0d, down: true }],
+        }
+        let r_apply = session.step_frame(
+            mut rt, confirm_in.clone(), now_ns, [],
+            { _cat, _canvas => () },
+            { _samples => () },
+        )?
+        assert r_apply.audio_settings_applied == 4
+        assert r_apply.menu_action == .ApplyAudioSettings(rt.menus.audio)
+
+        // 6. Resume with Esc twice (Settings -> Pause -> Playing) and verify live attenuated stereo PCM!
+        now_ns += RUNTIME_FRAME_BUDGET_NS
+        let _ = session.step_frame(mut rt, esc_in.clone(), now_ns, [], { _c, _cv => () }, { _s => () })?
+        now_ns += RUNTIME_FRAME_BUDGET_NS
+        let r_resumed = session.step_frame(mut rt, esc_in, now_ns, [], { _c, _cv => () }, { _s => () })?
+        assert !r_resumed.paused && r_resumed.cursor_mode == .LockedConfined
+
+        // Step 2 frames so the 240-sample gain ramp completes.
+        now_ns += RUNTIME_FRAME_BUDGET_NS
+        let _ = session.step_frame(
+            mut rt, floki_gpu.DesktopInput { focused: true, extent }, now_ns, [],
+            { _c, _cv => () }, { _s => () },
+        )?
+        let peak_after: f32 = 0.0
+        now_ns += RUNTIME_FRAME_BUDGET_NS
+        let _ = session.step_frame(
+            mut rt, floki_gpu.DesktopInput { focused: true, extent }, now_ns, [],
+            { _c, _cv => () },
+            { samples =>
+                for s in samples {
+                    let a = std.f32.abs(s)
+                    if a > peak_after { peak_after = a }
+                }
+            },
+        )?
+        assert peak_after < last_peak_before * 0.30
+
+        // 7. Commit atomic .bak-rotated exit save and verify clean reboot from saved tick!
+        let summary = session.finish_clean_exit(mut rt)?
+        assert summary.save_committed && summary.save_rotated_backup && summary.save_bytes > 0
+        assert summary.ticks_stepped == 12 && summary.audio_frames_pumped == 2400
+
+        let rebooted = StandaloneRuntime.boot(cfg, boot, dirs)?
+        assert rebooted.restored_save && !rebooted.loaded_from_backup && rebooted.host.tick() == 12
+    }
+}
+
+test "run_headless_live_session executes full zero-GPU end-to-end interactive loop" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("floki-live-headless")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let dirs = UserDataDirs.under_root(dir.path(), "Nakafa", "headless-demo")?
+        let cfg = make_live_test_config("headless-demo")
+        let rt = StandaloneRuntime.boot(cfg, minimal_self_check_boot("headless-demo"), dirs)?
+        let summary = run_headless_live_session(mut rt, 8, [], [])?
+        assert summary.frames_presented == 8
+        assert summary.ticks_stepped == 28
+        assert summary.audio_frames_pumped == 5600
+        assert summary.loader_frames >= 1 && summary.psos_warmed == 4
+        assert summary.save_committed && summary.save_bytes > 0
+    }
+}

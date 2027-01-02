@@ -2,10 +2,13 @@
 /// and `floki_gpu.DesktopPad` into `floki_hud.UiInputState` with zero steady-state
 /// heap allocations, driving `floki_hud.StandardGameMenus` (Esc Pause Menu,
 /// Settings sliders -> `floki_audio.RealtimeAudioMixer`, Alt+Enter borderless
-/// fullscreen toggle, cursor lock/unlock transitions, and explicit QuitToDesktop).
+/// fullscreen toggle, cursor lock/unlock transitions, explicit QuitToDesktop),
+/// and lowering finalized `UiDrawBatch` + `MsdfAtlas` draw lists onto GPU HUD quads.
 namespace floki_cli
 
-/// Per-frame state summary emitted by `DesktopUiBridge.step_frame`.
+priv const DESKTOP_UI_HUD_QUAD_LIMIT: u64 = floki_gpu.DX_HUD_QUAD_LIMIT
+
+/// Per-frame state summary emitted by `desktop_ui_step_frame`.
 @derive(Eq)
 priv struct DesktopUiStepResult {
     priv should_exit: bool = false
@@ -27,7 +30,8 @@ priv struct DesktopUiEdgeState {
 }
 
 /// Interactive desktop UI bridge coordinating OS events, gamepad input,
-/// `StandardGameMenus`, `DesktopWindowControl`, and live audio mixer bus gains.
+/// `StandardGameMenus`, `DesktopWindowControl`, GPU HUD lowering, and live
+/// audio mixer bus gains.
 priv struct DesktopUiBridge {
     priv ui_input: floki_hud.UiInputState
     priv menus: floki_hud.StandardGameMenus
@@ -237,32 +241,162 @@ priv fn desktop_ui_window_title(bridge: DesktopUiBridge) -> view str {
     bridge.window_control.title()
 }
 
-/// Step one interactive desktop frame without an attached audio mixer.
+priv fn desktop_ui_pack_rgba(color: floki_hud.Rgba) -> u32 {
+    let r = std.f32.round(std.f32.clamp(color.r, 0.0, 1.0) * 255.0).to_u32()
+    let g = std.f32.round(std.f32.clamp(color.g, 0.0, 1.0) * 255.0).to_u32()
+    let b = std.f32.round(std.f32.clamp(color.b, 0.0, 1.0) * 255.0).to_u32()
+    let a = std.f32.round(std.f32.clamp(color.a, 0.0, 1.0) * 255.0).to_u32()
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | a
+}
+
+priv fn desktop_ui_push_rect(
+    rect: floki_hud.Rect,
+    clip: floki_hud.Rect,
+    vp_w: f64,
+    vp_h: f64,
+    color: floki_hud.Rgba,
+    mut dst: Vec<floki_gpu.CanvasRect>,
+) -> bool {
+    if color.a <= 0.001 || dst.len() >= DESKTOP_UI_HUD_QUAD_LIMIT || vp_w <= 0.0 || vp_h <= 0.0 {
+        return false
+    }
+    let .Some(clipped) = rect.intersect(clip) else { return false }
+    if clipped.width <= 0.25 || clipped.height <= 0.25 { return false }
+    let x = std.f64.clamp(clipped.x / vp_w, 0.0, 0.9999)
+    let y = std.f64.clamp(clipped.y / vp_h, 0.0, 0.9999)
+    let w = std.f64.clamp(clipped.width / vp_w, 0.0, 1.0 - x)
+    let h = std.f64.clamp(clipped.height / vp_h, 0.0, 1.0 - y)
+    if w <= 1e-5 || h <= 1e-5 { return false }
+    let xf = x.to_f32()
+    let yf = y.to_f32()
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    if xf.to_f64() + wf.to_f64() > 1.0 || yf.to_f64() + hf.to_f64() > 1.0 { return false }
+    dst.push(floki_gpu.CanvasRect {
+        x: xf,
+        y: yf,
+        w: wf,
+        h: hf,
+        rgba: desktop_ui_pack_rgba(color),
+    })
+    true
+}
+
+/// Finalize `bridge.batch` (`UiDrawBatch` + `MsdfAtlas`) and lower all SDF panels,
+/// gauges, MSDF glyphs, lines, and scissors into normalized GPU HUD quads on `canvas`.
+priv fn desktop_ui_push_hud_to_canvas(
+    mut bridge: DesktopUiBridge,
+    mut canvas: floki_gpu.DesktopCanvas,
+) -> u64 {
+    if canvas.extent.width == 0 || canvas.extent.height == 0 { return 0 }
+    let cmds = bridge.batch.finalize_in_place()
+    if cmds.is_empty() { return 0 }
+    let vp_w = canvas.extent.width.to_f64()
+    let vp_h = canvas.extent.height.to_f64()
+    let full_vp = floki_hud.Rect { x: 0.0, y: 0.0, width: vp_w, height: vp_h }
+    let clips = Vec.with_capacity<floki_hud.Rect>(8)
+    let emitted: u64 = 0
+
+    for cmd in cmds {
+        if canvas.rects.len() >= DESKTOP_UI_HUD_QUAD_LIMIT { break }
+        let active_clip = if clips.is_empty() { full_vp } else { clips[clips.len() - 1] }
+        match cmd {
+            .PushScissor(s) => {
+                let next = s.rect.intersect(active_clip) ?? floki_hud.Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+                clips.push(next)
+            },
+            .PopScissor => {
+                if !clips.is_empty() { clips.truncate(clips.len() - 1) }
+            },
+            .SdfRect(r) => {
+                if r.shadow.color.a > 0.01 {
+                    let sh = floki_hud.Rect {
+                        x: r.rect.x + r.shadow.offset_x_px.to_f64(),
+                        y: r.rect.y + r.shadow.offset_y_px.to_f64(),
+                        width: r.rect.width,
+                        height: r.rect.height,
+                    }
+                    if desktop_ui_push_rect(sh, active_clip, vp_w, vp_h, r.shadow.color, mut canvas.rects) {
+                        emitted += 1
+                    }
+                }
+                let fill = if r.gradient.enabled { r.gradient.start_color } else { r.fill_color }
+                if desktop_ui_push_rect(r.rect, active_clip, vp_w, vp_h, fill, mut canvas.rects) {
+                    emitted += 1
+                }
+                if r.border_width_px > 0.0 && r.border_color.a > 0.01 {
+                    let bw = r.border_width_px.to_f64()
+                    let top = floki_hud.Rect { x: r.rect.x, y: r.rect.y, width: r.rect.width, height: bw }
+                    let bot = floki_hud.Rect { x: r.rect.x, y: r.rect.bottom() - bw, width: r.rect.width, height: bw }
+                    if desktop_ui_push_rect(top, active_clip, vp_w, vp_h, r.border_color, mut canvas.rects) {
+                        emitted += 1
+                    }
+                    if desktop_ui_push_rect(bot, active_clip, vp_w, vp_h, r.border_color, mut canvas.rects) {
+                        emitted += 1
+                    }
+                }
+            },
+            .NineSlice(ns) => {
+                if desktop_ui_push_rect(ns.rect, active_clip, vp_w, vp_h, ns.tint, mut canvas.rects) {
+                    emitted += 1
+                }
+            },
+            .Sprite(sp) => {
+                if desktop_ui_push_rect(sp.rect, active_clip, vp_w, vp_h, sp.tint, mut canvas.rects) {
+                    emitted += 1
+                }
+            },
+            .Gauge(g) => {
+                if desktop_ui_push_rect(g.rect, active_clip, vp_w, vp_h, g.track_color, mut canvas.rects) {
+                    emitted += 1
+                }
+                let frac = std.f64.clamp(g.fraction.to_f64(), 0.0, 1.0)
+                if frac > 0.0 {
+                    let fill_rect = match g.kind {
+                        .LinearHorizontal | .Radial => floki_hud.Rect {
+                            x: g.rect.x,
+                            y: g.rect.y,
+                            width: g.rect.width * frac,
+                            height: g.rect.height,
+                        },
+                        .LinearVertical => floki_hud.Rect {
+                            x: g.rect.x,
+                            y: g.rect.bottom() - g.rect.height * frac,
+                            width: g.rect.width,
+                            height: g.rect.height * frac,
+                        },
+                    }
+                    if desktop_ui_push_rect(fill_rect, active_clip, vp_w, vp_h, g.fill_color, mut canvas.rects) {
+                        emitted += 1
+                    }
+                }
+            },
+            .Glyph(gl) => {
+                if desktop_ui_push_rect(gl.rect, active_clip, vp_w, vp_h, gl.color, mut canvas.rects) {
+                    emitted += 1
+                }
+            },
+            .Line(l) => {
+                let min_x = std.f64.min(l.a.x, l.b.x)
+                let min_y = std.f64.min(l.a.y, l.b.y)
+                let w = std.f64.max(std.f64.abs(l.b.x - l.a.x), l.thickness_px.to_f64())
+                let h = std.f64.max(std.f64.abs(l.b.y - l.a.y), l.thickness_px.to_f64())
+                let box_rect = floki_hud.Rect { x: min_x, y: min_y, width: w, height: h }
+                if desktop_ui_push_rect(box_rect, active_clip, vp_w, vp_h, l.color, mut canvas.rects) {
+                    emitted += 1
+                }
+            },
+        }
+    }
+    emitted
+}
+
+/// Step one interactive desktop frame, driving `StandardGameMenus`, `DesktopWindowControl`,
+/// and live `ApplyAudioSettings` bus-gain ramps directly into `mixer`.
 priv fn desktop_ui_step_frame(
     mut bridge: DesktopUiBridge,
     input: floki_gpu.DesktopInput,
-) -> DesktopUiStepResult fails { floki_core.FlokiError } {
-    desktop_ui_step_core(mut bridge, input, .None)?
-}
-
-/// Step one interactive desktop frame, pushing any live `ApplyAudioSettings` updates
-/// directly into `mixer`.
-priv fn desktop_ui_step_frame_with_mixer(
-    mut bridge: DesktopUiBridge,
-    input: floki_gpu.DesktopInput,
     mut mixer: floki_audio.RealtimeAudioMixer,
-) -> DesktopUiStepResult fails { floki_core.FlokiError } {
-    let result = desktop_ui_step_core(mut bridge, input, .None)?
-    if result.action is .ApplyAudioSettings(settings) {
-        result.audio_commands_pushed = push_audio_settings_to_mixer(mut mixer, settings)
-    }
-    move result
-}
-
-priv fn desktop_ui_step_core(
-    mut bridge: DesktopUiBridge,
-    input: floki_gpu.DesktopInput,
-    dpi_override: Option<f32>,
 ) -> DesktopUiStepResult fails { floki_core.FlokiError } {
     let prev_cursor = bridge.window_control.cursor_mode()
     let prev_fs = bridge.window_control.fullscreen_mode()
@@ -295,10 +429,6 @@ priv fn desktop_ui_step_core(
         }
     }
 
-    if dpi_override is .Some(dpi) {
-        bridge.window_control.set_dpi_scale(dpi)?
-    }
-
     let fs_toggled = translate_desktop_events_to_ui(
         input.events.view_of(),
         input.pad,
@@ -325,12 +455,16 @@ priv fn desktop_ui_step_core(
         vp,
     )?
 
+    let audio_pushed: u32 = 0
     match action {
         .QuitToDesktop => {
             bridge.window_control.request_quit()
         },
         .ApplyDisplaySettings(disp) => {
             bridge.window_control.set_fullscreen_mode(desktop_window_mode_to_fullscreen(disp.window_mode))
+        },
+        .ApplyAudioSettings(settings) => {
+            audio_pushed = push_audio_settings_to_mixer(mut mixer, settings)
         },
         _ => {},
     }
@@ -351,5 +485,6 @@ priv fn desktop_ui_step_core(
         fullscreen_changed: fs_toggled || next_fs != prev_fs,
         cursor_changed: target_cursor != prev_cursor,
         action: move action,
+        audio_commands_pushed: audio_pushed,
     }
 }

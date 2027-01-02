@@ -1,0 +1,203 @@
+/// Live standalone spatial audio engine (`RuntimeAudioEngine`) coupling
+/// `floki_host.AudioPhysicsRouter` (wall/bulkhead occlusion, room reverb zones,
+/// and fluid/surface contact Foley) with `floki_audio.RealtimeAudioMixer` over
+/// a pre-allocated wait-free `AudioCommandQueue` and stereo scratch buffer for
+/// strictly zero-allocation 48 kHz streaming to `floki_gpu.DesktopAudio`.
+namespace floki_runtime
+
+pub const RUNTIME_AUDIO_SAMPLE_RATE_HZ: u32 = 48000
+pub const RUNTIME_AUDIO_SAMPLES_PER_TICK: u64 = 200
+pub const RUNTIME_MAX_AUDIO_BLOCK_FRAMES: u64 = 4800
+pub const RUNTIME_AUDIO_QUEUE_CAPACITY: u64 = 256
+priv const RUNTIME_GAIN_RAMP_SAMPLES: u32 = 240
+
+/// Cumulative telemetry snapshot for `RuntimeAudioEngine` (`<= 64 B`, `Copy`).
+@derive(Copy, Eq, std.Json)
+pub struct RuntimeAudioStats {
+    pub blocks_rendered: u64 = 0
+    pub stereo_frames_pumped: u64 = 0
+    pub bus_gain_updates: u64 = 0
+    pub occlusion_commands_sent: u64 = 0
+    pub foley_voices_triggered: u64 = 0
+    pub reverb_updates: u64 = 0
+    pub queue_drops: u64 = 0
+    pub last_peak_abs: f32 = 0.0
+}
+
+/// Pre-allocated spatial audio coordinator bridging 240 Hz gameplay physics,
+/// `AudioPhysicsRouter`, `StandardGameMenus` audio sliders, and 48 kHz
+/// `RealtimeAudioMixer` stereo output without steady-state heap allocations.
+pub struct RuntimeAudioEngine {
+    pub router: floki_host.AudioPhysicsRouter
+    pub queue: floki_audio.AudioCommandQueue
+    priv pcm_scratch: Vec<f32>
+    priv bus_gains: [f32; 4]
+    priv stats: RuntimeAudioStats = RuntimeAudioStats {}
+}
+
+/// Create a pre-allocated live spatial audio engine ready for zero-allocation
+/// per-frame physics-to-audio routing and 48 kHz stereo rendering.
+pub fn RuntimeAudioEngine.new(
+    config: floki_host.AudioPhysicsConfig = floki_host.AudioPhysicsConfig {},
+) -> RuntimeAudioEngine fails { floki_core.FlokiError } {
+    let router = floki_host.AudioPhysicsRouter.new(config)?
+    let queue = floki_audio.AudioCommandQueue.new(RUNTIME_AUDIO_QUEUE_CAPACITY)?
+    let defaults = floki_hud.AudioSettings {}
+    RuntimeAudioEngine {
+        router: move router,
+        queue: move queue,
+        pcm_scratch: Vec.filled<f32>(2 * RUNTIME_MAX_AUDIO_BLOCK_FRAMES, 0.0),
+        bus_gains: [
+            defaults.master_pct.to_f32() / 100.0,
+            defaults.sfx_pct.to_f32() / 100.0,
+            defaults.music_pct.to_f32() / 100.0,
+            defaults.voice_pct.to_f32() / 100.0,
+        ],
+    }
+}
+
+pub fn RuntimeAudioEngine.stats(engine: RuntimeAudioEngine) -> RuntimeAudioStats {
+    engine.stats
+}
+
+pub fn RuntimeAudioEngine.bus_gains(engine: RuntimeAudioEngine) -> [f32; 4] {
+    engine.bus_gains
+}
+
+priv fn pct_to_gain(pct: u8) -> f32 {
+    let clamped = if pct > 100 { 100u8 } else { pct }
+    clamped.to_f32() / 100.0
+}
+
+/// Push `StandardGameMenus` audio slider percentages (`0..=100`) into the live
+/// `RealtimeAudioMixer` via smooth `SetBusGain` ramps with zero allocations.
+pub fn RuntimeAudioEngine.apply_audio_settings(
+    mut engine: RuntimeAudioEngine,
+    settings: floki_hud.AudioSettings,
+    mut mixer: floki_audio.RealtimeAudioMixer,
+) -> u32 {
+    let master = pct_to_gain(settings.master_pct)
+    let sfx = pct_to_gain(settings.sfx_pct)
+    let music = pct_to_gain(settings.music_pct)
+    let voice = pct_to_gain(settings.voice_pct)
+    engine.bus_gains = [master, sfx, music, voice]
+
+    let pushed: u32 = 0
+    let pairs: [(floki_audio.MixerBus, f32); 4] = [
+        (.Master, master),
+        (.Sfx, sfx),
+        (.Music, music),
+        (.Voice, voice),
+    ]
+    for (bus, gain) in pairs {
+        if mixer.try_enqueue(.SetBusGain { bus, gain, ramp_samples: RUNTIME_GAIN_RAMP_SAMPLES }) {
+            pushed += 1
+        } else {
+            engine.stats.queue_drops += 1
+        }
+    }
+    engine.stats.bus_gain_updates += pushed.to_u64()
+    pushed
+}
+
+/// Push the player's current world-space eye pose and velocity into the live
+/// spatial audio listener queue with zero allocations.
+pub fn RuntimeAudioEngine.sync_listener(
+    mut engine: RuntimeAudioEngine,
+    player: floki_game.PlayerController,
+) -> bool {
+    let ok = engine.queue.try_push(.SetListenerPose {
+        pos_x: player.position.x.to_f32(),
+        pos_y: (player.position.y + player.eye_height_m).to_f32(),
+        pos_z: player.position.z.to_f32(),
+        vel_x: player.velocity.x.to_f32(),
+        vel_y: player.velocity.y.to_f32(),
+        vel_z: player.velocity.z.to_f32(),
+        yaw_rad: player.yaw_rad.to_f32(),
+        pitch_rad: player.pitch_rad.to_f32(),
+    })
+    if !ok { engine.stats.queue_drops += 1 }
+    ok
+}
+
+/// Advance `AudioPhysicsRouter` for one deterministic simulation tick: updates
+/// active room reverb zone, raycasts tracked emitters against acoustic walls
+/// and bulkheads, and triggers cooldown-throttled spatial fluid/surface Foley.
+pub fn RuntimeAudioEngine.step_physics_audio(
+    mut engine: RuntimeAudioEngine,
+    tick: u64,
+    listener_pos: floki_math.Vec3,
+    contacts: [floki_host.ContactEvent],
+) -> floki_host.AudioPhysicsStepStats {
+    let step = engine.router.step_frame(tick, listener_pos, contacts, mut engine.queue)
+    engine.stats.occlusion_commands_sent += step.occlusion_commands.to_u64()
+    engine.stats.foley_voices_triggered += step.foley_voices_emitted.to_u64()
+    if step.reverb_updated { engine.stats.reverb_updates += 1 }
+    engine.stats.queue_drops += step.queue_dropped.to_u64()
+    step
+}
+
+/// Drain queued physics/listener audio commands into `mixer` and render
+/// `stereo_frames` interleaved 48 kHz float32 samples into the pre-allocated
+/// scratch buffer with strictly zero heap allocations. Optionally blends
+/// `host_mix` (authored title stereo PCM) scaled by the Master bus gain.
+pub fn RuntimeAudioEngine.render_block_in_place(
+    mut engine: RuntimeAudioEngine,
+    mut mixer: floki_audio.RealtimeAudioMixer,
+    stereo_frames: u64,
+    host_mix: [f32],
+) -> u64 fails { floki_core.FlokiError } {
+    if stereo_frames == 0 { return 0 }
+    if stereo_frames > RUNTIME_MAX_AUDIO_BLOCK_FRAMES {
+        fail .Invalid { field: "runtime.audio.block_frames" }
+    }
+    let words = stereo_frames * 2
+    if !host_mix.is_empty() && host_mix.len() != words {
+        fail .Invalid { field: "runtime.audio.host_mix_len" }
+    }
+    while true {
+        let .Some(cmd) = engine.queue.try_pop() else { break }
+        if !mixer.try_enqueue(cmd) { engine.stats.queue_drops += 1 }
+    }
+    let _ = mixer.render_block(mut engine.pcm_scratch.items.slice_mut(0, words))?
+    let master_gain = engine.bus_gains()[0]
+    let peak = 0.0f32
+    if !host_mix.is_empty() {
+        for i in 0u64..words {
+            let mixed = std.f32.clamp(engine.pcm_scratch[i] + host_mix[i] * master_gain, -1.0, 1.0)
+            engine.pcm_scratch[i] = mixed
+            let a = std.f32.abs(mixed)
+            if a > peak { peak = a }
+        }
+    } else {
+        for i in 0u64..words {
+            let a = std.f32.abs(engine.pcm_scratch[i])
+            if a > peak { peak = a }
+        }
+    }
+    engine.stats.blocks_rendered += 1
+    engine.stats.stereo_frames_pumped += stereo_frames
+    engine.stats.last_peak_abs = peak
+    words
+}
+
+/// Borrow the most recently rendered stereo samples from the pre-allocated scratch buffer.
+pub fn RuntimeAudioEngine.scratch_view(engine: RuntimeAudioEngine, words: u64) -> [f32] {
+    let clamped = std.num.min(words, engine.pcm_scratch.len())
+    engine.pcm_scratch.view_of()[0..clamped]
+}
+
+/// Render `stereo_frames` interleaved 48 kHz stereo samples into the pre-allocated
+/// scratch buffer and submit them directly to `submit` (for example `DesktopAudio.submit`).
+pub fn RuntimeAudioEngine.pump_to_sink(
+    mut engine: RuntimeAudioEngine,
+    mut mixer: floki_audio.RealtimeAudioMixer,
+    stereo_frames: u64,
+    host_mix: [f32],
+    submit: [f32] -> () fails E,
+) -> u64 fails { floki_core.FlokiError, E } {
+    let words = engine.render_block_in_place(mut mixer, stereo_frames, host_mix)?
+    if words == 0 { return 0 }
+    submit(engine.scratch_view(words))?
+    stereo_frames
+}

@@ -1,0 +1,349 @@
+/// Canonical batched desktop presentation pipeline (`GameLivePipeline`) uniting:
+/// - Batched `CMD_STEP_AND_PRESENT` (`1..=16` sim ticks per single `FLKW` round-trip)
+/// - Resident `S3DC` catalog sync (`ResidentCatalogState` -> `DxWorldCatalogInput` once/rev)
+/// - Live 3D `S3DF` world lowering (`game_world_frame` -> `DxWorldFrameInput`)
+/// - Live `StandardGameMenus` GPU HUD draw list (`UiDrawBatch` + `MsdfAtlas`)
+/// - Live `RealtimeAudioMixer` + `AudioPhysicsRouter` 48 kHz stereo PCM pumping
+///   into `floki_gpu.DesktopAudio` with zero steady-state heap allocations.
+namespace floki_cli
+
+priv const LIVE_AUDIO_MAX_BLOCK_FRAMES: u64 = 4800
+priv const LIVE_AUDIO_QUEUE_CAPACITY: u64 = 256
+priv const LIVE_MAX_DEVICE_RETRIES: u64 = 3
+
+/// Per-frame outcome returned by `game_live_step_frame` (`<= 64 B`, `Copy`).
+@derive(Copy, Eq)
+priv struct GameLiveFrameResult {
+    priv should_exit: bool = false
+    priv paused: bool = false
+    priv finished: bool = false
+    priv ticks_stepped: u32 = 0
+    priv wire_roundtrips_added: u32 = 0
+    priv audio_frames_submitted: u32 = 0
+    priv catalog_uploaded: bool = false
+    priv hud_quads_emitted: u32 = 0
+    priv cursor_mode: floki_gpu.CursorMode = .LockedConfined
+    priv cursor_shape: floki_gpu.CursorShape = .Crosshair
+    priv fullscreen_mode: floki_gpu.FullscreenMode = .Windowed
+    priv cursor_changed: bool = false
+    priv fullscreen_changed: bool = false
+    priv flip_observed: bool = false
+    priv audio_commands_pushed: u32 = 0
+}
+
+/// Complete live desktop window presentation, resident world, GPU HUD, and
+/// spatial audio state outliving device-loss recovery scopes.
+priv struct GameLivePipeline {
+    priv keys: floki_player.InputMap
+    priv catalog: ResidentCatalogState = resident_catalog_new()
+    priv synced_catalog_rev: u64 = 0
+    priv bridge: DesktopUiBridge
+    priv mixer: floki_audio.RealtimeAudioMixer
+    priv audio_router: floki_host.AudioPhysicsRouter
+    priv audio_queue: floki_audio.AudioCommandQueue
+    priv audio_scratch: Vec<f32>
+    priv master_gain: f32 = 0.85
+    priv pacer: floki_gpu.HostTickPacer = floki_gpu.HostTickPacer {}
+    priv tick: u64 = 0
+    priv limit: u64
+    priv wire_roundtrips: u64 = 0
+    priv ticks_stepped: u64 = 0
+    priv audio_frames_submitted: u64 = 0
+    priv catalog_uploads: u64 = 0
+    priv hud_quads_emitted: u64 = 0
+    priv phase: GamePlayback = .Waiting
+    priv retries: u64 = 0
+    priv flip: Option<floki_gpu.DesktopFlip> = .None
+    priv extent: Option<floki_core.Extent> = .None
+    priv current_frame: floki_player.WireFrame
+}
+
+priv fn game_live_pipeline_new(
+    title: str,
+    extent: floki_core.Extent,
+    limit: u64,
+    move keys: floki_player.InputMap,
+    move initial_frame: floki_player.WireFrame,
+) -> GameLivePipeline fails { floki_core.FlokiError } {
+    if limit == 0 || limit > floki_title.MAX_TRACE_TICKS {
+        fail .Invalid { field: "game.live.limit" }
+    }
+    let bridge = desktop_ui_bridge_new(title, extent, true)?
+    let mixer = floki_audio.RealtimeAudioMixer.new(floki_audio.MixerConfig {
+        max_active_voices: 64,
+        max_virtual_voices: 128,
+    })?
+    let audio_router = floki_host.AudioPhysicsRouter.new()?
+    let audio_queue = floki_audio.AudioCommandQueue.new(LIVE_AUDIO_QUEUE_CAPACITY)?
+    let _ = push_audio_settings_to_mixer(mut mixer, bridge.menus.audio)
+    let master_gain = bridge.menus.audio.master_pct.to_f32() / 100.0
+    GameLivePipeline {
+        keys: move keys,
+        bridge: move bridge,
+        mixer: move mixer,
+        audio_router: move audio_router,
+        audio_queue: move audio_queue,
+        audio_scratch: Vec.filled<f32>(2 * LIVE_AUDIO_MAX_BLOCK_FRAMES, 0.0),
+        master_gain,
+        tick: initial_frame.tick,
+        limit,
+        current_frame: move initial_frame,
+    }
+}
+
+priv fn game_live_finished(pipeline: GameLivePipeline) -> bool {
+    pipeline.tick >= pipeline.limit
+}
+
+priv fn game_live_suspend(mut pipeline: GameLivePipeline) {
+    pipeline.pacer.pause()
+    pipeline.keys.reset()
+    if !(pipeline.phase is .Draining) { pipeline.phase = .Waiting }
+}
+
+priv fn game_live_device_lost(mut pipeline: GameLivePipeline, field: str) fails { floki_core.FlokiError } {
+    if !game_device_lost(field) { fail .Invalid { field: field.clone() } }
+    if pipeline.retries >= LIVE_MAX_DEVICE_RETRIES { fail .Invalid { field: "game.device.retries" } }
+    game_live_suspend(mut pipeline)
+    pipeline.flip = .None
+    pipeline.retries += 1
+}
+
+/// Apply one `S3DC` catalog delta into `pipeline.catalog` and return the lowered
+/// `DxWorldCatalogInput` to upload ONCE per `catalog_rev` change.
+priv fn game_live_apply_catalog_delta(
+    mut pipeline: GameLivePipeline,
+    move delta: Option<floki_player.WorldCatalogDelta>,
+) -> Option<floki_gpu.DxWorldCatalogInput> fails { floki_core.FlokiError } {
+    let .Some(d) = move delta else { return .None }
+    let receipt = resident_catalog_apply_delta(mut pipeline.catalog, d)?
+    if receipt.catalog_rev == pipeline.synced_catalog_rev { return .None }
+    pipeline.synced_catalog_rev = receipt.catalog_rev
+    pipeline.catalog_uploads += 1
+    .Some(game_world_catalog(pipeline.catalog))
+}
+
+/// Mix `AudioPhysicsRouter` (wall occlusion, room reverb, fluid Foley) +
+/// `RealtimeAudioMixer` + optional title `pcm16le` into the pre-allocated stereo
+/// scratch buffer with strictly zero heap allocations.
+priv fn game_live_mix_audio_in_place(
+    mut pipeline: GameLivePipeline,
+    pcm16le: [i16],
+    stereo_frames: u64,
+    listener_pos: floki_math.Vec3,
+    contacts: [floki_host.ContactEvent],
+) -> u64 fails { floki_core.FlokiError } {
+    if stereo_frames == 0 { return 0 }
+    if stereo_frames > LIVE_AUDIO_MAX_BLOCK_FRAMES {
+        fail .Invalid { field: "game.live.audio_frames" }
+    }
+    let words = stereo_frames * 2
+    if !pcm16le.is_empty() && pcm16le.len() != words {
+        fail .Invalid { field: "game.live.pcm_len" }
+    }
+    let _ = pipeline.audio_router.step_frame(pipeline.tick, listener_pos, contacts, mut pipeline.audio_queue)
+    while true {
+        let .Some(cmd) = pipeline.audio_queue.try_pop() else { break }
+        let _ = pipeline.mixer.try_enqueue(cmd)
+    }
+    let _ = pipeline.mixer.render_block(mut pipeline.audio_scratch.items.slice_mut(0, words))?
+    let gain = pipeline.master_gain
+    if !pcm16le.is_empty() {
+        for i in 0u64..words {
+            let title_sample = (pcm16le[i].to_i32().to_f32() / 32768.0) * gain
+            pipeline.audio_scratch[i] = std.f32.clamp(pipeline.audio_scratch[i] + title_sample, -1.0, 1.0)
+        }
+    }
+    words
+}
+
+/// Build one complete `DesktopCanvas` combining the live 3D `DxWorldFrameInput`
+/// (from resident `S3DC` + per-frame `S3DF`), 16:9 title rects, title HUD label,
+/// and finalized `StandardGameMenus` GPU HUD draw batch (`UiDrawBatch` + `MsdfAtlas`).
+priv fn game_live_build_canvas(
+    mut pipeline: GameLivePipeline,
+    extent: floki_core.Extent,
+) -> (floki_gpu.DesktopCanvas, u64) fails { floki_core.FlokiError } {
+    let player_frame = game_transport_wire_to_player_frame(pipeline.current_frame)?
+    if !game_window_fits(player_frame, extent) {
+        fail .Invalid { field: "game.window.extent" }
+    }
+    let raw_rects = player_frame.rects.len()
+    let canvas = if player_frame.scene.is_some() {
+        game_canvas_world(pipeline.catalog, player_frame, extent)?
+    } else {
+        game_canvas(player_frame, extent)?
+    }
+    game_letterbox_rects(mut canvas, raw_rects)
+    let hud_quads = desktop_ui_push_hud_to_canvas(mut pipeline.bridge, mut canvas)
+    pipeline.hud_quads_emitted += hud_quads
+    (move canvas, hud_quads)
+}
+
+priv fn game_live_record_display(
+    mut pipeline: GameLivePipeline,
+    display: floki_gpu.DesktopDisplay,
+    extent: floki_core.Extent,
+    start_ns: u64,
+    end_ns: u64,
+) fails { floki_core.FlokiError } {
+    game_display_clock(display, start_ns, end_ns)?
+    if display.flip is .Some(flip) {
+        if pipeline.flip is .Some(prior) {
+            if flip.id <= prior.id || (pipeline.extent == .Some(extent) && flip.refresh <= prior.refresh) {
+                fail .Invalid { field: "game.display.sequence" }
+            }
+        }
+    }
+    if pipeline.extent != .Some(extent) { pipeline.flip = .None }
+    pipeline.extent = .Some(extent)
+    if display.flip.is_some() {
+        pipeline.flip = display.flip
+        pipeline.retries = 0
+    }
+}
+
+/// Advance one complete interactive desktop frame using ONE batched
+/// `CMD_STEP_AND_PRESENT` round-trip (`1..=16` sim ticks), resident `S3DC`
+/// catalog sync, `DxWorldFrameInput` + `StandardGameMenus` GPU HUD presentation,
+/// and zero-allocation `AudioPhysicsRouter` + `RealtimeAudioMixer` PCM output.
+priv fn game_live_step_frame(
+    mut pipeline: GameLivePipeline,
+    input: floki_gpu.DesktopInput,
+    now_ns: u64,
+    contacts: [floki_host.ContactEvent],
+    step_transport: floki_player.WireStepAndPresent -> (Option<floki_player.WorldCatalogDelta>, floki_player.WireFrame) fails E,
+    present_frame: (Option<floki_gpu.DxWorldCatalogInput>, floki_gpu.DesktopCanvas) -> (floki_gpu.DesktopDisplay, u64) fails E,
+    submit_audio: [f32] -> () fails E,
+) -> GameLiveFrameResult fails { floki_core.FlokiError, std.sys.IoError, E } {
+    let ui_step = desktop_ui_step_frame(mut pipeline.bridge, input, mut pipeline.mixer)?
+    if ui_step.action is .ApplyAudioSettings(settings) {
+        let clamped = if settings.master_pct > 100 { 100u8 } else { settings.master_pct }
+        pipeline.master_gain = clamped.to_f32() / 100.0
+    }
+    if ui_step.should_exit {
+        game_live_suspend(mut pipeline)
+        return GameLiveFrameResult {
+            should_exit: true,
+            paused: true,
+            cursor_mode: ui_step.cursor_mode,
+            cursor_shape: ui_step.cursor_shape,
+            fullscreen_mode: ui_step.fullscreen_mode,
+            cursor_changed: ui_step.cursor_changed,
+            fullscreen_changed: ui_step.fullscreen_changed,
+            audio_commands_pushed: ui_step.audio_commands_pushed,
+        }
+    }
+
+    if !ui_step.paused {
+        if !game_keys(mut pipeline.keys, input) {
+            game_live_suspend(mut pipeline)
+            return GameLiveFrameResult {
+                should_exit: true,
+                paused: true,
+                cursor_mode: .Visible,
+                cursor_shape: .Arrow,
+                fullscreen_mode: ui_step.fullscreen_mode,
+            }
+        }
+    } else {
+        pipeline.keys.reset()
+    }
+
+    let valid_extent = input.extent.width > 0 && input.extent.height > 0 &&
+        input.extent.width <= 8192 && input.extent.height <= 8192
+    if !input.focused || !valid_extent {
+        game_live_suspend(mut pipeline)
+        return GameLiveFrameResult {
+            paused: true,
+            cursor_mode: ui_step.cursor_mode,
+            cursor_shape: ui_step.cursor_shape,
+            fullscreen_mode: ui_step.fullscreen_mode,
+            cursor_changed: ui_step.cursor_changed,
+            fullscreen_changed: ui_step.fullscreen_changed,
+            audio_commands_pushed: ui_step.audio_commands_pushed,
+        }
+    }
+
+    let catalog_upload: Option<floki_gpu.DxWorldCatalogInput> = .None
+    let ticks_stepped: u32 = 0
+    let wire_roundtrips_added: u32 = 0
+    let audio_frames_submitted: u32 = 0
+
+    if ui_step.paused {
+        game_live_suspend(mut pipeline)
+    } else {
+        pipeline.phase = .Playing
+        let remaining = pipeline.limit - pipeline.tick
+        let max_batch = std.num.min(remaining, floki_player.WIRE_MAX_BATCH_TICKS.to_u64())
+        let due = if max_batch > 0 { pipeline.pacer.advance(now_ns, max_batch)? } else { 0u64 }
+        if due > 0 {
+            let batch = game_transport_build_batch_step(mut pipeline.keys, due.to_u32())?
+            let prev_progress = GameTransportProgress {
+                limit: pipeline.limit,
+                catalog_rev: pipeline.synced_catalog_rev,
+                tick: pipeline.tick,
+            }
+            let (cand_progress, _encoded_cmd) = game_transport_prepare_step(
+                prev_progress,
+                batch.ticks,
+                batch.per_tick_actions.view_of(),
+                batch.look_dx,
+                batch.look_dy,
+                batch.pad_axes,
+            )?
+            let (delta_opt, raw_frame) = step_transport(batch)?
+            wire_roundtrips_added = 1
+            pipeline.wire_roundtrips += 1
+            let checked_delta = game_transport_apply_catalog(mut prev_progress, move delta_opt)?
+            catalog_upload = game_live_apply_catalog_delta(mut pipeline, move checked_delta)?
+            let frame = game_transport_accept_frame(cand_progress, pipeline.tick, move raw_frame)?
+
+            let advanced = frame.tick - pipeline.tick
+            pipeline.tick = frame.tick
+            ticks_stepped = advanced.to_u32()
+            pipeline.ticks_stepped += advanced
+
+            let stereo_frames = frame.samples
+            if stereo_frames > 0 {
+                let listener = floki_math.vec3(0.0, 1.7, 0.0)
+                let words = game_live_mix_audio_in_place(
+                    mut pipeline,
+                    frame.pcm16le.view_of(),
+                    stereo_frames,
+                    listener,
+                    contacts,
+                )?
+                if words > 0 {
+                    submit_audio(pipeline.audio_scratch.view_of()[0..words])?
+                    audio_frames_submitted = stereo_frames.to_u32()
+                    pipeline.audio_frames_submitted += stereo_frames
+                }
+            }
+            pipeline.current_frame = move frame
+        }
+    }
+
+    let catalog_uploaded = catalog_upload.is_some()
+    let (canvas, hud_quads) = game_live_build_canvas(mut pipeline, input.extent)?
+    let (display, end_ns) = present_frame(catalog_upload, canvas)?
+    game_live_record_display(mut pipeline, display, input.extent, now_ns, end_ns)?
+
+    GameLiveFrameResult {
+        should_exit: false,
+        paused: ui_step.paused,
+        finished: game_live_finished(pipeline),
+        ticks_stepped,
+        wire_roundtrips_added,
+        audio_frames_submitted,
+        catalog_uploaded,
+        hud_quads_emitted: hud_quads.to_u32(),
+        cursor_mode: ui_step.cursor_mode,
+        cursor_shape: ui_step.cursor_shape,
+        fullscreen_mode: ui_step.fullscreen_mode,
+        cursor_changed: ui_step.cursor_changed,
+        fullscreen_changed: ui_step.fullscreen_changed,
+        flip_observed: display.flip.is_some(),
+        audio_commands_pushed: ui_step.audio_commands_pushed,
+    }
+}

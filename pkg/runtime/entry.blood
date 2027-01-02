@@ -1,9 +1,19 @@
 /// Slim single-binary standalone shipping executable entrypoint (`floki_runtime.main`).
 /// Links only the minimal runtime DAG (zero CLI, film, or compiler modules),
 /// resolves OS-standard user paths natively, runs non-blocking async asset and
-/// PSO pre-warming, commits crash-safe saves, and executes gameplay in-process
-/// with zero child processes.
+/// PSO pre-warming, opens the interactive OS window + GPU swapchain + low-latency
+/// OS audio stream by default (zero args or `--play`), supports `--version`,
+/// `--self-check`, and deterministic zero-GPU `--headless-frames N`, commits
+/// crash-safe `.bak`-rotated saves on exit, and routes fatal errors to a
+/// structured crash log + native OS dialog.
 namespace floki_runtime
+
+@derive(Copy, Eq)
+priv enum EntryMode {
+    LivePlay,
+    SelfCheck,
+    HeadlessFrames(u64),
+}
 
 priv fn default_shader_digest() -> str {
     std.enc.hex_32(std.hash.blake3(std.bytes.of_str("floki-runtime-ubershader-core")))
@@ -78,7 +88,25 @@ priv fn run_self_check_pipeline(
     report
 }
 
-priv fn record_fatal(
+priv fn format_headless_report(rt: StandaloneRuntime, summary: LiveSessionSummary, native_data_root: str) -> str {
+    let report = rt.self_check_report()
+    report.push("session_mode=live_headless\n")
+    report.push("audio_hz=${RUNTIME_AUDIO_SAMPLE_RATE_HZ}\n")
+    report.push("presenter=${summary.presenter_backend}\n")
+    report.push("frames_presented=${summary.frames_presented}\n")
+    report.push("ticks_stepped=${summary.ticks_stepped}\n")
+    report.push("audio_frames_pumped=${summary.audio_frames_pumped}\n")
+    report.push("hud_quads_emitted=${summary.hud_quads_emitted}\n")
+    report.push("loader_frames=${summary.loader_frames}\n")
+    report.push("psos_warmed=${summary.psos_warmed}\n")
+    report.push("catalog_syncs=${summary.catalog_syncs}\n")
+    report.push("audio_bus_updates=${summary.audio_bus_updates}\n")
+    report.push("save_bytes=${summary.save_bytes}\n")
+    report.push("native_data_root=$native_data_root\n")
+    report
+}
+
+priv fn record_fatal_headless(
     mut rt: StandaloneRuntime,
     stamp: str,
     code: str,
@@ -104,8 +132,63 @@ priv fn record_fatal(
     }
 }
 
+priv fn record_fatal_live(
+    mut rt: StandaloneRuntime,
+    stamp: str,
+    code: str,
+    message: str,
+) needs { std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, WinRuntimeSys, WinRuntimeCalls } {
+    let _: (str, DialogOutcome) = rt.handle_fatal_native(stamp, code, message) catch {
+        floki_core.FlokiError.Invalid { field } => {
+            std.sys.Stdio.eprintln("runtime: crash log invalid ($field)")
+            ("", .SuppressedHeadless)
+        },
+        floki_core.FlokiError.Unsupported { feature } => {
+            std.sys.Stdio.eprintln("runtime: crash log unsupported ($feature)")
+            ("", .SuppressedHeadless)
+        },
+        floki_core.FlokiError.OutOfRange => {
+            std.sys.Stdio.eprintln("runtime: crash log out of range")
+            ("", .SuppressedHeadless)
+        },
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("runtime: crash log I/O failure ($kind)")
+            ("", .SuppressedHeadless)
+        },
+    }
+}
+
+priv fn write_entry_output(report: str, report_path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if report_path is .Some(out_file) {
+        std.sys.Fs.write_atomic(out_file, report) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("runtime: cannot write report ($kind)")
+                return 1
+            },
+        }
+    } else {
+        std.sys.Stdio.write_out(report) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("runtime: cannot write stdout report ($kind)")
+                return 1
+            },
+        }
+    }
+    0
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        "usage: floki-runtime [--play | --version | --self-check | --headless-frames N] [--data-root DIR] [--self-check-out PATH]",
+    )
+}
+
 priv fn run_standalone_entry(args: [str]) -> u8
-    needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Env, WinRuntimeSys, WinRuntimeCalls } {
+    needs {
+        std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Env,
+        WinRuntimeSys, WinRuntimeCalls,
+        floki_gpu.DesktopGpuHost, floki_gpu.DesktopAudioCalls, floki_gpu.AppleAudioCalls,
+    } {
     if args.len() == 1 && args[0] == "--version" {
         std.sys.Stdio.write_out("floki_runtime 0.3.0 (${runtime_os_label()})\n") catch {
             std.sys.IoError { kind, .. } => {
@@ -116,24 +199,51 @@ priv fn run_standalone_entry(args: [str]) -> u8
         return 0
     }
 
+    let mode: EntryMode = .LivePlay
+    let mode_set = false
     let report_path: Option<str> = .None
     let data_root_override: Option<str> = .None
     let at: u64 = 0
     while at < args.len() {
         match args[at] {
-            "--self-check" => { at += 1 },
+            "--play" => {
+                if mode_set { print_usage(); return 2 }
+                mode = .LivePlay
+                mode_set = true
+                at += 1
+            },
+            "--self-check" => {
+                if mode_set { print_usage(); return 2 }
+                mode = .SelfCheck
+                mode_set = true
+                at += 1
+            },
+            "--headless-frames" => {
+                if mode_set || at + 1 >= args.len() { print_usage(); return 2 }
+                let count = std.num.parse_u64(args[at + 1]) catch {
+                    std.Malformed | std.Overflow => {
+                        std.sys.Stdio.eprintln("runtime: invalid --headless-frames count")
+                        print_usage()
+                        return 2
+                    },
+                }
+                if count == 0 || count > 10000 { print_usage(); return 2 }
+                mode = .HeadlessFrames(count)
+                mode_set = true
+                at += 2
+            },
             "--self-check-out" => {
-                if at + 1 >= args.len() { return 2 }
+                if at + 1 >= args.len() { print_usage(); return 2 }
                 report_path = .Some(args[at + 1].clone())
                 at += 2
             },
             "--data-root" => {
-                if at + 1 >= args.len() { return 2 }
+                if at + 1 >= args.len() { print_usage(); return 2 }
                 data_root_override = .Some(args[at + 1].clone())
                 at += 2
             },
             _ => {
-                std.sys.Stdio.eprintln("usage: floki-runtime [--version | --self-check [--data-root DIR] [--self-check-out PATH]]")
+                print_usage()
                 return 2
             },
         }
@@ -171,13 +281,14 @@ priv fn run_standalone_entry(args: [str]) -> u8
         },
         .None => native_dirs.clone(),
     }
+    let dialog_mode: DialogMode = if mode == .LivePlay { .Native } else { .Headless }
     let config = StandaloneConfig {
         vendor: "Nakafa",
         title_id: "floki-standalone",
         window_title: "Floki Standalone",
         backend_kind: default_backend(),
         shader_blake3: default_shader_digest(),
-        dialog_mode: .Headless,
+        dialog_mode,
     }
     let boot = minimal_self_check_boot("floki-standalone")
     let rt = StandaloneRuntime.boot(config, boot, dirs) catch {
@@ -198,44 +309,95 @@ priv fn run_standalone_entry(args: [str]) -> u8
             return 1
         },
     }
-    let report = run_self_check_pipeline(mut rt, native_dirs.data_root) catch {
-        floki_core.FlokiError.Invalid { field } => {
-            record_fatal(mut rt, "selfcheck-invalid", "runtime.invalid", "self-check failed: $field")
-            return 1
+
+    match mode {
+        .SelfCheck => {
+            let report = run_self_check_pipeline(mut rt, native_dirs.data_root) catch {
+                floki_core.FlokiError.Invalid { field } => {
+                    record_fatal_headless(mut rt, "selfcheck-invalid", "runtime.invalid", "self-check failed: $field")
+                    return 1
+                },
+                floki_core.FlokiError.Unsupported { feature } => {
+                    record_fatal_headless(mut rt, "selfcheck-unsupported", "runtime.unsupported", "unsupported: $feature")
+                    return 1
+                },
+                floki_core.FlokiError.OutOfRange => {
+                    record_fatal_headless(mut rt, "selfcheck-range", "runtime.range", "self-check range error")
+                    return 1
+                },
+                std.sys.IoError { kind, .. } => {
+                    record_fatal_headless(mut rt, "selfcheck-io", "runtime.io", "self-check I/O error: $kind")
+                    return 1
+                },
+            }
+            write_entry_output(report, report_path)
         },
-        floki_core.FlokiError.Unsupported { feature } => {
-            record_fatal(mut rt, "selfcheck-unsupported", "runtime.unsupported", "unsupported: $feature")
-            return 1
+        .HeadlessFrames(count) => {
+            let summary = run_headless_live_session(mut rt, count, [], []) catch {
+                floki_core.FlokiError.Invalid { field } => {
+                    record_fatal_headless(mut rt, "headless-invalid", "runtime.invalid", "headless run failed: $field")
+                    return 1
+                },
+                floki_core.FlokiError.Unsupported { feature } => {
+                    record_fatal_headless(mut rt, "headless-unsupported", "runtime.unsupported", "unsupported: $feature")
+                    return 1
+                },
+                floki_core.FlokiError.OutOfRange => {
+                    record_fatal_headless(mut rt, "headless-range", "runtime.range", "headless range error")
+                    return 1
+                },
+                std.sys.IoError { kind, .. } => {
+                    record_fatal_headless(mut rt, "headless-io", "runtime.io", "headless I/O error: $kind")
+                    return 1
+                },
+            }
+            let report = format_headless_report(rt, summary, native_dirs.data_root)
+            write_entry_output(report, report_path)
         },
-        floki_core.FlokiError.OutOfRange => {
-            record_fatal(mut rt, "selfcheck-range", "runtime.range", "self-check range error")
-            return 1
-        },
-        std.sys.IoError { kind, .. } => {
-            record_fatal(mut rt, "selfcheck-io", "runtime.io", "self-check I/O error: $kind")
-            return 1
+        .LivePlay => {
+            let asset_seed = Vec.filled<u8>(2048, 0x5Au8)
+            let fpak_bytes = build_diagnostic_fpak("runtime/core.fmesh", asset_seed.view_of(), 512) catch {
+                floki_core.FlokiError.Invalid { field } => {
+                    record_fatal_live(mut rt, "live-fpak", "runtime.fpak", "startup archive invalid: $field")
+                    return 1
+                },
+                floki_core.FlokiError.Unsupported { feature } => {
+                    record_fatal_live(mut rt, "live-fpak", "runtime.fpak", "startup archive unsupported: $feature")
+                    return 1
+                },
+                floki_core.FlokiError.OutOfRange => {
+                    record_fatal_live(mut rt, "live-fpak", "runtime.fpak", "startup archive out of range")
+                    return 1
+                },
+            }
+            let _ = run_live_desktop_session(mut rt, .Some(fpak_bytes.view_of())) catch {
+                floki_core.FlokiError.Invalid { field } => {
+                    record_fatal_live(mut rt, "live-invalid", "runtime.invalid", "live session failed: $field")
+                    return 1
+                },
+                floki_core.FlokiError.Unsupported { feature } => {
+                    record_fatal_live(mut rt, "live-unsupported", "runtime.unsupported", "unsupported live feature: $feature")
+                    return 1
+                },
+                floki_core.FlokiError.OutOfRange => {
+                    record_fatal_live(mut rt, "live-range", "runtime.range", "live session range error")
+                    return 1
+                },
+                std.sys.IoError { kind, .. } => {
+                    record_fatal_live(mut rt, "live-io", "runtime.io", "live session I/O error: $kind")
+                    return 1
+                },
+            }
+            0
         },
     }
-    if report_path is .Some(out_file) {
-        std.sys.Fs.write_atomic(out_file, report) catch {
-            std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("runtime: cannot write self-check report ($kind)")
-                return 1
-            },
-        }
-    } else {
-        std.sys.Stdio.write_out(report) catch {
-            std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("runtime: cannot write stdout report ($kind)")
-                return 1
-            },
-        }
-    }
-    0
 }
 
 pub fn main() -> u8 {
-    provide { std.Unsafe, std.sys.Host, WinRuntimeSys, WinRuntimeCalls } {
+    provide {
+        std.Unsafe, std.sys.Host, WinRuntimeSys, WinRuntimeCalls,
+        floki_gpu.DesktopGpuHost, floki_gpu.DesktopAudioCalls, floki_gpu.AppleAudioCalls,
+    } {
         let args = std.os.args()
         run_standalone_entry(args.view_of())
     }
