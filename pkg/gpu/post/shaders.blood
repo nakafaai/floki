@@ -1,0 +1,154 @@
+namespace floki_gpu.post
+
+@derive(Copy, Eq)
+pub enum Language { Hlsl, Metal }
+
+/// Structured-buffer record. Width and height describe the destination
+/// except for tile reduction, where they describe the full-resolution image.
+@repr(C)
+pub struct Parameters {
+    pub width: u32
+    pub height: u32
+    pub formation: u32
+    pub gamut: u32
+    pub air: Atmosphere
+    pub bloom: Bloom
+    pub lens: Lens
+}
+
+pub fn Formation.code(mode: Formation) -> u32 {
+    match mode { .Aces => 0, .Agx => 1, .Punchy => 2 }
+}
+
+pub fn Gamut.code(gamut: Gamut) -> u32 {
+    match gamut { .Rec709 => 0, .DisplayP3 => 1, .Rec2020 => 2 }
+}
+
+priv fn preamble(language: Language) -> str {
+    if language == .Metal {
+        return """
+        #include <metal_stdlib>
+        using namespace metal;
+        #define READ_BUFFER device const float4*
+        #define MIX mix
+        """
+    }
+    """
+    #define READ_BUFFER StructuredBuffer<float4>
+    #define MIX lerp
+    """
+}
+
+priv const RECORDS: str = """
+struct Atmosphere {
+    float density, falloff, referenceM, originM;
+    float rayR, rayG, rayB, mie;
+    float skyR, skyG, skyB, absorption;
+    float sunR, sunG, sunB, asymmetry;
+};
+struct Bloom { float threshold, softKnee, filterRadius, intensity; };
+struct Lens {
+    float focalMm, fStop, focusM, sensorHeightMm;
+    uint blades;
+    float curvature, catEye, radiusLimit;
+};
+struct Parameters {
+    uint width, height, formation, gamut;
+    Atmosphere air;
+    Bloom bloom;
+    Lens lens;
+};
+"""
+
+priv const BINDINGS: str = """
+#if defined(__SLANG__) || defined(__spirv__)
+#define SLOT(n) [[vk::binding(n, 0)]]
+#else
+#define SLOT(n)
+#endif
+SLOT(0) StructuredBuffer<Parameters> settings : register(t0);
+SLOT(1) READ_BUFFER image : register(t1);
+SLOT(2) READ_BUFFER auxiliary : register(t2);
+SLOT(3) READ_BUFFER maxima : register(t3);
+SLOT(4) RWStructuredBuffer<float4> result : register(u4);
+"""
+
+priv fn entry(language: Language, name: str, body: str) -> str {
+    let source = if language == .Metal {
+        """
+        kernel void $name(device const Parameters* settings [[buffer(0)]],
+            READ_BUFFER image [[buffer(1)]], READ_BUFFER auxiliary [[buffer(2)]],
+            READ_BUFFER maxima [[buffer(3)]], device float4* result [[buffer(4)]],
+            uint3 id [[thread_position_in_grid]]) {
+        """
+    } else {
+        """
+        [numthreads(8, 8, 1)]
+        void $name(uint3 id : SV_DispatchThreadID) {
+        """
+    }
+    source.push("\n    Parameters p = settings[0];\n    uint2 size = uint2(p.width, p.height);\n")
+    if name == "bokehTiles" { source.push("    size = (size + 7u) / 8u;\n") }
+    source.push("    if (id.x >= size.x || id.y >= size.y) return;\n")
+    source.push("    uint index = id.y * size.x + id.x;\n    $body\n}\n")
+    source
+}
+
+/// Each entry is an independent compute pipeline with a common layout.
+/// Compile HLSL/Slang with cs_6_6 or Metal with metal3.1.
+pub fn shaders(language: Language) -> str {
+    let source = preamble(language)
+    source.push("\n$RECORDS\n")
+    if language == .Hlsl { source.push("$BINDINGS\n") }
+    source.push(tone_source())
+    source.push("\n$FOG_SOURCE\n$BLOOM_SOURCE\n$BOKEH_SOURCE\n")
+    source.push(entry(language, "toneMap",
+        "result[index] = float4(filmic(image[index].xyz, p.formation, p.gamut), image[index].w);"))
+    source.push(entry(language, "atmosphereFog",
+        "result[index] = float4(aerial(p.air, auxiliary[index].xyz, image[index].xyz), image[index].w);"))
+    source.push(entry(language, "bloomFirst",
+        "result[index] = float4(reduceBloom(image, size * 2u, id.xy, p.bloom, true), 1.0f);"))
+    source.push(entry(language, "bloomDown",
+        "result[index] = float4(reduceBloom(image, size * 2u, id.xy, p.bloom, false), 1.0f);"))
+    source.push(entry(language, "bloomUp",
+        "result[index] = float4(MIX(auxiliary[index].xyz, tent(image, size / 2u, id.xy, p.bloom.filterRadius), 0.5f), 1.0f);"))
+    source.push(entry(language, "bloomResolve", """
+        float4 base = auxiliary[index];
+        float3 glow = tent(image, size / 2u, id.xy, p.bloom.filterRadius);
+        float3 redistributed = glow + (base.xyz - bright(base.xyz, p.bloom));
+        result[index] = float4(MIX(base.xyz, redistributed, saturate(p.bloom.intensity)), base.w);
+        """))
+    source.push(entry(language, "bokehTiles",
+        "result[index] = float4(nearTile(auxiliary, p, id.xy), 0.0f, 0.0f, 0.0f);"))
+    source.push(entry(language, "bokehDof",
+        "result[index] = float4(gatherLens(image, auxiliary, maxima, p, id.xy), image[index].w);"))
+    source
+}
+
+priv const FOG_SOURCE: str = """
+float3 aerial(Atmosphere air, float3 ray, float3 surface) {
+    float distanceM = ray.x;
+    if (distanceM <= 0.0f || air.density <= 0.0f) return surface;
+    float slope = air.falloff * ray.y * distanceM;
+    float x = abs(slope);
+    float ratio = x < 0.01f
+        ? 1.0f + x * (-0.5f + x * (1.0f / 6.0f + x * (-1.0f / 24.0f + x / 120.0f)))
+        : (1.0f - exp(-x)) / x;
+    float exponent = -air.falloff * (air.originM - air.referenceM) - min(0.0f, slope);
+    float column = air.density * distanceM * ratio * exp(min(exponent, 80.0f));
+    float mu = clamp(ray.z, -1.0f, 1.0f);
+    float g = clamp(air.asymmetry, -0.999f, 0.999f);
+    float d = 1.0f + g * g - 2.0f * g * mu;
+    float hg = (1.0f - g * g) / (12.56637061f * d * sqrt(d));
+    float phase = 0.05968310366f * (1.0f + mu * mu);
+    float3 rayleigh = max(float3(air.rayR, air.rayG, air.rayB), 0.0f);
+    float mie = max(air.mie, 0.0f);
+    float3 extinction = rayleigh + mie + max(air.absorption, 0.0f);
+    float3 tau = min(extinction * column, 80.0f);
+    float3 transmittance = exp(-tau);
+    float3 beam = (rayleigh * phase + mie * hg) * float3(air.sunR, air.sunG, air.sunB);
+    float3 sky = (rayleigh + mie) * float3(air.skyR, air.skyG, air.skyB);
+    float3 scatter = (beam + sky) / max(extinction, 1.0e-30f);
+    return surface * transmittance + scatter * (1.0f - transmittance);
+}
+"""
