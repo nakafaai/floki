@@ -6,7 +6,7 @@ It depends solely on `floki_core` and `floki_math` with zero FFI and zero `std.U
 
 ## Box2D v3-class deterministic 2D physics
 
-[physics2d.blood](physics2d.blood) implements `PhysicsWorld2D` and `Platformer2D`:
+Modules under `physics2d/` ([`shapes.blood`](physics2d/shapes.blood), [`narrowphase_sat.blood`](physics2d/narrowphase_sat.blood), [`narrowphase_sweep.blood`](physics2d/narrowphase_sweep.blood), [`world_types.blood`](physics2d/world_types.blood), [`broadphase_islands.blood`](physics2d/broadphase_islands.blood), [`contact_solver.blood`](physics2d/contact_solver.blood), [`joint_solver.blood`](physics2d/joint_solver.blood), [`step.blood`](physics2d/step.blood), [`replay_hash.blood`](physics2d/replay_hash.blood), and [`platformer.blood`](physics2d/platformer.blood)) implement `PhysicsWorld2D` and `Platformer2D`:
 
 - **Exact Erin Catto Box2D v3 Soft Step solver (`Softness2D.new`):** computes `omega = 2*PI*hertz`, `a1 = 2*zeta + omega*dt`, `a2 = dt*omega*a1`, `a3 = 1 / (1 + a2)`, `bias_rate = omega / a1`, `mass_scale = a2 * a3`, and `impulse_scale = a3`, paired with non-negative normal clamping, Coulomb friction, post-position velocity relaxation, compressive-impulse-gated restitution, and persistent feature-ID warm-starting (zeroing all contact and joint accumulators when warm-starting is disabled).
 - **Centroidal rigid-body dynamics and rotation locks:** stores `local_center` and integrates `world_center` using exact centroidal inertia (including the capsule semicircle centroid cross-term `m_circle * L * 4r / (3*PI)`) and COM-relative lever arms across contacts, impulses, and joints, reconstructing shape-origin `pos` from pose. Static bodies zero velocity and fixed-rotation bodies lock orientation and angular velocity.
@@ -19,9 +19,9 @@ It depends solely on `floki_core` and `floki_math` with zero FFI and zero `std.U
 
 ### Contact island compute recipe
 
-[Island inputs](island_kernels.blood) pack the centered, rotation-locked disks, one optional symmetric capsule and center-to-center distance joints used by the eight island trials. This frictionless, zero-gravity recipe supports a stationary wall or a rotating pivot. The CPU oracle is `PhysicsWorld2D.step` at 240 Hz.
+[Island inputs](island_kernels/pack.blood) pack the centered, rotation-locked disks, one optional symmetric capsule and center-to-center distance joints used by the eight island trials. This frictionless, zero-gravity recipe supports a stationary wall or a rotating pivot. The CPU oracle is `PhysicsWorld2D.step` at 240 Hz.
 
-[The HLSL and Metal generators](island_kernels_source.blood) share the entry `floki_islands_step`. Dispatch one 64-lane group per tick. The opening sweep and buffer transfers use multiple lanes. One lane advances dependent microsteps in stable constraint order.
+[The HLSL and Metal generators](island_kernels/source.blood) share the entry `floki_islands_step`. Dispatch one 64-lane group per tick. The opening sweep and buffer transfers use multiple lanes. One lane advances dependent microsteps in stable constraint order.
 
 | Binding | Little-endian layout |
 | --- | --- |
@@ -30,9 +30,9 @@ It depends solely on `floki_core` and `floki_math` with zero FFI and zero `std.U
 | `u0` / Metal 2 | 1,200 consecutive 5,216-byte rows. Order writes before the next dispatch reads the previous row. Retain all 6,259,200 bytes until completion. |
 | `u1` / Metal 3 | One 16-byte vector for each of the 33 body slots. Carry rounding residuals for both coordinates and the rotation, with a zero fourth word. |
 
-The [integrator](island_kernels_source.blood) keeps the low part of each pose when adding a small step to a large coordinate. The normal component of the residual enters the contact gap after the radii have been subtracted. This preserves the sign of a narrow gap along a row of touching disks. Each dispatch reads the previous residual on the device. Only the normal history rows go to the observer.
+The [integrator](island_kernels/source.blood) keeps the low part of each pose when adding a small step to a large coordinate. The normal component of the residual enters the contact gap after the radii have been subtracted. This preserves the sign of a narrow gap along a row of touching disks. Each dispatch reads the previous residual on the device. Only the normal history rows go to the observer.
 
-| Operation | Device work | [Row checks](island_kernels_verify.blood) |
+| Operation | Device work | [Row checks](island_kernels/verify.blood) |
 | --- | --- | --- |
 | Drive and collision | Apply inputs, bound continuous approach, project onto finite capsule axes, bisect the first loaded crossing | Tick, fault, exact microstep count, split, time of impact, position, angle, velocity and contact geometry |
 | Components and constraints | Label dynamic components, wake them, assign colors and match cached features | Island and constraint counts, labels, endpoint order, color and 64-bit feature ID |
@@ -49,7 +49,7 @@ Each output row contains eight header words, 33 twelve-word bodies, 64 twelve-wo
 
 Pass the independent pre-step crossing and partner in `IslandImpact2D` to `check_island_frame` alongside the CPU tick and the row. The two fast capsule impacts require one extra microstep. The slower opposed rows meet within their ordinary substep. The checker enforces a 0.5 mm position bound and a 5 microsecond timing bound.
 
-[Readback](island_kernels_readback.blood) decodes ordered rows in a separate observation world. [The trial](../cli/torture_islands_device.blood) advances an independent CPU world for verification, checks each packed row against it, and compares the exact graph and color order. The CPU verification time is separate from dispatch, synchronization and readback time. Each FIS1 record contains the decoded state followed by the complete raw row. A rejected row closes that trial. CPU references require their own CPU solve. The dispatch owner establishes adapter identity, synchronization and device execution.
+[Readback](island_kernels/readback.blood) decodes ordered rows in a separate observation world. [The trial](../cli/torture_islands_device.blood) advances an independent CPU world for verification, checks each packed row against it, and compares the exact graph and color order. The CPU verification time is separate from dispatch, synchronization and readback time. Each FIS1 record contains the decoded state followed by the complete raw row. A rejected row closes that trial. CPU references require their own CPU solve. The dispatch owner establishes adapter identity, synchronization and device execution.
 
 For the opposing rows and wall projectile, the [motion checks](../cli/torture_islands_metrics.blood) project the incoming relative velocity onto each contact normal. They apply the measured impulses to both endpoints and integrate the free and arrested portions of travel. These checks continue after impact, including the final tick.
 
@@ -74,7 +74,7 @@ The larger I02 error comes from repeated position rounding. The upper row starts
 
 ## Sprite batching, rational flipbooks, skeletal rigging, and pixel-perfect camera
 
-[sprite_rig.blood](sprite_rig.blood) implements:
+Modules under `sprite_rig/` ([`batcher_flipbook.blood`](sprite_rig/batcher_flipbook.blood), [`skeleton.blood`](sprite_rig/skeleton.blood), and [`camera2d.blood`](sprite_rig/camera2d.blood)) implement:
 
 - `AtlasRegion2D`, `expand_nine_slice` (3x3 corner-preserving UV expansion with small-rect clamping), and `SpriteBatcher2D` producing Z-layer and Y-sorted `SpriteDrawBatch` runs minimizing GPU texture binds with `blake3_hex` hashing.
 - `FlipbookClip` and `FlipbookPlayer` driven by `floki_core.RationalRate` for zero-drift `Loop`, `PingPong`, and `OneShot` playback with ordered `FlipbookEvent` firing.

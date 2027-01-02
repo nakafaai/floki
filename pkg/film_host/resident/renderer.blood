@@ -1,0 +1,509 @@
+namespace floki_film_host
+
+/// Maximum pixels allowed for one CPU resident preview render buffer (`8192 x 4320`).
+pub const MAX_RESIDENT_PREVIEW_PIXELS: u64 = 35_389_440
+
+/// Real rendered preview image retained by `ResidentSession`.
+pub struct ResidentPreviewBuffer {
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub linear_rgb: Vec<[f32; 3]>
+    pub rgba8: Vec<u8>
+    pub sha256: str
+    pub hit_pixels: u64
+    pub rays_traced: u64
+    pub bvh_nodes_traversed: u64
+}
+
+priv fn kelvin_raw_rgb(kelvin: f64) -> [f64; 3] {
+    let temp = std.num.clamp(kelvin, 1500.0, 20000.0) / 100.0
+    let r = if temp <= 66.0 {
+        1.0
+    } else {
+        std.num.clamp(329.698727446 * std.f64.pow(temp - 60.0, -0.1332047592) / 255.0, 0.0, 1.0)
+    }
+    let g = if temp <= 66.0 {
+        std.num.clamp((99.4708025861 * std.f64.ln(temp) - 161.1195681661) / 255.0, 0.0, 1.0)
+    } else {
+        std.num.clamp(288.1221695283 * std.f64.pow(temp - 60.0, -0.0755148492) / 255.0, 0.0, 1.0)
+    }
+    let b = if temp >= 66.0 {
+        1.0
+    } else if temp <= 19.0 {
+        0.0
+    } else {
+        std.num.clamp((138.5177312231 * std.f64.ln(temp - 10.0) - 305.0447927307) / 255.0, 0.0, 1.0)
+    }
+    [r, g, b]
+}
+
+/// Convert color temperature in Kelvin to normalized linear RGB multipliers,
+/// anchored at `[1.0, 1.0, 1.0]` for standard 5600 K daylight.
+pub fn kelvin_to_rgb(kelvin: f32) -> [f32; 3] {
+    let c = kelvin_raw_rgb(kelvin.to_f64())
+    let ref_c = kelvin_raw_rgb(5600.0)
+    let r = if ref_c[0] > 1e-6 { c[0] / ref_c[0] } else { c[0] }
+    let g = if ref_c[1] > 1e-6 { c[1] / ref_c[1] } else { c[1] }
+    let b = if ref_c[2] > 1e-6 { c[2] / ref_c[2] } else { c[2] }
+    let mean = (r + g + b) / 3.0
+    let norm = if mean > 1e-6 { 1.0 / mean } else { 1.0 }
+    [
+        std.num.clamp(r * norm, 0.05, 4.0).to_f32(),
+        std.num.clamp(g * norm, 0.05, 4.0).to_f32(),
+        std.num.clamp(b * norm, 0.05, 4.0).to_f32(),
+    ]
+}
+
+/// Compute combined physical exposure multiplier from EV, ISO (base 800), and shutter angle (base 180 deg).
+pub fn exposure_linear_scale(exposure: ExposureBlock) -> f32 {
+    let ev_gain = std.f64.exp2(exposure.ev)
+    let iso_gain = exposure.iso.to_f64() / 800.0
+    let shutter_gain = exposure.shutter_angle_mdeg.to_f64() / 180000.0
+    std.num.clamp(ev_gain * iso_gain * shutter_gain, 0.0001, 10000.0).to_f32()
+}
+
+priv fn ren_add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn ren_sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn ren_mul3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
+}
+
+priv fn ren_scale3(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn ren_dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn ren_norm3(v: [f32; 3]) -> [f32; 3] {
+    let len = std.f32.sqrt(ren_dot3(v, v))
+    if len > 1e-8 { [v[0] / len, v[1] / len, v[2] / len] } else { [0.0, 0.0, 1.0] }
+}
+
+priv fn ren_lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let k = std.num.clamp(t, 0.0f32, 1.0f32)
+    let inv = 1.0f32 - k
+    [a[0] * inv + b[0] * k, a[1] * inv + b[1] * k, a[2] * inv + b[2] * k]
+}
+
+@overflow(wrap)
+priv fn ren_hash_u64(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15
+    let z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    let z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+priv fn ren_unit_f32(h: u64) -> f32 {
+    ((h >> 40) & 0xffffff).to_f32() / 16777216.0f32
+}
+
+priv fn ren_sky(scene: floki_film.FilmScene, dir: [f32; 3]) -> [f32; 3] {
+    let t = std.num.clamp(dir[1] * 0.5 + 0.5, 0.0f32, 1.0f32)
+    let base = ren_lerp3(scene.horizon, scene.sky, t)
+    let sun_dot = ren_dot3(dir, scene.sun_direction)
+    let sun_thresh = 0.996f32 - std.num.min(scene.sun_radius, 0.25f32) * 0.1
+    if sun_dot > sun_thresh {
+        let glow = (sun_dot - sun_thresh) / std.num.max(1.0f32 - sun_thresh, 1e-4f32)
+        return ren_add3(base, ren_scale3(scene.sun_color, glow * 0.5))
+    }
+    base
+}
+
+@derive(Copy)
+priv struct RenSurface {
+    priv pos: [f32; 3]
+    priv n: [f32; 3]
+    priv view_dir: [f32; 3]
+    priv albedo: [f32; 3]
+    priv rough: f32
+}
+
+priv fn ren_shade_point_light(surf: RenSurface, light_pos: [f32; 3], radiance: [f32; 3],
+    wrap: f32, check_shadow: bool, bvh: ResidentBvh, tris: [floki_film.FilmTriangle],
+    mut rays: u64, mut visited: u64) -> [f32; 3] {
+    let to_light = ren_sub3(light_pos, surf.pos)
+    let dist2 = ren_dot3(to_light, to_light)
+    let dist = std.f32.sqrt(std.num.max(dist2, 1e-6f32))
+    let l_dir = [to_light[0] / dist, to_light[1] / dist, to_light[2] / dist]
+    let ndl_raw = ren_dot3(surf.n, l_dir)
+    let ndl = std.num.clamp((ndl_raw + wrap) / (1.0f32 + wrap), 0.0f32, 1.0f32)
+    if ndl <= 0.0 { return [0.0, 0.0, 0.0] }
+    if check_shadow {
+        rays += 1
+        let shadow_o = ren_add3(surf.pos, ren_scale3(surf.n, 1e-3))
+        if bvh.occluded(tris, shadow_o, l_dir, 1e-3, std.num.max(dist - 1e-3, 2e-3), mut visited) {
+            return [0.0, 0.0, 0.0]
+        }
+    }
+    let atten = 1.0f32 / (1.0f32 + 0.15f32 * dist2)
+    let diff = ren_scale3(ren_mul3(surf.albedo, radiance), ndl * atten)
+    let half_v = ren_norm3(ren_add3(l_dir, surf.view_dir))
+    let ndh = std.num.clamp(ren_dot3(surf.n, half_v), 0.0f32, 1.0f32)
+    let shininess = 4.0 + (1.0 - surf.rough.to_f64()) * 48.0
+    let spec_k = std.f64.pow(ndh.to_f64(), shininess).to_f32() * (0.25f32 * (1.0f32 - surf.rough * 0.7f32))
+    ren_add3(diff, ren_scale3(radiance, spec_k * atten))
+}
+
+priv fn ren_shade_hit(scene: floki_film.FilmScene, bvh: ResidentBvh, lighting: LightingBlock,
+    ev_scale: f32, ray_o: [f32; 3], ray_d: [f32; 3], hit: ResidentRayHit,
+    mut rays: u64, mut visited: u64) -> [f32; 3] {
+    let tris = scene.triangles.view_of()
+    let tri = tris[hit.tri_index]
+    let w0 = 1.0f32 - hit.u - hit.v
+    let v0 = tri.vertices[0]
+    let v1 = tri.vertices[1]
+    let v2 = tri.vertices[2]
+    let albedo = [
+        v0.color[0] * w0 + v1.color[0] * hit.u + v2.color[0] * hit.v,
+        v0.color[1] * w0 + v1.color[1] * hit.u + v2.color[1] * hit.v,
+        v0.color[2] * w0 + v1.color[2] * hit.u + v2.color[2] * hit.v,
+    ]
+    if tri.surface == .Light {
+        return ren_scale3(albedo, ev_scale)
+    }
+    let rough = std.num.clamp(v0.roughness * w0 + v1.roughness * hit.u + v2.roughness * hit.v, 0.02f32, 1.0f32)
+    let raw_n = [
+        v0.normal[0] * w0 + v1.normal[0] * hit.u + v2.normal[0] * hit.v,
+        v0.normal[1] * w0 + v1.normal[1] * hit.u + v2.normal[1] * hit.v,
+        v0.normal[2] * w0 + v1.normal[2] * hit.u + v2.normal[2] * hit.v,
+    ]
+    let n = ren_norm3(raw_n)
+    let view_dir = [-ray_d[0], -ray_d[1], -ray_d[2]]
+    if ren_dot3(n, view_dir) < 0.0 {
+        n = [-n[0], -n[1], -n[2]]
+    }
+    let pos = ren_add3(ray_o, ren_scale3(ray_d, hit.t))
+    let surf = RenSurface { pos, n, view_dir, albedo, rough }
+
+    // Hemisphere ambient fill from sky and horizon.
+    let hemi = ren_lerp3(scene.horizon, scene.sky, n[1] * 0.5 + 0.5)
+    let color = ren_scale3(ren_mul3(albedo, hemi), 0.18)
+
+    // Primary key point light with BVH shadow test.
+    let key = ren_shade_point_light(surf, scene.light_position, scene.intensity, 0.0, true,
+        bvh, tris, mut rays, mut visited)
+    color = ren_add3(color, key)
+
+    // Directional sunlight with BVH shadow test.
+    let nds = std.num.clamp(ren_dot3(n, scene.sun_direction), 0.0f32, 1.0f32)
+    if nds > 0.0 {
+        rays += 1
+        let shadow_o = ren_add3(pos, ren_scale3(n, 1e-3))
+        if !bvh.occluded(tris, shadow_o, scene.sun_direction, 1e-3, 1e5, mut visited) {
+            let sun_diff = ren_scale3(ren_mul3(albedo, scene.sun_color), nds * 0.65)
+            let half_s = ren_norm3(ren_add3(scene.sun_direction, view_dir))
+            let ndh = std.num.clamp(ren_dot3(n, half_s), 0.0f32, 1.0f32)
+            let spec_s = std.f64.pow(ndh.to_f64(), 24.0).to_f32() * 0.15 * (1.0f32 - rough * 0.5f32)
+            color = ren_add3(color, ren_add3(sun_diff, ren_scale3(scene.sun_color, spec_s)))
+        }
+    }
+
+    // Scene lamps (authored lamps plus live fill and rim lamps injected by apply_lighting_to_scene).
+    for lamp in scene.lamps {
+        let contrib = ren_shade_point_light(surf, lamp.position, lamp.intensity, 0.35, false,
+            bvh, tris, mut rays, mut visited)
+        color = ren_add3(color, contrib)
+    }
+
+    // Grazing Fresnel rim term driven by lighting.rim_intensity.
+    if lighting.rim_intensity > 0.0 {
+        let ndv = std.num.clamp(ren_dot3(n, view_dir), 0.0f32, 1.0f32)
+        let rim = std.f64.pow((1.0 - ndv.to_f64()) + 0.12, 2.0).to_f32() * lighting.rim_intensity * ev_scale * 0.22
+        color = ren_add3(color, ren_scale3(albedo, rim))
+    }
+
+    // Homogeneous aerial perspective extinction from scene.haze.
+    if scene.haze > 0.0 {
+        let trans = std.f64.exp(-(scene.haze.to_f64() * hit.t.to_f64() * 0.25)).to_f32()
+        color = ren_lerp3(scene.horizon, color, trans)
+    }
+    color
+}
+
+priv fn ren_apply_denoise(linear: [[f32; 3]], width: u32, height: u32) -> Vec<[f32; 3]> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let out = Vec.with_capacity<[f32; 3]>(w * h)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let center = linear[y * w + x]
+            let acc = ren_scale3(center, 2.0)
+            let wsum = 2.0f32
+            if x > 0 {
+                acc = ren_add3(acc, linear[y * w + (x - 1)])
+                wsum += 1.0
+            }
+            if x + 1 < w {
+                acc = ren_add3(acc, linear[y * w + (x + 1)])
+                wsum += 1.0
+            }
+            if y > 0 {
+                acc = ren_add3(acc, linear[(y - 1) * w + x])
+                wsum += 1.0
+            }
+            if y + 1 < h {
+                acc = ren_add3(acc, linear[(y + 1) * w + x])
+                wsum += 1.0
+            }
+            out.push([acc[0] / wsum, acc[1] / wsum, acc[2] / wsum])
+        }
+    }
+    out
+}
+
+priv fn ren_grade_and_stock(rgb: [f32; 3], grade: GradeBlock) -> floki_color.Vec3 {
+    let r = std.f64.max(rgb[0].to_f64(), 0.0)
+    let g = std.f64.max(rgb[1].to_f64(), 0.0)
+    let b = std.f64.max(rgb[2].to_f64(), 0.0)
+    // White-balance temperature and tint in linear AP1.
+    let temp = grade.temperature.to_f64()
+    let tint = grade.tint.to_f64()
+    r *= std.f64.exp2(temp * 0.6 + tint * 0.15)
+    g *= std.f64.exp2(-tint * 0.45)
+    b *= std.f64.exp2(-temp * 0.6 + tint * 0.15)
+
+    // ASC-CDL lift, gain, gamma.
+    let gain = grade.gain.to_f64()
+    let lift = grade.lift.to_f64() * 0.25
+    let inv_gamma = 1.0 / std.num.clamp(grade.gamma.to_f64(), 0.2, 4.0)
+    r = std.f64.pow(std.f64.max(r * gain + lift, 0.0), inv_gamma)
+    g = std.f64.pow(std.f64.max(g * gain + lift, 0.0), inv_gamma)
+    b = std.f64.pow(std.f64.max(b * gain + lift, 0.0), inv_gamma)
+
+    // Contrast pivoted around 18% middle grey.
+    let contrast = grade.contrast.to_f64()
+    if std.f64.abs(contrast - 1.0) > 1e-6 {
+        r = if r > 0.0 { 0.18 * std.f64.pow(r / 0.18, contrast) } else { 0.0 }
+        g = if g > 0.0 { 0.18 * std.f64.pow(g / 0.18, contrast) } else { 0.0 }
+        b = if b > 0.0 { 0.18 * std.f64.pow(b / 0.18, contrast) } else { 0.0 }
+    }
+
+    // AP1 luminance saturation.
+    let luma = 0.2722287 * r + 0.6740818 * g + 0.0536895 * b
+    let sat = grade.saturation.to_f64()
+    r = std.f64.max(luma + (r - luma) * sat, 0.0)
+    g = std.f64.max(luma + (g - luma) * sat, 0.0)
+    b = std.f64.max(luma + (b - luma) * sat, 0.0)
+
+    // FilmStock look curve.
+    match grade.stock {
+        .Natural => {},
+        .Emulsion => {
+            r = r / (1.0 + 0.22 * r)
+            g = g / (1.0 + 0.22 * g)
+            b = b / (1.0 + 0.22 * b)
+        },
+        .Tape => {
+            let tl = 0.2722287 * r + 0.6740818 * g + 0.0536895 * b
+            r = (tl + (r - tl) * 0.78) * 1.06
+            g = tl + (g - tl) * 0.78
+            b = (tl + (b - tl) * 0.78) * 0.92
+        },
+        .Silver => {
+            let mono = 0.2722287 * r + 0.6740818 * g + 0.0536895 * b
+            r = mono
+            g = mono
+            b = mono
+        },
+        .Ink => {
+            r = std.f64.floor(r * 6.0 + 0.5) / 6.0
+            g = std.f64.floor(g * 6.0 + 0.5) / 6.0
+            b = std.f64.floor(b * 6.0 + 0.5) / 6.0
+        },
+        .Gouache => {
+            r *= 1.04
+            g *= 1.02
+            b *= 0.94
+        },
+        .Winter => {
+            r *= 0.90
+            g *= 0.98
+            b *= 1.14
+        },
+        .Daylight => {
+            r *= 1.05
+            g *= 1.03
+            b *= 1.00
+        },
+        .Studio => {
+            r *= 1.02
+            g *= 1.00
+            b *= 0.97
+        },
+        .Engraving => {
+            let e = std.f64.pow(0.2722287 * r + 0.6740818 * g + 0.0536895 * b, 1.25)
+            r = e * 1.02
+            g = e * 0.98
+            b = e * 0.90
+        },
+        .Atelier => {
+            r *= 1.08
+            g *= 1.01
+            b *= 0.91
+        },
+        .Lagoon => {
+            r *= 0.88
+            g *= 1.06
+            b *= 1.10
+        },
+        .Track => {
+            r *= 1.06
+            g *= 0.98
+            b *= 0.94
+        },
+        .Quarry => {
+            r *= 0.96
+            g *= 0.95
+            b *= 0.99
+        },
+        .Droplet => {
+            r *= 0.92
+            g *= 1.02
+            b *= 1.08
+        },
+    }
+    floki_color.Vec3.new(r, g, b)
+}
+
+priv fn quantize_u8(v: f64) -> u8 {
+    let clamped = std.num.clamp(v, 0.0, 1.0)
+    (clamped * 255.0 + 0.5).to_u64().to_u8()
+}
+
+/// Raytrace `scene` through the retained `bvh` using the live lens, lighting,
+/// exposure, color grade, stock, and display view, returning real linear RGB,
+/// RGBA8 pixels, and the SHA-256 of the actual RGBA8 bytes.
+pub fn render_resident_preview(scene: floki_film.FilmScene, bvh: ResidentBvh,
+    lighting: LightingBlock, exposure: ExposureBlock, grade: GradeBlock, view_name: str,
+    seed: u64, width: u32, height: u32, samples: u32, max_pixels: u64 = MAX_RESIDENT_PREVIEW_PIXELS)
+    -> ResidentPreviewBuffer fails { ResidentParamError } {
+    if width < 8 || width > 8192 || width % 2 != 0 {
+        fail param_err("preview.width", "invalid preview width $width",
+            "Use an even preview width between 8 and 8192.")
+    }
+    if height < 8 || height > 8192 || height % 2 != 0 {
+        fail param_err("preview.height", "invalid preview height $height",
+            "Use an even preview height between 8 and 8192.")
+    }
+    if samples == 0 || samples > floki_film_show.PARAMS_MAX_SAMPLES {
+        fail param_err("preview.samples", "invalid preview sample count $samples",
+            "Set preview samples between 1 and ${floki_film_show.PARAMS_MAX_SAMPLES}.")
+    }
+    let pixel_count = width.to_u64() * height.to_u64()
+    if pixel_count > max_pixels {
+        fail param_err("preview.budget", "preview extent ${width}x${height} exceeds pixel budget $max_pixels",
+            "Reduce preview_width or raise the preview pixel budget.")
+    }
+    if !scene.valid() {
+        fail param_err("preview.scene", "live FilmScene failed physical validation",
+            "Ensure lens, lights, triangles, and volume fields satisfy FilmScene.valid().")
+    }
+    if bvh.leaf_count != scene.triangles.len() || (!scene.triangles.is_empty() && bvh.nodes.is_empty()) {
+        fail param_err("preview.bvh", "retained BVH is out of sync with live scene geometry",
+            "Rebuild or refit the retained BVH before calling render_preview.")
+    }
+    let .Some(display_view) = floki_film_show.parse_view(view_name) else {
+        fail param_err("preview.view", "unknown display view '$view_name'",
+            "Use a canonical floki_color view such as srgb, rec709, agx, or display-p3.")
+    }
+
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let aspect = w.to_f32() / h.to_f32()
+    let half_y = scene.lens.half_tan
+    let half_x = half_y * aspect
+    let inv_w = 1.0f32 / w.to_f32()
+    let inv_h = 1.0f32 / h.to_f32()
+    let inv_s = 1.0f32 / samples.to_f32()
+    let ev_scale = exposure_linear_scale(exposure)
+    let linear_raw = Vec.with_capacity<[f32; 3]>(pixel_count)
+    let tris = scene.triangles.view_of()
+    let hit_pixels: u64 = 0
+    let rays_traced: u64 = 0
+    let nodes_visited: u64 = 0
+
+    for py in 0u64..h {
+        for px in 0u64..w {
+            let acc: [f32; 3] = [0.0, 0.0, 0.0]
+            let pixel_hit = false
+            for s in 0u64..samples.to_u64() {
+                let h1 = ren_hash_u64(seed ^ (px * 73856093) ^ (py * 19349663) ^ (s * 83492791))
+                let h2 = ren_hash_u64(h1 ^ 0x517cc1b727220a95)
+                let jx = if samples == 1 { 0.5f32 } else { ren_unit_f32(h1) }
+                let jy = if samples == 1 { 0.5f32 } else { ren_unit_f32(h2) }
+                let ndc_x = ((px.to_f32() + jx) * inv_w) * 2.0f32 - 1.0f32
+                let ndc_y = 1.0f32 - ((py.to_f32() + jy) * inv_h) * 2.0f32
+                let pinhole_dir = ren_norm3([
+                    scene.lens.forward[0] + scene.lens.right[0] * (ndc_x * half_x) + scene.lens.up[0] * (ndc_y * half_y),
+                    scene.lens.forward[1] + scene.lens.right[1] * (ndc_x * half_x) + scene.lens.up[1] * (ndc_y * half_y),
+                    scene.lens.forward[2] + scene.lens.right[2] * (ndc_x * half_x) + scene.lens.up[2] * (ndc_y * half_y),
+                ])
+                let ray_o = scene.lens.eye
+                let ray_d = pinhole_dir
+                if scene.lens.aperture > 0.0 {
+                    let h3 = ren_hash_u64(h2 ^ 0x94d049bb133111eb)
+                    let h4 = ren_hash_u64(h3 ^ 0xbf58476d1ce4e5b9)
+                    let r_disk = std.f32.sqrt(ren_unit_f32(h3)) * scene.lens.aperture
+                    let angle = ren_unit_f32(h4).to_f64() * 2.0 * std.f64.PI
+                    let (sa, ca) = std.f64.sin_cos(angle)
+                    let ox = (ca * r_disk.to_f64()).to_f32()
+                    let oy = (sa * r_disk.to_f64()).to_f32()
+                    let focus_pt = ren_add3(scene.lens.eye, ren_scale3(pinhole_dir, scene.lens.focus))
+                    ray_o = ren_add3(scene.lens.eye,
+                        ren_add3(ren_scale3(scene.lens.right, ox), ren_scale3(scene.lens.up, oy)))
+                    ray_d = ren_norm3(ren_sub3(focus_pt, ray_o))
+                }
+                rays_traced += 1
+                match bvh.trace_closest(tris, ray_o, ray_d, 1e-4, 1e5, mut nodes_visited) {
+                    .Some(hit) => {
+                        pixel_hit = true
+                        let sample_rgb = ren_shade_hit(scene, bvh, lighting, ev_scale,
+                            ray_o, ray_d, hit, mut rays_traced, mut nodes_visited)
+                        acc = ren_add3(acc, sample_rgb)
+                    },
+                    .None => {
+                        acc = ren_add3(acc, ren_sky(scene, ray_d))
+                    },
+                }
+            }
+            if pixel_hit { hit_pixels += 1 }
+            linear_raw.push(ren_scale3(acc, inv_s))
+        }
+    }
+
+    let linear_rgb = if exposure.denoise {
+        ren_apply_denoise(linear_raw.view_of(), width, height)
+    } else {
+        move linear_raw
+    }
+    let rgba8 = Vec.with_capacity<u8>(pixel_count * 4)
+    for px_rgb in linear_rgb {
+        let graded = ren_grade_and_stock(px_rgb, grade)
+        let disp = display_view.apply(graded)
+        rgba8.push(quantize_u8(disp.x))
+        rgba8.push(quantize_u8(disp.y))
+        rgba8.push(quantize_u8(disp.z))
+        rgba8.push(255)
+    }
+    let sha256 = floki_verify.origin_digest(rgba8.view_of())
+    ResidentPreviewBuffer {
+        width,
+        height,
+        samples,
+        linear_rgb: move linear_rgb,
+        rgba8: move rgba8,
+        sha256,
+        hit_pixels,
+        rays_traced,
+        bvh_nodes_traversed: nodes_visited,
+    }
+}

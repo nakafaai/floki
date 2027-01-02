@@ -1,0 +1,387 @@
+/// HPA* hierarchical cluster-border portal graph construction and compatibility checks.
+namespace floki_ai_nav
+
+/// Precomputed abstract cluster aligned to `floki_graph.CellCoord`.
+@derive(Eq, std.Json)
+pub struct HpaCluster {
+    pub coord: floki_graph.CellCoord
+    pub polys: Vec<u64> = []
+    pub portal_nodes: Vec<u64> = []
+}
+
+/// Weighted abstract edge between two HPA* portal nodes (intra-cluster or inter-cluster).
+@derive(Copy, Eq, std.Json)
+pub struct HpaEdge {
+    pub to_node: u64
+    pub cost: f64
+    pub is_inter_cluster: bool
+    pub off_mesh_link: Option<u64> = .None
+}
+
+/// Border portal node anchored to one polygon inside one `HpaCluster`.
+@derive(Eq, std.Json)
+pub struct HpaPortalNode {
+    pub id: u64
+    pub cluster_idx: u64
+    pub poly_idx: u64
+    pub position: floki_math.Vec3
+    pub edges: Vec<HpaEdge> = []
+}
+
+/// Hierarchical path result combining abstract cluster transitions and refined Funnel waypoints.
+@derive(Eq, std.Json)
+pub struct HpaPathResult {
+    pub clusters_visited: Vec<floki_graph.CellCoord>
+    pub portal_nodes: Vec<u64>
+    pub abstract_cost: f64
+    pub refined_waypoints: Vec<StraightWaypoint>
+    pub reached_goal: bool
+}
+
+/// Multi-cluster HPA* abstract graph with precomputed directed intra-cluster portal distances
+/// bound to a specific `NavMesh` revision/fingerprint and `NavQueryFilter` fingerprint.
+@derive(Eq, std.Json)
+pub struct HpaGraph {
+    pub cluster_size_mm: i64
+    pub clusters: Vec<HpaCluster>
+    pub poly_cluster: Vec<u64>
+    pub nodes: Vec<HpaPortalNode>
+    pub mesh_revision: u64 = 0
+    pub mesh_fingerprint: str = ""
+    pub filter_fingerprint: str = ""
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct TransitionPartitionKey {
+    priv c_a: u64
+    priv c_b: u64
+    priv comp_a: u64
+    priv comp_b: u64
+    priv area_a: u8
+    priv area_b: u8
+}
+
+priv fn vec3_to_point_mm(p: floki_math.Vec3) -> floki_graph.PointMm {
+    floki_graph.point_mm(
+        std.f64.floor(p.x * 1000.0 + 0.5).to_i64(),
+        std.f64.floor(p.y * 1000.0 + 0.5).to_i64(),
+        std.f64.floor(p.z * 1000.0 + 0.5).to_i64(),
+    )
+}
+
+/// Check whether `hpa` matches the live `mesh` topology/revision and complete `filter`.
+pub fn HpaGraph.is_compatible(hpa: HpaGraph, mesh: NavMesh, filter: NavQueryFilter) -> bool {
+    hpa.mesh_revision == mesh.revision &&
+        hpa.mesh_fingerprint == mesh.topology_fingerprint() &&
+        hpa.filter_fingerprint == filter.fingerprint()
+}
+
+priv fn verify_corridor_steps(
+    mesh: NavMesh,
+    steps: [CorridorStep],
+    filter: NavQueryFilter,
+    start_poly: u64,
+    goal_poly: u64,
+) -> bool {
+    if steps.len() == 0 { return false }
+    let n = mesh.polys.len()
+    if steps[0].poly_idx != start_poly || steps[steps.len() - 1].poly_idx != goal_poly {
+        return false
+    }
+    for i in 0u64..steps.len() {
+        let p = steps[i].poly_idx
+        if p >= n || !filter.allows(mesh.polys[p].area) { return false }
+        if i == 0 { continue }
+        let prev = steps[i - 1].poly_idx
+        match steps[i].via_off_mesh_link {
+            .Some(li) => {
+                if li >= mesh.off_mesh_links.len() { return false }
+                let link = mesh.off_mesh_links[li]
+                if !filter.allows(link.area) { return false }
+                let fwd_ok = link.start_poly == .Some(prev) && link.end_poly == .Some(p)
+                let rev_ok = link.bidirectional && link.end_poly == .Some(prev) && link.start_poly == .Some(p)
+                if !fwd_ok && !rev_ok { return false }
+            },
+            .None => {
+                if mesh.shared_portal(prev, p).is_none() { return false }
+            },
+        }
+    }
+    true
+}
+
+priv fn hpa_clusters_from_steps(
+    hpa: HpaGraph, steps: [CorridorStep], c_start: u64, c_goal: u64,
+) -> Vec<floki_graph.CellCoord> {
+    let out: Vec<floki_graph.CellCoord> = [hpa.clusters[c_start].coord]
+    for i in 0u64..steps.len() {
+        let cc = hpa.clusters[hpa.poly_cluster[steps[i].poly_idx]].coord
+        if out[out.len() - 1] != cc {
+            out.push(cc)
+        }
+    }
+    let cg = hpa.clusters[c_goal].coord
+    if out[out.len() - 1] != cg {
+        out.push(cg)
+    }
+    out
+}
+
+/// Build an HPA* hierarchical cluster-border portal graph aligned with `floki_graph.CellCoord`
+/// cells of side `cluster_size_m` metres, partitioning crossings by local connected components
+/// and traversal areas, and precomputing directed intra-cluster distances independently.
+pub fn HpaGraph.build(
+    mesh: NavMesh, cluster_size_m: f64, filter: NavQueryFilter,
+) -> HpaGraph fails { floki_core.FlokiError } {
+    filter.validate()?
+    validate_mesh_off_mesh_links(mesh)?
+    if !std.f64.is_finite(cluster_size_m) || cluster_size_m <= 0.1 {
+        fail .Invalid { field: "hpa.cluster_size_m" }
+    }
+    let cluster_size_mm = std.f64.floor(cluster_size_m * 1000.0 + 0.5).to_i64()
+    if cluster_size_mm <= 0 { fail .Invalid { field: "hpa.cluster_size_mm" } }
+
+    let coord_to_idx = Map.new<floki_graph.CellCoord, u64>()
+    let clusters: Vec<HpaCluster> = []
+    let poly_cluster = Vec.filled<u64>(mesh.polys.len(), 0)
+
+    for pi in 0u64..mesh.polys.len() {
+        let center = mesh.poly_center(pi)
+        let coord = floki_graph.cell_of_point(vec3_to_point_mm(center), cluster_size_mm)?
+        let cidx = match coord_to_idx.lookup(coord) {
+            .Some(existing) => existing,
+            .None => {
+                let id = clusters.len()
+                clusters.push(HpaCluster { coord })
+                coord_to_idx.insert(coord, id)
+                id
+            },
+        }
+        poly_cluster[pi] = cidx
+        clusters[cidx].polys.push(pi)
+    }
+
+    // Compute local intra-cluster shared-edge connected components so crossings separated by a
+    // wall inside either cluster are never collapsed together by proximity.
+    let local_comp = Vec.filled<u64>(mesh.polys.len(), 0)
+    let next_comp: u64 = 1
+    for pi in 0u64..mesh.polys.len() {
+        if local_comp[pi] != 0 || !filter.allows(mesh.polys[pi].area) { continue }
+        let cid = next_comp
+        next_comp += 1
+        let c_home = poly_cluster[pi]
+        let queue: Vec<u64> = [pi]
+        local_comp[pi] = cid
+        let head: u64 = 0
+        while head < queue.len() {
+            let cur = queue[head]
+            head += 1
+            for nb_opt in mesh.polys[cur].neighbors {
+                let .Some(nb) = nb_opt else { continue }
+                if nb >= mesh.polys.len() { fail .Invalid { field: "navmesh.neighbor" } }
+                if local_comp[nb] == 0 && poly_cluster[nb] == c_home && filter.allows(mesh.polys[nb].area) {
+                    local_comp[nb] = cid
+                    queue.push(nb)
+                }
+            }
+        }
+    }
+
+    let nodes: Vec<HpaPortalNode> = []
+
+    // 1. Discover cross-cluster shared-edge portals partitioned by (clusters, local components, areas).
+    let pair_seen = Map.new<TransitionPartitionKey, Vec<(u64, u64, floki_math.Vec3)>>()
+    for pi in 0u64..mesh.polys.len() {
+        let poly = mesh.polys[pi]
+        if !filter.allows(poly.area) { continue }
+        let ca = poly_cluster[pi]
+        let nv = poly.verts.len()
+        for ei in 0u64..nv {
+            let .Some(pj) = poly.neighbors[ei] else { continue }
+            if pj >= mesh.polys.len() { fail .Invalid { field: "navmesh.neighbor" } }
+            if pi >= pj || !filter.allows(mesh.polys[pj].area) { continue }
+            let cb = poly_cluster[pj]
+            if ca == cb { continue }
+            let va = mesh.vertices[poly.verts[ei]]
+            let vb = mesh.vertices[poly.verts[(ei + 1) % nv]]
+            let mid = va.lerp(vb, 0.5)
+            let key = if ca < cb {
+                TransitionPartitionKey {
+                    c_a: ca,
+                    c_b: cb,
+                    comp_a: local_comp[pi],
+                    comp_b: local_comp[pj],
+                    area_a: poly.area.to_u8(),
+                    area_b: mesh.polys[pj].area.to_u8(),
+                }
+            } else {
+                TransitionPartitionKey {
+                    c_a: cb,
+                    c_b: ca,
+                    comp_a: local_comp[pj],
+                    comp_b: local_comp[pi],
+                    area_a: mesh.polys[pj].area.to_u8(),
+                    area_b: poly.area.to_u8(),
+                }
+            }
+            let entry = if ca < cb { (pi, pj, mid) } else { (pj, pi, mid) }
+            let list = pair_seen.remove(key) ?? []
+            list.push(entry)
+            pair_seen.insert(key, move list)
+        }
+    }
+
+    for key in pair_seen.keys_view() {
+        let transitions = pair_seen.get_cloned(key) ?? []
+        if transitions.is_empty() { continue }
+        let used = Vec.filled<bool>(transitions.len(), false)
+        for i in 0u64..transitions.len() {
+            if used[i] { continue }
+            used[i] = true
+            let group: Vec<u64> = [i]
+            let head: u64 = 0
+            while head < group.len() {
+                let gi = group[head]
+                head += 1
+                let (_, _, gp) = transitions[gi]
+                for j in 0u64..transitions.len() {
+                    if used[j] { continue }
+                    let (_, _, jp) = transitions[j]
+                    if jp.sub(gp).length() <= 2.5 {
+                        used[j] = true
+                        group.push(j)
+                    }
+                }
+            }
+            let avg = floki_math.vec3(0.0, 0.0, 0.0)
+            for gi in group {
+                let (_, _, p) = transitions[gi]
+                avg = avg.add(p)
+            }
+            avg = avg.scale(1.0 / group.len().to_f64())
+            let rep = group[0]
+            let best_d2 = 1e30
+            for gi in group {
+                let (_, _, p) = transitions[gi]
+                let d = p.sub(avg)
+                let d2 = d.dot(d)
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    rep = gi
+                }
+            }
+
+            let (pa, pb, pos) = transitions[rep]
+            let id_a = nodes.len()
+            let id_b = id_a + 1
+            let step_cost = 0.01 * std.f64.min(
+                filter.area_cost(mesh.polys[pa].area),
+                filter.area_cost(mesh.polys[pb].area),
+            )
+            nodes.push(HpaPortalNode {
+                id: id_a,
+                cluster_idx: key.c_a,
+                poly_idx: pa,
+                position: pos,
+                edges: [HpaEdge { to_node: id_b, cost: step_cost, is_inter_cluster: true }],
+            })
+            nodes.push(HpaPortalNode {
+                id: id_b,
+                cluster_idx: key.c_b,
+                poly_idx: pb,
+                position: pos,
+                edges: [HpaEdge { to_node: id_a, cost: step_cost, is_inter_cluster: true }],
+            })
+            clusters[key.c_a].portal_nodes.push(id_a)
+            clusters[key.c_b].portal_nodes.push(id_b)
+        }
+    }
+
+    // 2. Add cross-cluster Off-Mesh Links as abstract inter-cluster edges.
+    for li in 0u64..mesh.off_mesh_links.len() {
+        let link = mesh.off_mesh_links[li]
+        if !filter.allows(link.area) { continue }
+        let .Some(sp) = link.start_poly else { continue }
+        let .Some(ep) = link.end_poly else { continue }
+        if !filter.allows(mesh.polys[sp].area) || !filter.allows(mesh.polys[ep].area) { continue }
+        let ca = poly_cluster[sp]
+        let cb = poly_cluster[ep]
+        if ca == cb { continue }
+        let jump_cost = match link.cost_override {
+            .Some(c) => c,
+            .None => link.end.sub(link.start).length() * filter.area_cost(link.area),
+        }
+        if !std.f64.is_finite(jump_cost) || jump_cost < 0.0 {
+            fail .Invalid { field: "navmesh.off_mesh_link.cost" }
+        }
+        let id_a = nodes.len()
+        let id_b = id_a + 1
+        let edges_a: Vec<HpaEdge> = [HpaEdge {
+            to_node: id_b,
+            cost: jump_cost,
+            is_inter_cluster: true,
+            off_mesh_link: .Some(li),
+        }]
+        let edges_b: Vec<HpaEdge> = []
+        if link.bidirectional {
+            edges_b.push(HpaEdge {
+                to_node: id_a,
+                cost: jump_cost,
+                is_inter_cluster: true,
+                off_mesh_link: .Some(li),
+            })
+        }
+        nodes.push(HpaPortalNode {
+            id: id_a, cluster_idx: ca, poly_idx: sp, position: link.start, edges: move edges_a,
+        })
+        nodes.push(HpaPortalNode {
+            id: id_b, cluster_idx: cb, poly_idx: ep, position: link.end, edges: move edges_b,
+        })
+        clusters[ca].portal_nodes.push(id_a)
+        clusters[cb].portal_nodes.push(id_b)
+    }
+
+    // 3. Precompute exact DIRECTED intra-cluster shortest distances independently for every
+    //    ordered portal pair (na -> nb) so one-way intra-cluster links are never mirrored.
+    for ci in 0u64..clusters.len() {
+        let p_nodes = clusters[ci].portal_nodes.clone()
+        if p_nodes.len() < 2 { continue }
+        let mask = Set.new<u64>()
+        for pid in clusters[ci].polys { let _ = mask.insert(pid) }
+
+        for i in 0u64..p_nodes.len() {
+            for j in 0u64..p_nodes.len() {
+                if i == j { continue }
+                let na = p_nodes[i]
+                let nb = p_nodes[j]
+                let corr = astar_corridor_between_polys(
+                    mesh,
+                    nodes[na].poly_idx,
+                    nodes[na].position,
+                    nodes[nb].poly_idx,
+                    nodes[nb].position,
+                    filter,
+                    8192,
+                    .Some(mask.clone()),
+                    true,
+                )?
+                if corr.reached_goal &&
+                    verify_corridor_steps(mesh, corr.steps.view_of(), filter, nodes[na].poly_idx, nodes[nb].poly_idx) {
+                    nodes[na].edges.push(HpaEdge {
+                        to_node: nb, cost: corr.total_cost, is_inter_cluster: false,
+                    })
+                }
+            }
+        }
+    }
+
+    HpaGraph {
+        cluster_size_mm,
+        clusters: move clusters,
+        poly_cluster: move poly_cluster,
+        nodes: move nodes,
+        mesh_revision: mesh.revision,
+        mesh_fingerprint: mesh.topology_fingerprint(),
+        filter_fingerprint: filter.fingerprint(),
+    }
+}

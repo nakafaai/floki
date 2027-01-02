@@ -1,0 +1,298 @@
+/// Hierarchical HPA* runtime search, corridor refinement, and flat A* fallback.
+namespace floki_ai_nav
+
+/// Hierarchical HPA* path query across `WorldPartition`-style clusters with automatic
+/// staleness rebuild, strict crossing/corridor validation, flat fallback, and Funnel refinement.
+pub fn HpaGraph.find_hierarchical_path(
+    hpa: HpaGraph,
+    mesh: NavMesh,
+    start: floki_math.Vec3,
+    goal: floki_math.Vec3,
+    half_extents: floki_math.Vec3,
+    filter: NavQueryFilter,
+) -> HpaPathResult fails { floki_core.FlokiError } {
+    filter.validate()?
+    validate_mesh_off_mesh_links(mesh)?
+    let active_hpa = if hpa.is_compatible(mesh, filter) {
+        hpa
+    } else {
+        let cluster_m = hpa.cluster_size_mm.to_f64() / 1000.0
+        HpaGraph.build(mesh, cluster_m, filter)?
+    }
+
+    let query = NavMeshQuery.new()
+    let .Some(sh) = query.find_nearest_poly(mesh, start, half_extents, filter) else {
+        fail .Invalid { field: "hpa.start" }
+    }
+    let .Some(gh) = query.find_nearest_poly(mesh, goal, half_extents, filter) else {
+        fail .Invalid { field: "hpa.goal" }
+    }
+
+    let c_start = active_hpa.poly_cluster[sh.poly_idx]
+    let c_goal = active_hpa.poly_cluster[gh.poly_idx]
+
+    // Fast path: start and goal inside the same cluster with direct intra-cluster connectivity.
+    if c_start == c_goal {
+        let mask = Set.new<u64>()
+        for pid in active_hpa.clusters[c_start].polys { let _ = mask.insert(pid) }
+        let direct = astar_corridor_between_polys(
+            mesh, sh.poly_idx, sh.point, gh.poly_idx, gh.point, filter, 8192, .Some(mask), true,
+        )?
+        if direct.reached_goal &&
+            verify_corridor_steps(mesh, direct.steps.view_of(), filter, sh.poly_idx, gh.poly_idx) {
+            let straight = find_straight_path(mesh, sh.point, gh.point, direct.steps.view_of())
+            return HpaPathResult {
+                clusters_visited: [active_hpa.clusters[c_start].coord],
+                portal_nodes: [],
+                abstract_cost: direct.total_cost,
+                refined_waypoints: move straight,
+                reached_goal: true,
+            }
+        }
+    }
+
+    // Build augmented abstract search with temporary start_node (n) and goal_node (n + 1).
+    let base_n = active_hpa.nodes.len()
+    let start_id = base_n
+    let goal_id = base_n + 1
+    let total_n = base_n + 2
+
+    let start_edges: Vec<HpaEdge> = []
+    let start_mask = Set.new<u64>()
+    for pid in active_hpa.clusters[c_start].polys { let _ = start_mask.insert(pid) }
+    for pn in active_hpa.clusters[c_start].portal_nodes {
+        let node = active_hpa.nodes[pn]
+        if !filter.allows(mesh.polys[node.poly_idx].area) { continue }
+        let corr = astar_corridor_between_polys(
+            mesh, sh.poly_idx, sh.point, node.poly_idx, node.position,
+            filter, 8192, .Some(start_mask.clone()), true,
+        )?
+        if corr.reached_goal &&
+            verify_corridor_steps(mesh, corr.steps.view_of(), filter, sh.poly_idx, node.poly_idx) {
+            start_edges.push(HpaEdge { to_node: pn, cost: corr.total_cost, is_inter_cluster: false })
+        }
+    }
+
+    let to_goal_cost = Map.new<u64, f64>()
+    let goal_mask = Set.new<u64>()
+    for pid in active_hpa.clusters[c_goal].polys { let _ = goal_mask.insert(pid) }
+    for pn in active_hpa.clusters[c_goal].portal_nodes {
+        let node = active_hpa.nodes[pn]
+        if !filter.allows(mesh.polys[node.poly_idx].area) { continue }
+        let corr = astar_corridor_between_polys(
+            mesh, node.poly_idx, node.position, gh.poly_idx, gh.point,
+            filter, 8192, .Some(goal_mask.clone()), true,
+        )?
+        if corr.reached_goal &&
+            verify_corridor_steps(mesh, corr.steps.view_of(), filter, node.poly_idx, gh.poly_idx) {
+            to_goal_cost.insert(pn, corr.total_cost)
+        }
+    }
+
+    let h_scale = compute_heuristic_scale(mesh, filter)?
+    let inf = 1e30
+    let g_score = Vec.filled<f64>(total_n, inf)
+    let closed = Vec.filled<bool>(total_n, false)
+    let parent = Vec.filled<Option<u64>>(total_n, .None)
+
+    g_score[start_id] = 0.0
+    let open = MinHeap {}
+    min_heap_push(mut open, gh.point.sub(sh.point).length() * h_scale, start_id)
+
+    let reached = false
+    while true {
+        let .Some(top) = min_heap_pop(mut open) else { break }
+        let u = top.id
+        if closed[u] { continue }
+        closed[u] = true
+        if u == goal_id {
+            reached = true
+            break
+        }
+
+        if u == start_id {
+            for e in start_edges {
+                let v = e.to_node
+                if closed[v] { continue }
+                let ng = g_score[u] + e.cost
+                let f_val = ng + gh.point.sub(active_hpa.nodes[v].position).length() * h_scale
+                if !std.f64.is_finite(f_val) { fail .Invalid { field: "hpa.nonfinite_cost" } }
+                if ng + 1e-12 < g_score[v] {
+                    g_score[v] = ng
+                    parent[v] = .Some(u)
+                    min_heap_push(mut open, f_val, v)
+                }
+            }
+        } else if u < base_n {
+            for e in active_hpa.nodes[u].edges {
+                let v = e.to_node
+                if closed[v] || v >= base_n { continue }
+                if !filter.allows(mesh.polys[active_hpa.nodes[v].poly_idx].area) { continue }
+                if e.off_mesh_link is .Some(li) {
+                    if li >= mesh.off_mesh_links.len() { continue }
+                    if !filter.allows(mesh.off_mesh_links[li].area) { continue }
+                }
+                let ng = g_score[u] + e.cost
+                let f_val = ng + gh.point.sub(active_hpa.nodes[v].position).length() * h_scale
+                if !std.f64.is_finite(f_val) { fail .Invalid { field: "hpa.nonfinite_cost" } }
+                if ng + 1e-12 < g_score[v] {
+                    g_score[v] = ng
+                    parent[v] = .Some(u)
+                    min_heap_push(mut open, f_val, v)
+                }
+            }
+            if to_goal_cost.lookup(u) is .Some(gc) {
+                let ng = g_score[u] + gc
+                if !std.f64.is_finite(ng) { fail .Invalid { field: "hpa.nonfinite_cost" } }
+                if ng + 1e-12 < g_score[goal_id] {
+                    g_score[goal_id] = ng
+                    parent[goal_id] = .Some(u)
+                    min_heap_push(mut open, ng, goal_id)
+                }
+            }
+        }
+    }
+
+    if reached {
+        // Reconstruct abstract portal node sequence.
+        let rev_nodes: Vec<u64> = []
+        let cur = goal_id
+        while cur != start_id {
+            if cur < base_n { rev_nodes.push(cur) }
+            let .Some(p) = parent[cur] else { break }
+            cur = p
+        }
+        let portal_seq: Vec<u64> = []
+        let ri = rev_nodes.len()
+        while ri > 0 {
+            ri -= 1
+            portal_seq.push(rev_nodes[ri])
+        }
+
+        // Refine hierarchical portal sequence into a verified polygon corridor and run Funnel.
+        let combined: Vec<CorridorStep> = []
+        let cur_poly = sh.poly_idx
+        let cur_pos = sh.point
+        let refine_ok = for idx in 0u64..portal_seq.len() {
+            let pn = portal_seq[idx]
+            let node = active_hpa.nodes[pn]
+            let c_idx = node.cluster_idx
+            if active_hpa.poly_cluster[cur_poly] == c_idx {
+                let mask = Set.new<u64>()
+                for pid in active_hpa.clusters[c_idx].polys { let _ = mask.insert(pid) }
+                let seg = astar_corridor_between_polys(
+                    mesh, cur_poly, cur_pos, node.poly_idx, node.position, filter, 8192, .Some(mask), true,
+                )?
+                if !seg.reached_goal || seg.steps.is_empty() ||
+                    seg.steps[seg.steps.len() - 1].poly_idx != node.poly_idx {
+                    break false
+                }
+                for si in 0u64..seg.steps.len() {
+                    if !combined.is_empty() && si == 0 &&
+                        combined[combined.len() - 1].poly_idx == seg.steps[0].poly_idx {
+                        continue
+                    }
+                    combined.push(seg.steps[si].clone())
+                }
+                cur_poly = node.poly_idx
+                cur_pos = node.position
+            } else {
+                if idx == 0 { break false }
+                let prev_pn = portal_seq[idx - 1]
+                let edge_found = false
+                let link_opt: Option<u64> = .None
+                for e in active_hpa.nodes[prev_pn].edges {
+                    if e.to_node == pn {
+                        edge_found = true
+                        link_opt = e.off_mesh_link
+                        break
+                    }
+                }
+                if !edge_found || !filter.allows(mesh.polys[node.poly_idx].area) {
+                    break false
+                }
+                match link_opt {
+                    .Some(li) => {
+                        if li >= mesh.off_mesh_links.len() { break false }
+                        let link = mesh.off_mesh_links[li]
+                        let fwd_ok = link.start_poly == .Some(cur_poly) && link.end_poly == .Some(node.poly_idx)
+                        let rev_ok = link.bidirectional &&
+                            link.end_poly == .Some(cur_poly) &&
+                            link.start_poly == .Some(node.poly_idx)
+                        if !filter.allows(link.area) || (!fwd_ok && !rev_ok) { break false }
+                    },
+                    .None => {
+                        if mesh.shared_portal(cur_poly, node.poly_idx).is_none() { break false }
+                    },
+                }
+                combined.push(CorridorStep {
+                    poly_idx: node.poly_idx,
+                    area: mesh.polys[node.poly_idx].area,
+                    via_off_mesh_link: link_opt,
+                    link_entry: cur_pos,
+                    link_exit: node.position,
+                })
+                cur_poly = node.poly_idx
+                cur_pos = node.position
+            }
+        } else {
+            true
+        }
+
+        if refine_ok {
+            let final_mask = Set.new<u64>()
+            for pid in active_hpa.clusters[c_goal].polys { let _ = final_mask.insert(pid) }
+            let tail = astar_corridor_between_polys(
+                mesh, cur_poly, cur_pos, gh.poly_idx, gh.point, filter, 8192, .Some(final_mask), true,
+            )?
+            if !tail.reached_goal || tail.steps.is_empty() ||
+                tail.steps[tail.steps.len() - 1].poly_idx != gh.poly_idx {
+                refine_ok = false
+            } else {
+                for si in 0u64..tail.steps.len() {
+                    if !combined.is_empty() && si == 0 &&
+                        combined[combined.len() - 1].poly_idx == tail.steps[0].poly_idx {
+                        continue
+                    }
+                    combined.push(tail.steps[si].clone())
+                }
+            }
+        }
+
+        if refine_ok && verify_corridor_steps(mesh, combined.view_of(), filter, sh.poly_idx, gh.poly_idx) {
+            let clusters_visited = hpa_clusters_from_steps(active_hpa, combined.view_of(), c_start, c_goal)
+            let refined = find_straight_path(mesh, sh.point, gh.point, combined.view_of())
+            return HpaPathResult {
+                clusters_visited: move clusters_visited,
+                portal_nodes: move portal_seq,
+                abstract_cost: g_score[goal_id],
+                refined_waypoints: move refined,
+                reached_goal: true,
+            }
+        }
+    }
+
+    // Abstract search or refinement failed: fall back to exact flat polygon-state A* query.
+    let flat = astar_corridor_between_polys(
+        mesh, sh.poly_idx, sh.point, gh.poly_idx, gh.point, filter, query.max_nodes, .None, true,
+    )?
+    if flat.reached_goal && verify_corridor_steps(mesh, flat.steps.view_of(), filter, sh.poly_idx, gh.poly_idx) {
+        let clusters_visited = hpa_clusters_from_steps(active_hpa, flat.steps.view_of(), c_start, c_goal)
+        let refined = find_straight_path(mesh, sh.point, gh.point, flat.steps.view_of())
+        return HpaPathResult {
+            clusters_visited: move clusters_visited,
+            portal_nodes: [],
+            abstract_cost: flat.total_cost,
+            refined_waypoints: move refined,
+            reached_goal: true,
+        }
+    }
+
+    HpaPathResult {
+        clusters_visited: [active_hpa.clusters[c_start].coord],
+        portal_nodes: [],
+        abstract_cost: inf,
+        refined_waypoints: [],
+        reached_goal: false,
+    }
+}
