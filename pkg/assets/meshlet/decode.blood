@@ -1,0 +1,573 @@
+/// Bit-packed .fmesh v2 meshlet decoder with integrity checks and sphere/cone refitting.
+namespace floki_assets
+/// Decode a bit-packed `.fmesh` v2 stream back into a GPU-ready `MeshletMesh`,
+/// verifying full-frame BLAKE3 header+payload integrity, cumulative stream
+/// budgets, canonical arithmetic termination, bounded quantized coordinates,
+/// and refitting every bounding sphere and backface cone from final decoded
+/// quantized vertex positions.
+pub fn decode_meshlet_mesh(bytes: [u8], max_decoded_bytes: u64) -> MeshletMesh fails { Error } {
+    if bytes.len() < FMESH_HEADER_BYTES { fail .Truncated { field: "fmesh.header" } }
+    for i in 0u64..8 {
+        if bytes[i] != FMESH_MAGIC[i] { fail .InvalidMagic }
+    }
+    let r = std.bytes.Reader.new(bytes[8..52])
+    let .Some(version) = r.u32_le() else { fail .Truncated { field: "fmesh.version" } }
+    if version != FMESH_VERSION { fail .UnsupportedVersion { version } }
+    let .Some(pos_bits) = r.u8() else { fail .Truncated { field: "fmesh.pos_bits" } }
+    let .Some(oct_bits) = r.u8() else { fail .Truncated { field: "fmesh.oct_bits" } }
+    let .Some(comp_tag) = r.u8() else { fail .Truncated { field: "fmesh.comp_tag" } }
+    let .Some(norm_mode) = r.u8() else { fail .Truncated { field: "fmesh.flags" } }
+    if comp_tag > 3 || norm_mode > 2 { fail .CorruptStream { detail: "fmesh.flags" } }
+    let cfg = MeshletCodecConfig { pos_bits, oct_bits }
+    cfg.validate()?
+
+    let .Some(meshlet_count_u32) = r.u32_le() else { fail .Truncated { field: "fmesh.meshlet_count" } }
+    let .Some(body_len_u32) = r.u32_le() else { fail .Truncated { field: "fmesh.body_len" } }
+    let min_x = read_f32_le(mut r, "fmesh.min_x")?
+    let min_y = read_f32_le(mut r, "fmesh.min_y")?
+    let min_z = read_f32_le(mut r, "fmesh.min_z")?
+    let step_x = read_f32_le(mut r, "fmesh.step_x")?
+    let step_y = read_f32_le(mut r, "fmesh.step_y")?
+    let step_z = read_f32_le(mut r, "fmesh.step_z")?
+    let .Some(expected_crc) = r.u32_le() else { fail .Truncated { field: "fmesh.crc" } }
+
+    // Verify full-frame BLAKE3 covering all semantic header fields (0..52) + compressed payload (84..).
+    let compressed_slice = bytes[FMESH_HEADER_BYTES..bytes.len()]
+    let actual_frame_hash = compute_fmesh_v2_hash(bytes[0..52], compressed_slice)
+    for i in 0u64..32 {
+        if bytes[52 + i] != actual_frame_hash[i] {
+            fail .CorruptStream { detail: "fmesh.frame_hash" }
+        }
+    }
+
+    let aabb_min = Vec3f.new(min_x, min_y, min_z)
+    let step = Vec3f.new(step_x, step_y, step_z)
+    if !aabb_min.is_finite() || !step.is_finite() || step.x <= 0.0 || step.y <= 0.0 || step.z <= 0.0 {
+        fail .CorruptStream { detail: "fmesh.aabb" }
+    }
+    let meshlet_count = meshlet_count_u32.to_u64()
+    if meshlet_count == 0 {
+        fail .CorruptStream { detail: "fmesh.meshlet_count" }
+    }
+    let body_len = body_len_u32.to_u64()
+    if body_len > max_decoded_bytes {
+        fail .LimitExceeded { limit: max_decoded_bytes, declared: body_len }
+    }
+    if body_len < 8 {
+        fail .CorruptStream { detail: "fmesh.body_len" }
+    }
+    let expected_meta_len = std.u64.checked_mul(meshlet_count, 2) catch {
+        _ => fail .CorruptStream { detail: "fmesh.meta_len" },
+    }
+    if expected_meta_len > body_len - 8 {
+        fail .CorruptStream { detail: "fmesh.meta_len" }
+    }
+
+    let body = if comp_tag == 0 {
+        std.compress.zstd.decompress(compressed_slice, body_len) catch {
+            _ => fail .CorruptStream { detail: "fmesh.zstd" },
+        }
+    } else if comp_tag == 1 {
+        std.compress.deflate.inflate_raw(compressed_slice, body_len) catch {
+            _ => fail .CorruptStream { detail: "fmesh.deflate" },
+        }
+    } else if comp_tag == 3 {
+        let pr = std.bytes.Reader.new(compressed_slice)
+        let .Some(stream_modes) = pr.u16_le() else { fail .Truncated { field: "fmesh.ac_mask" } }
+        let cnts = Vec.with_capacity<u64>(8)
+        let clens = Vec.with_capacity<u64>(8)
+        let total_clens: u64 = 0
+        for i in 0u64..8 {
+            let smode = ((stream_modes >> (i.to_u16() * 2u16)) & 3u16).to_u8()
+            if smode == 1 && (i == 0 || i == 2) {
+                fail .CorruptStream { detail: "fmesh.ac_stream_mode" }
+            }
+            let c_val = read_varint_u32(mut pr, "fmesh.ac_cnt")?.to_u64()
+            let l_val = read_varint_u32(mut pr, "fmesh.ac_len")?.to_u64()
+            cnts.push(c_val)
+            clens.push(l_val)
+            total_clens = std.u64.checked_add(total_clens, l_val) catch {
+                _ => fail .CorruptStream { detail: "fmesh.ac_len_overflow" },
+            }
+        }
+        if pr.remaining() < total_clens { fail .Truncated { field: "fmesh.ac_chunk" } }
+        if pr.remaining() > total_clens { fail .TrailingBytes { count: pr.remaining() - total_clens } }
+
+        // Preflight meta stream size and charge cumulative body byte budget across all 8 streams.
+        if cnts[0] != expected_meta_len {
+            fail .CorruptStream { detail: "fmesh.meta_len" }
+        }
+        let rem_bytes: u64 = body_len - 8
+        let raw_streams = Vec.with_capacity<Vec<u8>>(8)
+
+        // Decode stream 0 (meta) first to establish exact topology bounds for streams 1..7.
+        let .Some(cslice0) = pr.take(clens[0]) else { fail .Truncated { field: "fmesh.ac_chunk" } }
+        if cnts[0] > rem_bytes { fail .LimitExceeded { limit: rem_bytes, declared: cnts[0] } }
+        let smode0 = (stream_modes & 3u16).to_u8()
+        let meta_dec = if smode0 == 0 {
+            let d0 = std.compress.deflate.inflate_raw(cslice0, cnts[0]) catch {
+                _ => fail .CorruptStream { detail: "fmesh.ac_inflate" },
+            }
+            if d0.len() != cnts[0] { fail .CorruptStream { detail: "fmesh.ac_inflate_len" } }
+            d0
+        } else if smode0 == 2 {
+            let d0 = std.compress.zstd.decompress(cslice0, cnts[0]) catch {
+                _ => fail .CorruptStream { detail: "fmesh.ac_zstd" },
+            }
+            if d0.len() != cnts[0] { fail .CorruptStream { detail: "fmesh.ac_zstd_len" } }
+            d0
+        } else {
+            if cslice0.len() != cnts[0] { fail .CorruptStream { detail: "fmesh.ac_raw_len" } }
+            let d0 = Vec.with_capacity<u8>(cslice0.len())
+            for b in cslice0 { d0.push(b) }
+            d0
+        }
+        let total_verts: u64 = 0
+        let total_tris: u64 = 0
+        for mi in 0u64..meshlet_count {
+            let vc_m = meta_dec[mi].to_u64() + 1
+            let tc_m = meta_dec[meshlet_count + mi].to_u64() + 1
+            if vc_m < 3 || vc_m > MESHLET_MAX_VERTICES || tc_m == 0 || tc_m > MESHLET_MAX_TRIANGLES {
+                fail .CorruptStream { detail: "fmesh.counts" }
+            }
+            total_verts += vc_m
+            total_tris += tc_m
+        }
+        rem_bytes -= meta_dec.len()
+        raw_streams.push(move meta_dec)
+
+        for i in 1u64..8 {
+            let .Some(cslice) = pr.take(clens[i]) else { fail .Truncated { field: "fmesh.ac_chunk" } }
+            let smode = ((stream_modes >> (i.to_u16() * 2u16)) & 3u16).to_u8()
+
+            // Validate stream count against decoded topology and remaining cumulative byte budget.
+            if i == 1 {
+                if cnts[1] < total_tris || cnts[1] > total_tris * 4 {
+                    fail .CorruptStream { detail: "fmesh.sym_count" }
+                }
+            } else if i == 2 {
+                if cnts[2] > total_tris * 3 {
+                    fail .CorruptStream { detail: "fmesh.reuse_count" }
+                }
+            } else if smode == 1 {
+                if cnts[i] != total_verts {
+                    fail .CorruptStream { detail: "fmesh.residual_count" }
+                }
+            } else {
+                if cnts[i] < total_verts || cnts[i] > total_verts * 5 {
+                    fail .CorruptStream { detail: "fmesh.residual_len" }
+                }
+            }
+
+            if cnts[i] > rem_bytes {
+                fail .LimitExceeded { limit: rem_bytes, declared: cnts[i] }
+            }
+            let dec_s = if smode == 0 {
+                let ds = std.compress.deflate.inflate_raw(cslice, cnts[i]) catch {
+                    _ => fail .CorruptStream { detail: "fmesh.ac_inflate" },
+                }
+                if ds.len() != cnts[i] { fail .CorruptStream { detail: "fmesh.ac_inflate_len" } }
+                ds
+            } else if smode == 1 {
+                if i == 1 {
+                    arith_decode_edge_syms(cslice, cnts[i], rem_bytes)?
+                } else {
+                    arith_decode_residuals_to_varints(cslice, cnts[i], rem_bytes)?
+                }
+            } else if smode == 2 {
+                let ds = std.compress.zstd.decompress(cslice, cnts[i]) catch {
+                    _ => fail .CorruptStream { detail: "fmesh.ac_zstd" },
+                }
+                if ds.len() != cnts[i] { fail .CorruptStream { detail: "fmesh.ac_zstd_len" } }
+                ds
+            } else {
+                if cslice.len() != cnts[i] { fail .CorruptStream { detail: "fmesh.ac_raw_len" } }
+                let ds = Vec.with_capacity<u8>(cslice.len())
+                for b in cslice { ds.push(b) }
+                ds
+            }
+            if dec_s.len() > rem_bytes {
+                fail .LimitExceeded { limit: rem_bytes, declared: dec_s.len() }
+            }
+            rem_bytes -= dec_s.len()
+            raw_streams.push(move dec_s)
+        }
+
+        // Preflight exact total rebuilt length including all 8 varint stream length prefixes.
+        let rebuilt_len: u64 = 0
+        for s in raw_streams {
+            if s.len() > std.u32.MAX.to_u64() {
+                fail .LimitExceeded { limit: body_len, declared: s.len() }
+            }
+            rebuilt_len += varint_u32_len(s.len().to_u32()) + s.len()
+        }
+        if rebuilt_len != body_len {
+            fail .CorruptStream { detail: "fmesh.body_len" }
+        }
+        let rebuilt = Vec.with_capacity<u8>(body_len)
+        for s in raw_streams { push_varint_u32(mut rebuilt, s.len().to_u32()) }
+        for s in raw_streams { for b in s { rebuilt.push(b) } }
+        rebuilt
+    } else {
+        fail .CorruptStream { detail: "fmesh.comp_tag" }
+    }
+    if body.len() != body_len { fail .CorruptStream { detail: "fmesh.body_len" } }
+    if std.hash.crc32c(body.view_of()) != expected_crc {
+        fail .CorruptStream { detail: "fmesh.crc" }
+    }
+
+    let br = std.bytes.Reader.new(body.view_of())
+    let lens = Vec.with_capacity<u64>(8)
+    for _ in 0..8 {
+        lens.push(read_varint_u32(mut br, "fmesh.stream_len")?.to_u64())
+    }
+    let .Some(meta_s) = br.take(lens[0]) else { fail .Truncated { field: "fmesh.meta" } }
+    let .Some(sym_s) = br.take(lens[1]) else { fail .Truncated { field: "fmesh.sym" } }
+    let .Some(reuse_s) = br.take(lens[2]) else { fail .Truncated { field: "fmesh.reuse" } }
+    let .Some(pdx_s) = br.take(lens[3]) else { fail .Truncated { field: "fmesh.pos_dx" } }
+    let .Some(pdy_s) = br.take(lens[4]) else { fail .Truncated { field: "fmesh.pos_dy" } }
+    let .Some(pdz_s) = br.take(lens[5]) else { fail .Truncated { field: "fmesh.pos_dz" } }
+    let .Some(odx_s) = br.take(lens[6]) else { fail .Truncated { field: "fmesh.oct_dx" } }
+    let .Some(ody_s) = br.take(lens[7]) else { fail .Truncated { field: "fmesh.oct_dy" } }
+    if !br.is_empty() { fail .TrailingBytes { count: br.remaining() } }
+
+    let sr = std.bytes.Reader.new(sym_s)
+    let rr = std.bytes.Reader.new(reuse_s)
+    let rx = std.bytes.Reader.new(pdx_s)
+    let ry = std.bytes.Reader.new(pdy_s)
+    let rz = std.bytes.Reader.new(pdz_s)
+    let rox = std.bytes.Reader.new(odx_s)
+    let roy = std.bytes.Reader.new(ody_s)
+
+    let oct_half_i32 = ((1u32 << (cfg.oct_bits - 1).to_u32()) - 1u32).to_i32()
+    let max_coord_q = max_quant_coord_for_bits(cfg.pos_bits)
+    if meta_s.len() != expected_meta_len {
+        fail .CorruptStream { detail: "fmesh.meta_len" }
+    }
+
+    let headers = Vec.with_capacity<MeshletHeader>(meshlet_count)
+    let meshlet_vertices = Vec.new<u32>()
+    let meshlet_triangles = Vec.new<u8>()
+    let positions = Vec.new<Vec3f>()
+    let normals = Vec.new<Vec3f>()
+
+    let global_face_map = Map.new<u64, Vec<Vec3f>>()
+    let saved_qpx = Vec.with_capacity<Vec<i32>>(meshlet_count)
+    let saved_qpy = Vec.with_capacity<Vec<i32>>(meshlet_count)
+    let saved_qpz = Vec.with_capacity<Vec<i32>>(meshlet_count)
+    let saved_local_n = Vec.with_capacity<Vec<Vec3f>>(meshlet_count)
+
+    let last_qx: i64 = 0
+    let last_qy: i64 = 0
+    let last_qz: i64 = 0
+    let last_ox: i32 = 0
+    let last_oy: i32 = 0
+
+    for mi in 0u64..meshlet_count {
+        let vc_u16 = meta_s[mi].to_u16() + 1u16
+        let tc_u16 = meta_s[meshlet_count + mi].to_u16() + 1u16
+        let vc = vc_u16.to_u64()
+        let tc = tc_u16.to_u64()
+        if vc < 3 || vc > MESHLET_MAX_VERTICES || tc == 0 || tc > MESHLET_MAX_TRIANGLES {
+            fail .CorruptStream { detail: "fmesh.counts" }
+        }
+
+        let qpx = Vec.with_capacity<i32>(vc)
+        let qpy = Vec.with_capacity<i32>(vc)
+        let qpz = Vec.with_capacity<i32>(vc)
+        let qox = Vec.with_capacity<i32>(vc)
+        let qoy = Vec.with_capacity<i32>(vc)
+
+        let v_off = meshlet_vertices.len().to_u32()
+        let t_off = meshlet_triangles.len().to_u32()
+        let local_gverts = Vec.with_capacity<u32>(vc)
+        let local_tris = Vec.with_capacity<u8>(tc * 3)
+
+        let seen_dir = Set.new<u32>()
+        let edges = Vec.new<LoopEdge>()
+        let gate_hint: Option<u64> = .None
+        let emitted: u64 = 0
+
+        while emitted < tc {
+            let picked_gate = pick_spiral_gate(edges.view_of(), seen_dir, gate_hint)
+            if picked_gate is .Some(gid) {
+                let ge = edges[gid]
+                let ea = ge.a
+                let eb = ge.b
+                let opp = ge.opp
+                let .Some(sym) = sr.u8() else { fail .Truncated { field: "fmesh.sym" } }
+                if sym == 0 {
+                    edges[gid].alive = false
+                    gate_hint = .Some(ge.next)
+                    continue
+                }
+
+                let gn_id = ge.next
+                let gp_id = ge.prev
+                edges[gid].alive = false
+
+                if sym == 1 {
+                    let nv = qpx.len()
+                    if nv >= vc { fail .CorruptStream { detail: "fmesh.vert_overflow" } }
+                    let dx = zigzag_decode_u32_to_i64(read_varint_u32(mut rx, "fmesh.dx")?)
+                    let dy = zigzag_decode_u32_to_i64(read_varint_u32(mut ry, "fmesh.dy")?)
+                    let dz = zigzag_decode_u32_to_i64(read_varint_u32(mut rz, "fmesh.dz")?)
+                    let px = qpx[eb.to_u64()].to_i64() + qpx[ea.to_u64()].to_i64() - qpx[opp.to_u64()].to_i64() + dx
+                    let py = qpy[eb.to_u64()].to_i64() + qpy[ea.to_u64()].to_i64() - qpy[opp.to_u64()].to_i64() + dy
+                    let pz = qpz[eb.to_u64()].to_i64() + qpz[ea.to_u64()].to_i64() - qpz[opp.to_u64()].to_i64() + dz
+                    if px < 0 || px > max_coord_q || py < 0 || py > max_coord_q || pz < 0 || pz > max_coord_q {
+                        fail .CorruptStream { detail: "fmesh.pos_range" }
+                    }
+                    qpx.push(px.to_i32())
+                    qpy.push(py.to_i32())
+                    qpz.push(pz.to_i32())
+                    last_qx = px
+                    last_qy = py
+                    last_qz = pz
+                    if norm_mode == 0 {
+                        let dox = decode_oct_delta_checked(mut rox, oct_half_i32, "fmesh.dox")?
+                        let doy = decode_oct_delta_checked(mut roy, oct_half_i32, "fmesh.doy")?
+                        let pred_ox = std.num.clamp(qox[eb.to_u64()] + qox[ea.to_u64()] - qox[opp.to_u64()], -oct_half_i32, oct_half_i32)
+                        let pred_oy = std.num.clamp(qoy[eb.to_u64()] + qoy[ea.to_u64()] - qoy[opp.to_u64()], -oct_half_i32, oct_half_i32)
+                        let ox = unwrap_oct_delta(pred_ox, dox, oct_half_i32)
+                        let oy = unwrap_oct_delta(pred_oy, doy, oct_half_i32)
+                        qox.push(ox)
+                        qoy.push(oy)
+                        last_ox = ox
+                        last_oy = oy
+                    }
+                    let w = nv.to_u8()
+                    local_tris.push(eb)
+                    local_tris.push(ea)
+                    local_tris.push(w)
+                    emitted += 1
+                    let _ = seen_dir.insert(local_edge_key(eb, ea))
+                    let _ = seen_dir.insert(local_edge_key(ea, w))
+                    let _ = seen_dir.insert(local_edge_key(w, eb))
+                    let el = spiral_push_edge(mut edges, ea, w, eb, seen_dir)
+                    let er = spiral_push_edge(mut edges, w, eb, ea, seen_dir)
+                    spiral_link(mut edges, gp_id, el)
+                    spiral_link(mut edges, el, er)
+                    spiral_link(mut edges, er, gn_id)
+                    gate_hint = .Some(er)
+                } else if sym == 2 {
+                    if gn_id >= edges.len() { fail .CorruptStream { detail: "fmesh.sym2" } }
+                    let w = edges[gn_id].b
+                    let after_gn = edges[gn_id].next
+                    edges[gn_id].alive = false
+                    local_tris.push(eb)
+                    local_tris.push(ea)
+                    local_tris.push(w)
+                    emitted += 1
+                    let _ = seen_dir.insert(local_edge_key(eb, ea))
+                    let _ = seen_dir.insert(local_edge_key(ea, w))
+                    let _ = seen_dir.insert(local_edge_key(w, eb))
+                    let en = spiral_push_edge(mut edges, ea, w, eb, seen_dir)
+                    spiral_link(mut edges, gp_id, en)
+                    spiral_link(mut edges, en, after_gn)
+                    gate_hint = .Some(en)
+                } else if sym == 3 {
+                    if gp_id >= edges.len() { fail .CorruptStream { detail: "fmesh.sym3" } }
+                    let w = edges[gp_id].a
+                    let before_gp = edges[gp_id].prev
+                    edges[gp_id].alive = false
+                    local_tris.push(eb)
+                    local_tris.push(ea)
+                    local_tris.push(w)
+                    emitted += 1
+                    let _ = seen_dir.insert(local_edge_key(eb, ea))
+                    let _ = seen_dir.insert(local_edge_key(ea, w))
+                    let _ = seen_dir.insert(local_edge_key(w, eb))
+                    let en = spiral_push_edge(mut edges, w, eb, ea, seen_dir)
+                    spiral_link(mut edges, before_gp, en)
+                    spiral_link(mut edges, en, gn_id)
+                    gate_hint = .Some(en)
+                } else if sym == 4 {
+                    if gn_id >= edges.len() || gp_id >= edges.len() { fail .CorruptStream { detail: "fmesh.sym4" } }
+                    let w = edges[gn_id].b
+                    edges[gn_id].alive = false
+                    edges[gp_id].alive = false
+                    local_tris.push(eb)
+                    local_tris.push(ea)
+                    local_tris.push(w)
+                    emitted += 1
+                    let _ = seen_dir.insert(local_edge_key(eb, ea))
+                    let _ = seen_dir.insert(local_edge_key(ea, w))
+                    let _ = seen_dir.insert(local_edge_key(w, eb))
+                    gate_hint = .None
+                } else if sym == 5 {
+                    let .Some(dist) = rr.u8() else { fail .Truncated { field: "fmesh.reuse" } }
+                    let nv = qpx.len()
+                    if dist.to_u64() >= nv { fail .CorruptStream { detail: "fmesh.reuse_oob" } }
+                    let w = (nv - 1 - dist.to_u64()).to_u8()
+                    local_tris.push(eb)
+                    local_tris.push(ea)
+                    local_tris.push(w)
+                    emitted += 1
+                    let _ = seen_dir.insert(local_edge_key(eb, ea))
+                    let _ = seen_dir.insert(local_edge_key(ea, w))
+                    let _ = seen_dir.insert(local_edge_key(w, eb))
+                    let el = spiral_push_edge(mut edges, ea, w, eb, seen_dir)
+                    let er = spiral_push_edge(mut edges, w, eb, ea, seen_dir)
+                    spiral_link(mut edges, gp_id, el)
+                    spiral_link(mut edges, el, er)
+                    spiral_link(mut edges, er, gn_id)
+                    gate_hint = .Some(er)
+                } else {
+                    fail .CorruptStream { detail: "fmesh.sym_bad" }
+                }
+            } else {
+                let .Some(seed_sym) = sr.u8() else { fail .Truncated { field: "fmesh.seed" } }
+                if (seed_sym & 0xf8u8) != 0x10u8 { fail .CorruptStream { detail: "fmesh.seed_tag" } }
+                let mask = seed_sym & 0x07u8
+                let decoded_c: [u8; 3] = [0, 0, 0]
+                for ci in 0u64..3 {
+                    if (mask & (1u8 << ci.to_u8())) != 0 {
+                        let nv = qpx.len()
+                        if nv >= vc { fail .CorruptStream { detail: "fmesh.vert_overflow" } }
+                        let dx = zigzag_decode_u32_to_i64(read_varint_u32(mut rx, "fmesh.dx")?)
+                        let dy = zigzag_decode_u32_to_i64(read_varint_u32(mut ry, "fmesh.dy")?)
+                        let dz = zigzag_decode_u32_to_i64(read_varint_u32(mut rz, "fmesh.dz")?)
+                        let px = last_qx + dx
+                        let py = last_qy + dy
+                        let pz = last_qz + dz
+                        if px < 0 || px > max_coord_q || py < 0 || py > max_coord_q || pz < 0 || pz > max_coord_q {
+                            fail .CorruptStream { detail: "fmesh.pos_range" }
+                        }
+                        qpx.push(px.to_i32())
+                        qpy.push(py.to_i32())
+                        qpz.push(pz.to_i32())
+                        last_qx = px
+                        last_qy = py
+                        last_qz = pz
+                        if norm_mode == 0 {
+                            let dox = decode_oct_delta_checked(mut rox, oct_half_i32, "fmesh.dox")?
+                            let doy = decode_oct_delta_checked(mut roy, oct_half_i32, "fmesh.doy")?
+                            let ox = unwrap_oct_delta(last_ox, dox, oct_half_i32)
+                            let oy = unwrap_oct_delta(last_oy, doy, oct_half_i32)
+                            qox.push(ox)
+                            qoy.push(oy)
+                            last_ox = ox
+                            last_oy = oy
+                        }
+                        decoded_c[ci] = nv.to_u8()
+                    } else {
+                        let .Some(dist) = rr.u8() else { fail .Truncated { field: "fmesh.reuse" } }
+                        let nv = qpx.len()
+                        if dist.to_u64() >= nv { fail .CorruptStream { detail: "fmesh.reuse_oob" } }
+                        decoded_c[ci] = (nv - 1 - dist.to_u64()).to_u8()
+                    }
+                }
+                let a = decoded_c[0]
+                let b = decoded_c[1]
+                let c = decoded_c[2]
+                local_tris.push(a)
+                local_tris.push(b)
+                local_tris.push(c)
+                emitted += 1
+                let _ = seen_dir.insert(local_edge_key(a, b))
+                let _ = seen_dir.insert(local_edge_key(b, c))
+                let _ = seen_dir.insert(local_edge_key(c, a))
+                let e0 = spiral_push_edge(mut edges, a, b, c, seen_dir)
+                let e1 = spiral_push_edge(mut edges, b, c, a, seen_dir)
+                let e2 = spiral_push_edge(mut edges, c, a, b, seen_dir)
+                spiral_link(mut edges, e0, e1)
+                spiral_link(mut edges, e1, e2)
+                spiral_link(mut edges, e2, e0)
+                gate_hint = .Some(e0)
+            }
+        }
+
+        if qpx.len() != vc { fail .CorruptStream { detail: "fmesh.short_verts" } }
+
+        for tbyte in local_tris { meshlet_triangles.push(tbyte) }
+
+        if norm_mode == 1 {
+            let geom_norms = compute_local_geom_normals(qpx.view_of(), qpy.view_of(), qpz.view_of(), step, local_tris.view_of())
+            for lv in 0u64..vc {
+                let (gx, gy) = encode_octahedral_normal(geom_norms[lv], cfg.oct_bits)
+                let dox = decode_oct_delta_checked(mut rox, oct_half_i32, "fmesh.dox")?
+                let doy = decode_oct_delta_checked(mut roy, oct_half_i32, "fmesh.doy")?
+                let g_idx = positions.len().to_u32()
+                let pos = dequantize_pos_axes(qpx[lv], qpy[lv], qpz[lv], aabb_min, step)
+                if !pos.is_finite() { fail .NonFinite }
+                positions.push(pos)
+                normals.push(decode_octahedral_normal(unwrap_oct_delta(gx, dox, oct_half_i32), unwrap_oct_delta(gy, doy, oct_half_i32), cfg.oct_bits))
+                meshlet_vertices.push(g_idx)
+                local_gverts.push(g_idx)
+            }
+        } else if norm_mode == 2 {
+            let geom_norms = compute_local_geom_normals(qpx.view_of(), qpy.view_of(), qpz.view_of(), step, local_tris.view_of())
+            accumulate_crease_faces(mut global_face_map, qpx.view_of(), qpy.view_of(), qpz.view_of(), step, local_tris.view_of())
+            for lv in 0u64..vc {
+                let g_idx = positions.len().to_u32()
+                let pos = dequantize_pos_axes(qpx[lv], qpy[lv], qpz[lv], aabb_min, step)
+                if !pos.is_finite() { fail .NonFinite }
+                positions.push(pos)
+                normals.push(Vec3f.new(0.0, 1.0, 0.0))
+                meshlet_vertices.push(g_idx)
+                local_gverts.push(g_idx)
+            }
+            saved_qpx.push(move qpx)
+            saved_qpy.push(move qpy)
+            saved_qpz.push(move qpz)
+            saved_local_n.push(move geom_norms)
+        } else {
+            for lv in 0u64..vc {
+                let g_idx = positions.len().to_u32()
+                let pos = dequantize_pos_axes(qpx[lv], qpy[lv], qpz[lv], aabb_min, step)
+                if !pos.is_finite() { fail .NonFinite }
+                positions.push(pos)
+                normals.push(decode_octahedral_normal(qox[lv], qoy[lv], cfg.oct_bits))
+                meshlet_vertices.push(g_idx)
+                local_gverts.push(g_idx)
+            }
+        }
+
+        // Refit BOTH bounding sphere and backface normal cone directly from final decoded
+        // quantized vertex positions so zero visible decoded triangles are ever false-culled.
+        let (center, radius) = compute_meshlet_sphere(positions.view_of(), local_gverts.view_of())
+        if !center.is_finite() || !std.f32.is_finite(radius) { fail .NonFinite }
+        let cone = compute_meshlet_cone_flat(positions.view_of(), local_gverts.view_of(), local_tris.view_of())
+        headers.push(MeshletHeader {
+            vertex_offset: v_off,
+            triangle_offset: t_off,
+            vertex_count: vc_u16,
+            triangle_count: tc_u16,
+            cone_axis_cutoff: cone,
+            bound_center_x: center.x,
+            bound_center_y: center.y,
+            bound_center_z: center.z,
+            bound_radius: radius,
+        })
+    }
+
+    if norm_mode == 2 {
+        let g_cursor: u64 = 0
+        for mi in 0u64..saved_qpx.len() {
+            let vc = saved_qpx[mi].len()
+            for lv in 0u64..vc {
+                let pk = quant_pos_key(saved_qpx[mi][lv], saved_qpy[mi][lv], saved_qpz[mi][lv])
+                let gn = resolve_crease_normal(global_face_map, pk, saved_local_n[mi][lv])
+                let (gx, gy) = encode_octahedral_normal(gn, cfg.oct_bits)
+                let dox = decode_oct_delta_checked(mut rox, oct_half_i32, "fmesh.dox")?
+                let doy = decode_oct_delta_checked(mut roy, oct_half_i32, "fmesh.doy")?
+                normals[g_cursor] = decode_octahedral_normal(unwrap_oct_delta(gx, dox, oct_half_i32), unwrap_oct_delta(gy, doy, oct_half_i32), cfg.oct_bits)
+                g_cursor += 1
+            }
+        }
+    }
+
+    if !sr.is_empty() || !rr.is_empty() || !rx.is_empty() ||
+        !ry.is_empty() || !rz.is_empty() || !rox.is_empty() || !roy.is_empty() {
+        fail .TrailingBytes { count: 1 }
+    }
+
+    MeshletMesh {
+        headers: move headers,
+        meshlet_vertices: move meshlet_vertices,
+        meshlet_triangles: move meshlet_triangles,
+        positions: move positions,
+        normals: move normals,
+    }
+}

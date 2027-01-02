@@ -1,0 +1,387 @@
+namespace floki_cloth_xpbd
+
+priv const HLSL_PREAMBLE: str = """
+// Canonical Floki Cloth XPBD Direct3D 12 compute kernel (SM 5.1 / SM 6.0).
+// Entry: floki_cloth_xpbd_step
+// Define FLOKI_CLOTH_WAVE_OPS=1 under cs_6_0 for WaveActive* reductions and
+// 512-link SRAM cache (32,212 B groupshared); omit for scalar/cs_5_1 fallback
+// with 456-link SRAM cache (32,660 B groupshared). Both fit <= 32,768 B SRAM.
+
+#define SYNC_GRID GroupMemoryBarrierWithGroupSync()
+#define PRECISE precise
+#define ASUINT(x) asuint(x)
+#define ASFLOAT(x) asfloat(x)
+
+#define FLOKI_CLOTH_GROUP_SIZE 128u
+#define FLOKI_CLOTH_MAX_VERTS 448u
+#define FLOKI_CLOTH_MAX_FACES 768u
+#define FLOKI_CLOTH_MAX_LINKS 2304u
+#if defined(FLOKI_CLOTH_WAVE_OPS)
+#define FLOKI_CLOTH_RED_SIZE 16u
+#define FLOKI_CLOTH_SRAM_LINKS 512u
+#else
+#define FLOKI_CLOTH_RED_SIZE FLOKI_CLOTH_GROUP_SIZE
+#define FLOKI_CLOTH_SRAM_LINKS 456u
+#endif
+#define FLOKI_CLOTH_MAX_PINS 128u
+#define FLOKI_CLOTH_MAX_COLORS 128u
+#define FLOKI_CLOTH_TDR_CHUNK_TICKS 960u
+#define FLOKI_CLOTH_NO_SNAG 0xffffffffu
+
+#define FLOKI_CLOTH_FAULT_NONE 0u
+#define FLOKI_CLOTH_FAULT_INVALID_STATE 1u
+#define FLOKI_CLOTH_FAULT_BELOW_FLOOR 2u
+#define FLOKI_CLOTH_FAULT_UNCONVERGED 3u
+#define FLOKI_CLOTH_FAULT_OVEREXTENDED 4u
+#define FLOKI_CLOTH_FAULT_DETACHED 5u
+
+struct ClothXpbdJob {
+    uint vert_base, vert_count;
+    uint face_base, face_count;
+    uint vface_base, vface_idx_base;
+    uint link_base, link_count;
+    uint color_base, color_count;
+    uint run_base, run_count;
+    uint state_base;
+    uint ckpt_base, ckpt_meta_base, ckpt_cap;
+    uint start_tick, first_tick, stride, iterations;
+    float grav_x, grav_y, grav_z, keep;
+    float dt, dt2, inv_3dt, tolerance_m;
+    float floor_y;
+    uint has_floor, initial_torn, emit_final;
+};
+
+struct ClothXpbdVert {
+    float px, py, pz, inv_kg;
+    float ox, oy, oz, pad0;
+};
+
+struct ClothXpbdFace {
+    uint n0, n1, n2, stitch;
+};
+
+struct ClothXpbdLink {
+    uint a, b;
+    float rest_m, alpha;
+    uint is_stitch, pad0;
+};
+
+struct ClothXpbdRun {
+    uint repeat_count, pin_base, pin_count, torn;
+    float wind_x, wind_y, wind_z;
+    uint snag_node;
+};
+
+struct ClothXpbdPin {
+    uint node;
+    float x, y, z;
+};
+
+struct ClothXpbdMeta {
+    uint tick, torn, floor_contacts, active_constraints;
+    float extension_m, residual_m;
+    uint fault_code, fault_tick;
+};
+
+StructuredBuffer<ClothXpbdJob>  jobs          : register(t0);
+StructuredBuffer<ClothXpbdVert> in_verts      : register(t1);
+StructuredBuffer<ClothXpbdFace> faces         : register(t2);
+StructuredBuffer<uint>          vface_offsets : register(t3);
+StructuredBuffer<uint>          vface_indices : register(t4);
+StructuredBuffer<ClothXpbdLink> links         : register(t5);
+StructuredBuffer<uint>          color_offsets : register(t6);
+StructuredBuffer<ClothXpbdRun>  runs          : register(t7);
+StructuredBuffer<ClothXpbdPin>  pins          : register(t8);
+
+RWStructuredBuffer<ClothXpbdVert> out_verts   : register(u0);
+RWStructuredBuffer<ClothXpbdMeta> out_meta    : register(u1);
+
+#if defined(FLOKI_CLOTH_SPHERE)
+struct ClothSphere { float cx, cy, cz, radius, dx, dy, dz; uint enabled; };
+struct ClothContact { ClothXpbdVert state; uint hit; };
+ClothContact cloth_contact(ClothXpbdVert state, ClothSphere sphere, bool pinned);
+StructuredBuffer<ClothSphere> spheres : register(t9);
+RWStructuredBuffer<uint> out_contacts : register(u2);
+#endif
+
+// Total groupshared footprint: 32,212 bytes with FLOKI_CLOTH_WAVE_OPS (512 cached links),
+// 32,660 bytes on SM 5.1 scalar fallback (456 cached links); both <= 32,768 byte SRAM cap.
+groupshared float sPx[FLOKI_CLOTH_MAX_VERTS];
+groupshared float sPy[FLOKI_CLOTH_MAX_VERTS];
+groupshared float sPz[FLOKI_CLOTH_MAX_VERTS];
+groupshared float sOx[FLOKI_CLOTH_MAX_VERTS];
+groupshared float sOy[FLOKI_CLOTH_MAX_VERTS];
+groupshared float sOz[FLOKI_CLOTH_MAX_VERTS];
+groupshared float sW[FLOKI_CLOTH_MAX_VERTS];
+// Reused across disjoint phases: face wind force (3 * 768 floats) during wind
+// evaluation, then XPBD Lagrange multipliers lambda (up to 2304 floats).
+groupshared float sScratch[FLOKI_CLOTH_MAX_LINKS];
+// Run-constant active link cache in SRAM for meshes <= FLOKI_CLOTH_SRAM_LINKS
+// (zero global link loads inside the XPBD inner loop; sLkDenom == 0.0 => skip).
+groupshared uint  sLkAB[FLOKI_CLOTH_SRAM_LINKS];
+groupshared float sLkRest[FLOKI_CLOTH_SRAM_LINKS];
+groupshared float sLkAlpha[FLOKI_CLOTH_SRAM_LINKS];
+groupshared float sLkDenom[FLOKI_CLOTH_SRAM_LINKS];
+groupshared float sPinSx[FLOKI_CLOTH_MAX_PINS];
+groupshared float sPinSy[FLOKI_CLOTH_MAX_PINS];
+groupshared float sPinSz[FLOKI_CLOTH_MAX_PINS];
+groupshared uint  sColorOff[FLOKI_CLOTH_MAX_COLORS + 1u];
+groupshared float sRed0[FLOKI_CLOTH_RED_SIZE];
+groupshared float sRed1[FLOKI_CLOTH_RED_SIZE];
+groupshared uint  sURed[FLOKI_CLOTH_RED_SIZE];
+groupshared uint  sFault;
+groupshared uint  sFaultTick;
+groupshared float sFaultVal;
+groupshared uint  sFlag;
+
+bool cloth_is_finite(float x) {
+    return (ASUINT(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+bool cloth_vec3_finite(float x, float y, float z) {
+    return cloth_is_finite(x) && cloth_is_finite(y) && cloth_is_finite(z);
+}
+
+// Single-pass exact IEEE-754 round-to-nearest-even sqrt (0 ULP vs CPU sqrtss).
+// Branchless common path eliminates warp divergence across all active lanes.
+float cloth_sqrt_exact(float x) {
+    PRECISE float res = sqrt(x);
+    if (x > 0.0f && cloth_is_finite(x) && res > 1.0e-17f && res < 1.0e17f) {
+        uint sb = ASUINT(res);
+        PRECISE float c = 4097.0f * res;
+        PRECISE float hi = c - (c - res);
+        PRECISE float lo = res - hi;
+        PRECISE float p = res * res;
+        PRECISE float e = (((hi * hi) - p) + ((2.0f * hi) * lo)) + (lo * lo);
+        PRECISE float r = (x - p) - e;
+        PRECISE float uUp = ASFLOAT(sb + 1u) - res;
+        PRECISE float uDn = res - ASFLOAT(sb - 1u);
+        uint up = ((r - (res * uUp)) > (0.25f * (uUp * uUp))) ? 1u : 0u;
+        uint dn = ((r + (res * uDn)) < (0.25f * (uDn * uDn))) ? 1u : 0u;
+        res = ASFLOAT((sb + up) - dn);
+    }
+    return res;
+}
+
+// Single-pass exact IEEE-754 round-to-nearest-even division for b > 0 (0 ULP vs CPU divss).
+// Branchless 1-ULP step handles normal IEEE GPUs with zero warp divergence,
+// with a cold 2-ULP guard for hardware dividers up to 1.5 ULP error.
+float cloth_div_exact(float a, float b) {
+    PRECISE float res = a / b;
+    PRECISE float ay = abs(res);
+    if (a != 0.0f && b > 0.0f && cloth_is_finite(a) && cloth_is_finite(b)
+        && ay > 1.0e-17f && ay < 1.0e17f && b > 1.0e-17f && b < 1.0e17f) {
+        uint signBit = ASUINT(a) & 0x80000000u;
+        uint yb = ASUINT(ay);
+        PRECISE float aa = abs(a);
+        PRECISE float ca = 4097.0f * ay;
+        PRECISE float ahi = ca - (ca - ay);
+        PRECISE float alo = ay - ahi;
+        PRECISE float cb = 4097.0f * b;
+        PRECISE float bhi = cb - (cb - b);
+        PRECISE float blo = b - bhi;
+        PRECISE float p = ay * b;
+        PRECISE float e = ((((ahi * bhi) - p) + (ahi * blo)) + (alo * bhi)) + (alo * blo);
+        PRECISE float r = (aa - p) - e;
+        PRECISE float uUp = ASFLOAT(yb + 1u) - ay;
+        PRECISE float uDn = ay - ASFLOAT(yb - 1u);
+        PRECISE float hUp = (0.5f * uUp) * b;
+        PRECISE float hDn = (0.5f * uDn) * b;
+        uint up1 = (r > hUp || (r == hUp && (yb & 1u) != 0u)) ? 1u : 0u;
+        uint dn1 = (r < -hDn || (r == -hDn && (yb & 1u) != 0u)) ? 1u : 0u;
+        yb = (yb + up1) - dn1;
+        if (abs(r) > (uUp * b)) {
+            if (up1 != 0u) {
+                PRECISE float r2 = r - (uUp * b);
+                PRECISE float ay2 = ASFLOAT(yb);
+                PRECISE float hUp2 = (0.5f * (ASFLOAT(yb + 1u) - ay2)) * b;
+                if (r2 > hUp2 || (r2 == hUp2 && (yb & 1u) != 0u)) yb += 1u;
+            } else if (dn1 != 0u) {
+                PRECISE float r2 = r + (uDn * b);
+                PRECISE float ay2 = ASFLOAT(yb);
+                PRECISE float hDn2 = (0.5f * (ay2 - ASFLOAT(yb - 1u))) * b;
+                if (r2 < -hDn2 || (r2 == -hDn2 && (yb & 1u) != 0u)) yb -= 1u;
+            }
+        }
+        res = ASFLOAT(signBit | yb);
+    }
+    return res;
+}
+"""
+
+priv const MSL_PREAMBLE: str = """
+// Canonical Floki Cloth XPBD Metal 3 compute translation unit.
+// Entry: floki_cloth_xpbd_step
+// Uses simd_sum / simd_any / simd_max reductions, fma-backed 0-ULP IEEE-754
+// sqrt and div, and a 32,212-byte threadgroup SRAM layout (512 cached links).
+#include <metal_stdlib>
+using namespace metal;
+
+#define SYNC_GRID threadgroup_barrier(mem_flags::mem_threadgroup)
+#define ASUINT(x) as_type<uint>(x)
+#define ASFLOAT(x) as_type<float>(x)
+
+#define FLOKI_CLOTH_GROUP_SIZE 128u
+#define FLOKI_CLOTH_MAX_VERTS 448u
+#define FLOKI_CLOTH_MAX_FACES 768u
+#define FLOKI_CLOTH_MAX_LINKS 2304u
+#define FLOKI_CLOTH_RED_SIZE 16u
+#define FLOKI_CLOTH_SRAM_LINKS 512u
+#define FLOKI_CLOTH_MAX_PINS 128u
+#define FLOKI_CLOTH_MAX_COLORS 128u
+#define FLOKI_CLOTH_TDR_CHUNK_TICKS 960u
+#define FLOKI_CLOTH_NO_SNAG 0xffffffffu
+
+#define FLOKI_CLOTH_FAULT_NONE 0u
+#define FLOKI_CLOTH_FAULT_INVALID_STATE 1u
+#define FLOKI_CLOTH_FAULT_BELOW_FLOOR 2u
+#define FLOKI_CLOTH_FAULT_UNCONVERGED 3u
+#define FLOKI_CLOTH_FAULT_OVEREXTENDED 4u
+#define FLOKI_CLOTH_FAULT_DETACHED 5u
+
+struct ClothXpbdJob {
+    uint vert_base, vert_count;
+    uint face_base, face_count;
+    uint vface_base, vface_idx_base;
+    uint link_base, link_count;
+    uint color_base, color_count;
+    uint run_base, run_count;
+    uint state_base;
+    uint ckpt_base, ckpt_meta_base, ckpt_cap;
+    uint start_tick, first_tick, stride, iterations;
+    float grav_x, grav_y, grav_z, keep;
+    float dt, dt2, inv_3dt, tolerance_m;
+    float floor_y;
+    uint has_floor, initial_torn, emit_final;
+};
+
+struct ClothXpbdVert {
+    float px, py, pz, inv_kg;
+    float ox, oy, oz, pad0;
+};
+
+struct ClothXpbdFace {
+    uint n0, n1, n2, stitch;
+};
+
+struct ClothXpbdLink {
+    uint a, b;
+    float rest_m, alpha;
+    uint is_stitch, pad0;
+};
+
+struct ClothXpbdRun {
+    uint repeat_count, pin_base, pin_count, torn;
+    float wind_x, wind_y, wind_z;
+    uint snag_node;
+};
+
+struct ClothXpbdPin {
+    uint node;
+    float x, y, z;
+};
+
+struct ClothXpbdMeta {
+    uint tick, torn, floor_contacts, active_constraints;
+    float extension_m, residual_m;
+    uint fault_code, fault_tick;
+};
+
+inline bool cloth_is_finite(float x) {
+    return (ASUINT(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+inline bool cloth_vec3_finite(float x, float y, float z) {
+    return cloth_is_finite(x) && cloth_is_finite(y) && cloth_is_finite(z);
+}
+
+// Single-pass exact IEEE-754 round-to-nearest-even sqrt (0 ULP vs CPU sqrtss).
+inline float cloth_sqrt_exact(float x) {
+    float res = sqrt(x);
+    if (x > 0.0f && cloth_is_finite(x) && res > 1.0e-17f && res < 1.0e17f) {
+        uint sb = ASUINT(res);
+        float p = res * res;
+        float e = fma(res, res, -p);
+        float r = (x - p) - e;
+        float uUp = ASFLOAT(sb + 1u) - res;
+        float uDn = res - ASFLOAT(sb - 1u);
+        uint up = ((r - (res * uUp)) > (0.25f * (uUp * uUp))) ? 1u : 0u;
+        uint dn = ((r + (res * uDn)) < (0.25f * (uDn * uDn))) ? 1u : 0u;
+        res = ASFLOAT((sb + up) - dn);
+    }
+    return res;
+}
+
+// Single-pass exact IEEE-754 round-to-nearest-even division for b > 0 (0 ULP vs CPU divss).
+inline float cloth_div_exact(float a, float b) {
+    float res = a / b;
+    float ay = abs(res);
+    if (a != 0.0f && b > 0.0f && cloth_is_finite(a) && cloth_is_finite(b)
+        && ay > 1.0e-17f && ay < 1.0e17f && b > 1.0e-17f && b < 1.0e17f) {
+        uint signBit = ASUINT(a) & 0x80000000u;
+        uint yb = ASUINT(ay);
+        float aa = abs(a);
+        float p = ay * b;
+        float e = fma(ay, b, -p);
+        float r = (aa - p) - e;
+        float uUp = ASFLOAT(yb + 1u) - ay;
+        float uDn = ay - ASFLOAT(yb - 1u);
+        float hUp = (0.5f * uUp) * b;
+        float hDn = (0.5f * uDn) * b;
+        uint up1 = (r > hUp || (r == hUp && (yb & 1u) != 0u)) ? 1u : 0u;
+        uint dn1 = (r < -hDn || (r == -hDn && (yb & 1u) != 0u)) ? 1u : 0u;
+        yb = (yb + up1) - dn1;
+        if (abs(r) > (uUp * b)) {
+            if (up1 != 0u) {
+                float r2 = r - (uUp * b);
+                float ay2 = ASFLOAT(yb);
+                float hUp2 = (0.5f * (ASFLOAT(yb + 1u) - ay2)) * b;
+                if (r2 > hUp2 || (r2 == hUp2 && (yb & 1u) != 0u)) yb += 1u;
+            } else if (dn1 != 0u) {
+                float r2 = r + (uDn * b);
+                float ay2 = ASFLOAT(yb);
+                float hDn2 = (0.5f * (ay2 - ASFLOAT(yb - 1u))) * b;
+                if (r2 < -hDn2 || (r2 == -hDn2 && (yb & 1u) != 0u)) yb -= 1u;
+            }
+        }
+        res = ASFLOAT(signBit | yb);
+    }
+    return res;
+}
+
+#if defined(FLOKI_CLOTH_SPHERE)
+struct ClothSphere { float cx, cy, cz, radius, dx, dy, dz; uint enabled; };
+struct ClothContact { ClothXpbdVert state; uint hit; };
+ClothContact cloth_contact(ClothXpbdVert state, ClothSphere sphere, bool pinned);
+#define PRECISE
+#endif
+"""
+
+// Pin order has no semantic meaning. Lane zero publishes the first fault
+// before any lane snapshots the starts for this run.
+priv const SNAG_ONSET: str = """
+                if (run.snag_node != FLOKI_CLOTH_NO_SNAG && lane == 0u && sFault == FLOKI_CLOTH_FAULT_NONE) {
+                    bool found = false;
+                    for (uint pi = 0u; pi < run.pin_count; ++pi) {
+                        ClothXpbdPin hit = pins[run.pin_base + pi];
+                        if (hit.node != run.snag_node) continue;
+                        found = true;
+                        PRECISE float gx = hit.x - sPx[hit.node];
+                        PRECISE float gy = hit.y - sPy[hit.node];
+                        PRECISE float gz = hit.z - sPz[hit.node];
+                        PRECISE float gap = cloth_sqrt_exact(((gx * gx) + (gy * gy)) + (gz * gz));
+                        if (gap > 0.001f) {
+                            sFault = FLOKI_CLOTH_FAULT_DETACHED;
+                            sFaultTick = nextTick;
+                            sFaultVal = gap;
+                            faultNode = hit.node;
+                        }
+                        break;
+                    }
+                    if (!found) {
+                        sFault = FLOKI_CLOTH_FAULT_INVALID_STATE;
+                        sFaultTick = nextTick;
+                    }
+                }
+                SYNC_GRID;
+"""

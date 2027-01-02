@@ -1,0 +1,532 @@
+/// Bit-packed .fmesh v2 meshlet encoder and bitrate measurement.
+namespace floki_assets
+/// Bit-rate and quantization statistics returned alongside an encoded meshlet stream.
+@derive(Copy, Eq, std.Json)
+pub struct MeshletBitrateReport {
+    pub encoded_bytes: u64
+    pub source_vertices: u64
+    pub referenced_vertices: u64
+    pub meshlet_count: u64
+    pub triangle_count: u64
+    pub bits_per_vertex: f64
+    pub max_pos_quant_bound: f32
+}
+
+priv fn validate_meshlet_mesh_for_encode(mesh: MeshletMesh) -> () fails { Error } {
+    if mesh.headers.is_empty() || mesh.positions.is_empty() {
+        fail .InvalidParam { field: "mesh.empty" }
+    }
+    if mesh.headers.len() > std.u32.MAX.to_u64() {
+        fail .InvalidParam { field: "mesh.header_count" }
+    }
+    if mesh.normals.len() != mesh.positions.len() {
+        fail .InvalidParam { field: "mesh.normals" }
+    }
+    for p in mesh.positions {
+        if !p.is_finite() { fail .NonFinite }
+    }
+    for n in mesh.normals {
+        if !n.is_finite() { fail .NonFinite }
+    }
+    let v_total = mesh.positions.len()
+    let mv_len = mesh.meshlet_vertices.len()
+    let mt_len = mesh.meshlet_triangles.len()
+    for h in mesh.headers {
+        let vc = h.vertex_count.to_u64()
+        let tc = h.triangle_count.to_u64()
+        if vc < 3 || vc > MESHLET_MAX_VERTICES || tc == 0 || tc > MESHLET_MAX_TRIANGLES {
+            fail .InvalidParam { field: "meshlet.counts" }
+        }
+        let v_off = h.vertex_offset.to_u64()
+        let v_end = std.u64.checked_add(v_off, vc) catch {
+            _ => fail .InvalidParam { field: "meshlet.vertex_span" },
+        }
+        if v_end > mv_len {
+            fail .InvalidParam { field: "meshlet.vertex_span" }
+        }
+        let t_off = h.triangle_offset.to_u64()
+        let t_end = std.u64.checked_add(t_off, tc * 3) catch {
+            _ => fail .InvalidParam { field: "meshlet.triangle_span" },
+        }
+        if t_end > mt_len {
+            fail .InvalidParam { field: "meshlet.triangle_span" }
+        }
+        for lv in 0u64..vc {
+            let gv = mesh.meshlet_vertices[v_off + lv]
+            if gv.to_u64() >= v_total {
+                fail .IndexOutOfBounds { index: gv, vertex_count: v_total }
+            }
+        }
+        for ti in 0u64..(tc * 3) {
+            let li = mesh.meshlet_triangles[t_off + ti].to_u64()
+            if li >= vc {
+                fail .InvalidParam { field: "meshlet.local_index" }
+            }
+        }
+    }
+}
+
+/// Encode a `MeshletMesh` into a compact bit-packed `.fmesh` v2 stream using
+/// Rossignac Spiral Edgebreaker connectivity, parallelogram vertex prediction,
+/// 3-mode crease-aware octahedral normal prediction, per-axis grid-aligned
+/// quantization, SoA residual streams, hybrid per-stream entropy coding
+/// (Deflate-9, context-adaptive binary arithmetic coding, Zstd, or Raw), and
+/// full-frame BLAKE3 header+payload integrity. Local micro-indices round-trip
+/// bit-for-bit losslessly and bounding spheres + backface cones are refitted
+/// directly from decoded quantized vertices on decode.
+pub fn encode_meshlet_mesh(mesh: MeshletMesh, config: MeshletCodecConfig) -> Vec<u8> fails { Error } {
+    config.validate()?
+    validate_meshlet_mesh_for_encode(mesh)?
+
+    let (aabb_min, aabb_max) = compute_aabb(mesh.positions.view_of())
+    let ext = aabb_max.sub(aabb_min)
+    let max_ext = std.f32.max(ext.x, std.f32.max(ext.y, ext.z))
+    let max_q = ((1u32 << config.pos_bits.to_u32()) - 1u32).to_f32()
+    // Choose per-axis quantization steps strictly <= iso_step = max_ext / max_q,
+    // snapping to regular architectural/grid subdivisions when it cuts rounding aliasing.
+    let step = Vec3f.new(
+        choose_best_axis_step(mesh.positions.view_of(), 0, aabb_min.x, ext.x, max_ext, max_q),
+        choose_best_axis_step(mesh.positions.view_of(), 1, aabb_min.y, ext.y, max_ext, max_q),
+        choose_best_axis_step(mesh.positions.view_of(), 2, aabb_min.z, ext.z, max_ext, max_q),
+    )
+    let inv_step = Vec3f.new(1.0 / step.x, 1.0 / step.y, 1.0 / step.z)
+    let oct_half_i32 = ((1u32 << (config.oct_bits - 1).to_u32()) - 1u32).to_i32()
+
+    let meta_vc = Vec.with_capacity<u8>(mesh.headers.len())
+    let meta_tc = Vec.with_capacity<u8>(mesh.headers.len())
+    let edge_sym = Vec.new<u8>()
+    let reuse_lit = Vec.new<u8>()
+    let pos_dx = Vec.new<u8>()
+    let pos_dy = Vec.new<u8>()
+    let pos_dz = Vec.new<u8>()
+    let oct_dx_para = Vec.new<u8>()
+    let oct_dy_para = Vec.new<u8>()
+    let oct_dx_geom = Vec.new<u8>()
+    let oct_dy_geom = Vec.new<u8>()
+    let oct_dx_glob = Vec.new<u8>()
+    let oct_dy_glob = Vec.new<u8>()
+
+    let global_face_map = Map.new<u64, Vec<Vec3f>>()
+    let saved_qpx = Vec.with_capacity<Vec<i32>>(mesh.headers.len())
+    let saved_qpy = Vec.with_capacity<Vec<i32>>(mesh.headers.len())
+    let saved_qpz = Vec.with_capacity<Vec<i32>>(mesh.headers.len())
+    let saved_qox = Vec.with_capacity<Vec<i32>>(mesh.headers.len())
+    let saved_qoy = Vec.with_capacity<Vec<i32>>(mesh.headers.len())
+    let saved_local_n = Vec.with_capacity<Vec<Vec3f>>(mesh.headers.len())
+
+    let last_qx: i32 = 0
+    let last_qy: i32 = 0
+    let last_qz: i32 = 0
+    let last_ox: i32 = 0
+    let last_oy: i32 = 0
+
+    for h in mesh.headers {
+        let vc = h.vertex_count.to_u64()
+        let tc = h.triangle_count.to_u64()
+        let v_off = h.vertex_offset.to_u64()
+        let t_off = h.triangle_offset.to_u64()
+
+        meta_vc.push((h.vertex_count - 1u16).to_u8())
+        meta_tc.push((h.triangle_count - 1u16).to_u8())
+
+        let qpx = Vec.with_capacity<i32>(vc)
+        let qpy = Vec.with_capacity<i32>(vc)
+        let qpz = Vec.with_capacity<i32>(vc)
+        let qox = Vec.with_capacity<i32>(vc)
+        let qoy = Vec.with_capacity<i32>(vc)
+        for lv in 0u64..vc {
+            let gv = mesh.meshlet_vertices[v_off + lv].to_u64()
+            let (px, py, pz) = quantize_pos_axes(mesh.positions[gv], aabb_min, inv_step)
+            let (ox, oy) = encode_octahedral_normal(mesh.normals[gv], config.oct_bits)
+            qpx.push(px)
+            qpy.push(py)
+            qpz.push(pz)
+            qox.push(ox)
+            qoy.push(oy)
+        }
+
+        // Index this meshlet's triangles by directed local edge (u, v) for Spiral Edgebreaker.
+        let tri_emitted = Vec.filled<bool>(tc, false)
+        let edge_to_ti = Map.new<u32, Vec<u64>>()
+        for ti in 0u64..tc {
+            let a = mesh.meshlet_triangles[t_off + ti * 3]
+            let b = mesh.meshlet_triangles[t_off + ti * 3 + 1]
+            let c = mesh.meshlet_triangles[t_off + ti * 3 + 2]
+            let es: [(u8, u8); 3] = [(a, b), (b, c), (c, a)]
+            for e in es {
+                let k = local_edge_key(e.0, e.1)
+                if edge_to_ti.lookup(k) is .Some(nl) {
+                    nl.push(ti)
+                    edge_to_ti.insert(k, move nl)
+                } else {
+                    edge_to_ti.insert(k, [ti])
+                }
+            }
+        }
+
+        let seen_dir = Set.new<u32>()
+        let edges = Vec.new<LoopEdge>()
+        let gate_hint: Option<u64> = .None
+        let emitted: u64 = 0
+        let next_new_v: u64 = 0
+        let emitted_tris = Vec.with_capacity<u8>(tc * 3)
+
+        while emitted < tc {
+            let picked_gate = pick_spiral_gate(edges.view_of(), seen_dir, gate_hint)
+            if picked_gate is .Some(gid) {
+                let ge = edges[gid]
+                let ea = ge.a
+                let eb = ge.b
+                let opp = ge.opp
+                let rev_k = local_edge_key(eb, ea)
+
+                let matched: Option<(u64, u8)> = .None
+                if edge_to_ti.get_view(rev_k) is .Some(cands) {
+                    for ti in cands {
+                        if tri_emitted[ti] { continue }
+                        let a = mesh.meshlet_triangles[t_off + ti * 3]
+                        let b = mesh.meshlet_triangles[t_off + ti * 3 + 1]
+                        let c = mesh.meshlet_triangles[t_off + ti * 3 + 2]
+                        if a == eb && b == ea { matched = .Some((ti, c)); break }
+                        if b == eb && c == ea { matched = .Some((ti, a)); break }
+                        if c == eb && a == ea { matched = .Some((ti, b)); break }
+                    }
+                }
+
+                let .Some((ti, w)) = matched else {
+                    edge_sym.push(0)
+                    edges[gid].alive = false
+                    gate_hint = .Some(ge.next)
+                    continue
+                }
+                tri_emitted[ti] = true
+                emitted += 1
+                emitted_tris.push(eb)
+                emitted_tris.push(ea)
+                emitted_tris.push(w)
+
+                let gn_id = ge.next
+                let gp_id = ge.prev
+                let is_e = gn_id != gid && gp_id != gid && edges[gn_id].next == gp_id &&
+                    edges[gn_id].alive && edges[gp_id].alive && w == edges[gn_id].b
+                let is_r = !is_e && gn_id != gid && edges[gn_id].alive && w == edges[gn_id].b
+                let is_l = !is_e && !is_r && gp_id != gid && edges[gp_id].alive && w == edges[gp_id].a
+
+                let _ = seen_dir.insert(local_edge_key(eb, ea))
+                let _ = seen_dir.insert(local_edge_key(ea, w))
+                let _ = seen_dir.insert(local_edge_key(w, eb))
+                edges[gid].alive = false
+
+                if w.to_u64() == next_new_v {
+                    edge_sym.push(1)
+                    let idx = w.to_u64()
+                    let pred_x = qpx[eb.to_u64()] + qpx[ea.to_u64()] - qpx[opp.to_u64()]
+                    let pred_y = qpy[eb.to_u64()] + qpy[ea.to_u64()] - qpy[opp.to_u64()]
+                    let pred_z = qpz[eb.to_u64()] + qpz[ea.to_u64()] - qpz[opp.to_u64()]
+                    let pred_ox = std.num.clamp(qox[eb.to_u64()] + qox[ea.to_u64()] - qox[opp.to_u64()], -oct_half_i32, oct_half_i32)
+                    let pred_oy = std.num.clamp(qoy[eb.to_u64()] + qoy[ea.to_u64()] - qoy[opp.to_u64()], -oct_half_i32, oct_half_i32)
+                    push_varint_u32(mut pos_dx, zigzag_encode_i32(qpx[idx] - pred_x))
+                    push_varint_u32(mut pos_dy, zigzag_encode_i32(qpy[idx] - pred_y))
+                    push_varint_u32(mut pos_dz, zigzag_encode_i32(qpz[idx] - pred_z))
+                    push_varint_u32(mut oct_dx_para, zigzag_encode_i32(wrap_oct_delta(qox[idx], pred_ox, oct_half_i32)))
+                    push_varint_u32(mut oct_dy_para, zigzag_encode_i32(wrap_oct_delta(qoy[idx], pred_oy, oct_half_i32)))
+                    last_qx = qpx[idx]
+                    last_qy = qpy[idx]
+                    last_qz = qpz[idx]
+                    last_ox = qox[idx]
+                    last_oy = qoy[idx]
+                    next_new_v += 1
+                    let el = spiral_push_edge(mut edges, ea, w, eb, seen_dir)
+                    let er = spiral_push_edge(mut edges, w, eb, ea, seen_dir)
+                    spiral_link(mut edges, gp_id, el)
+                    spiral_link(mut edges, el, er)
+                    spiral_link(mut edges, er, gn_id)
+                    gate_hint = .Some(er)
+                } else if is_e {
+                    edge_sym.push(4)
+                    edges[gn_id].alive = false
+                    edges[gp_id].alive = false
+                    gate_hint = .None
+                } else if is_r {
+                    edge_sym.push(2)
+                    let after_gn = edges[gn_id].next
+                    edges[gn_id].alive = false
+                    let en = spiral_push_edge(mut edges, ea, w, eb, seen_dir)
+                    spiral_link(mut edges, gp_id, en)
+                    spiral_link(mut edges, en, after_gn)
+                    gate_hint = .Some(en)
+                } else if is_l {
+                    edge_sym.push(3)
+                    let before_gp = edges[gp_id].prev
+                    edges[gp_id].alive = false
+                    let en = spiral_push_edge(mut edges, w, eb, ea, seen_dir)
+                    spiral_link(mut edges, before_gp, en)
+                    spiral_link(mut edges, en, gn_id)
+                    gate_hint = .Some(en)
+                } else {
+                    if w.to_u64() >= next_new_v {
+                        fail .InvalidParam { field: "meshlet.vertex_visit_order" }
+                    }
+                    edge_sym.push(5)
+                    reuse_lit.push((next_new_v - 1 - w.to_u64()).to_u8())
+                    let el = spiral_push_edge(mut edges, ea, w, eb, seen_dir)
+                    let er = spiral_push_edge(mut edges, w, eb, ea, seen_dir)
+                    spiral_link(mut edges, gp_id, el)
+                    spiral_link(mut edges, el, er)
+                    spiral_link(mut edges, er, gn_id)
+                    gate_hint = .Some(er)
+                }
+            } else {
+                let seed_ti: u64 = 0
+                for ti in 0u64..tc {
+                    if !tri_emitted[ti] { seed_ti = ti; break }
+                }
+                tri_emitted[seed_ti] = true
+                emitted += 1
+                let a = mesh.meshlet_triangles[t_off + seed_ti * 3]
+                let b = mesh.meshlet_triangles[t_off + seed_ti * 3 + 1]
+                let c = mesh.meshlet_triangles[t_off + seed_ti * 3 + 2]
+                emitted_tris.push(a)
+                emitted_tris.push(b)
+                emitted_tris.push(c)
+                let corners: [u8; 3] = [a, b, c]
+                let mask: u8 = 0
+                for ci in 0u64..3 {
+                    let v = corners[ci]
+                    if v.to_u64() == next_new_v {
+                        mask |= (1u8 << ci.to_u8())
+                        let idx = v.to_u64()
+                        push_varint_u32(mut pos_dx, zigzag_encode_i32(qpx[idx] - last_qx))
+                        push_varint_u32(mut pos_dy, zigzag_encode_i32(qpy[idx] - last_qy))
+                        push_varint_u32(mut pos_dz, zigzag_encode_i32(qpz[idx] - last_qz))
+                        push_varint_u32(mut oct_dx_para, zigzag_encode_i32(wrap_oct_delta(qox[idx], last_ox, oct_half_i32)))
+                        push_varint_u32(mut oct_dy_para, zigzag_encode_i32(wrap_oct_delta(qoy[idx], last_oy, oct_half_i32)))
+                        last_qx = qpx[idx]
+                        last_qy = qpy[idx]
+                        last_qz = qpz[idx]
+                        last_ox = qox[idx]
+                        last_oy = qoy[idx]
+                        next_new_v += 1
+                    } else {
+                        if v.to_u64() >= next_new_v {
+                            fail .InvalidParam { field: "meshlet.vertex_visit_order" }
+                        }
+                        reuse_lit.push((next_new_v - 1 - v.to_u64()).to_u8())
+                    }
+                }
+                edge_sym.push(0x10u8 | mask)
+                let _ = seen_dir.insert(local_edge_key(a, b))
+                let _ = seen_dir.insert(local_edge_key(b, c))
+                let _ = seen_dir.insert(local_edge_key(c, a))
+                let e0 = spiral_push_edge(mut edges, a, b, c, seen_dir)
+                let e1 = spiral_push_edge(mut edges, b, c, a, seen_dir)
+                let e2 = spiral_push_edge(mut edges, c, a, b, seen_dir)
+                spiral_link(mut edges, e0, e1)
+                spiral_link(mut edges, e1, e2)
+                spiral_link(mut edges, e2, e0)
+                gate_hint = .Some(e0)
+            }
+        }
+
+        if next_new_v != vc {
+            fail .InvalidParam { field: "meshlet.vertex_visit_order" }
+        }
+
+        // Accumulate per-meshlet and crease-aware global quantized geometric normals.
+        let geom_norms = compute_local_geom_normals(qpx.view_of(), qpy.view_of(), qpz.view_of(), step, emitted_tris.view_of())
+        for lv in 0u64..vc {
+            let (gx, gy) = encode_octahedral_normal(geom_norms[lv], config.oct_bits)
+            push_varint_u32(mut oct_dx_geom, zigzag_encode_i32(wrap_oct_delta(qox[lv], gx, oct_half_i32)))
+            push_varint_u32(mut oct_dy_geom, zigzag_encode_i32(wrap_oct_delta(qoy[lv], gy, oct_half_i32)))
+        }
+        accumulate_crease_faces(mut global_face_map, qpx.view_of(), qpy.view_of(), qpz.view_of(), step, emitted_tris.view_of())
+        saved_qpx.push(move qpx)
+        saved_qpy.push(move qpy)
+        saved_qpz.push(move qpz)
+        saved_qox.push(move qox)
+        saved_qoy.push(move qoy)
+        saved_local_n.push(move geom_norms)
+    }
+
+    // Mode 2: crease-aware global-welded geometric smooth normals (welds curved meshlet
+    // boundaries while preserving crisp 90-degree architectural wall corners).
+    for mi in 0u64..saved_qpx.len() {
+        let vc = saved_qpx[mi].len()
+        for lv in 0u64..vc {
+            let pk = quant_pos_key(saved_qpx[mi][lv], saved_qpy[mi][lv], saved_qpz[mi][lv])
+            let gn = resolve_crease_normal(global_face_map, pk, saved_local_n[mi][lv])
+            let (gx, gy) = encode_octahedral_normal(gn, config.oct_bits)
+            push_varint_u32(mut oct_dx_glob, zigzag_encode_i32(wrap_oct_delta(saved_qox[mi][lv], gx, oct_half_i32)))
+            push_varint_u32(mut oct_dy_glob, zigzag_encode_i32(wrap_oct_delta(saved_qoy[mi][lv], gy, oct_half_i32)))
+        }
+    }
+
+    // Automatically select whichever normal predictor (0 = parallelogram, 1 = local geom, 2 = global-welded geom)
+    // yields smaller compressed residuals.
+    let para_size = std.compress.deflate.deflate_level(oct_dx_para.view_of(), 9).len() +
+        std.compress.deflate.deflate_level(oct_dy_para.view_of(), 9).len()
+    let geom_size = std.compress.deflate.deflate_level(oct_dx_geom.view_of(), 9).len() +
+        std.compress.deflate.deflate_level(oct_dy_geom.view_of(), 9).len()
+    let glob_size = std.compress.deflate.deflate_level(oct_dx_glob.view_of(), 9).len() +
+        std.compress.deflate.deflate_level(oct_dy_glob.view_of(), 9).len()
+    let norm_mode: u8 = if glob_size < geom_size && glob_size < para_size {
+        2
+    } else if geom_size < para_size {
+        1
+    } else {
+        0
+    }
+    let oct_dx = match norm_mode {
+        2 => move oct_dx_glob,
+        1 => move oct_dx_geom,
+        _ => move oct_dx_para,
+    }
+    let oct_dy = match norm_mode {
+        2 => move oct_dy_glob,
+        1 => move oct_dy_geom,
+        _ => move oct_dy_para,
+    }
+
+    // FMESH v2 stores only vertex/triangle counts per meshlet; bounding spheres and
+    // backface cones are always refitted directly from decoded quantized vertices.
+    let meta_stream = Vec.with_capacity<u8>(mesh.headers.len() * 2)
+    for b in meta_vc { meta_stream.push(b) }
+    for b in meta_tc { meta_stream.push(b) }
+
+    let body = Vec.new<u8>()
+    let streams: [Vec<u8>; 8] = [
+        meta_stream, edge_sym, reuse_lit, pos_dx, pos_dy, pos_dz, oct_dx, oct_dy,
+    ]
+    for s in streams {
+        push_varint_u32(mut body, s.len().to_u32())
+    }
+    for s in streams {
+        for b in s { body.push(b) }
+    }
+    let comp_zstd = std.compress.zstd.compress(body.view_of())
+    let comp_defl = std.compress.deflate.deflate_level(body.view_of(), 9)
+
+    // Evaluate Hybrid Per-Stream Entropy Coding (comp_tag = 3):
+    // For each of the 8 SoA streams, pick the smallest of Deflate-9 (0),
+    // Context-Adaptive 32-bit Binary Arithmetic Coding (1), Zstd (2), or Raw (3).
+    let ac_packed = Vec.new<u8>()
+    let vx_vals = decode_varint_stream(streams[3].view_of())?
+    let vy_vals = decode_varint_stream(streams[4].view_of())?
+    let vz_vals = decode_varint_stream(streams[5].view_of())?
+    let ox_vals = decode_varint_stream(streams[6].view_of())?
+    let oy_vals = decode_varint_stream(streams[7].view_of())?
+
+    let (m0, c0) = pick_best_stream(streams[0].view_of(), .None)
+    let (m1, c1) = pick_best_stream(streams[1].view_of(), .Some(arith_encode_edge_syms(streams[1].view_of())))
+    let (m2, c2) = pick_best_stream(streams[2].view_of(), .None)
+    let (m3, c3) = pick_best_stream(streams[3].view_of(), .Some(arith_encode_residuals(vx_vals.view_of())))
+    let (m4, c4) = pick_best_stream(streams[4].view_of(), .Some(arith_encode_residuals(vy_vals.view_of())))
+    let (m5, c5) = pick_best_stream(streams[5].view_of(), .Some(arith_encode_residuals(vz_vals.view_of())))
+    let (m6, c6) = pick_best_stream(streams[6].view_of(), .Some(arith_encode_residuals(ox_vals.view_of())))
+    let (m7, c7) = pick_best_stream(streams[7].view_of(), .Some(arith_encode_residuals(oy_vals.view_of())))
+
+    let modes: [u8; 8] = [m0, m1, m2, m3, m4, m5, m6, m7]
+    let stream_modes: u16 = 0
+    for i in 0u64..8 {
+        stream_modes |= (modes[i].to_u16() & 3u16) << (i.to_u16() * 2u16)
+    }
+
+    let ac_counts: [u32; 8] = [
+        streams[0].len().to_u32(),
+        streams[1].len().to_u32(),
+        streams[2].len().to_u32(),
+        if m3 == 1 { vx_vals.len().to_u32() } else { streams[3].len().to_u32() },
+        if m4 == 1 { vy_vals.len().to_u32() } else { streams[4].len().to_u32() },
+        if m5 == 1 { vz_vals.len().to_u32() } else { streams[5].len().to_u32() },
+        if m6 == 1 { ox_vals.len().to_u32() } else { streams[6].len().to_u32() },
+        if m7 == 1 { oy_vals.len().to_u32() } else { streams[7].len().to_u32() },
+    ]
+    let ac_chunks: [Vec<u8>; 8] = [c0, c1, c2, c3, c4, c5, c6, c7]
+    ac_packed.push_u16_le(stream_modes)
+    for i in 0u64..8 {
+        push_varint_u32(mut ac_packed, ac_counts[i])
+        push_varint_u32(mut ac_packed, ac_chunks[i].len().to_u32())
+    }
+    for c in ac_chunks {
+        for b in c { ac_packed.push(b) }
+    }
+
+    let comp_tag: u8 = if ac_packed.len() < comp_defl.len() && ac_packed.len() < comp_zstd.len() {
+        3
+    } else if comp_defl.len() < comp_zstd.len() {
+        1
+    } else {
+        0
+    }
+    let compressed = match comp_tag {
+        3 => move ac_packed,
+        1 => move comp_defl,
+        _ => move comp_zstd,
+    }
+
+    // Fixed 84-byte v2 outer frame header (52-byte semantic header + 32-byte BLAKE3
+    // covering header[0..52) || compressed payload) + entropy-coded payload.
+    let header52 = Vec.with_capacity<u8>(52)
+    for m in FMESH_MAGIC { header52.push(m) }
+    header52.push_u32_le(FMESH_VERSION)
+    header52.push(config.pos_bits)
+    header52.push(config.oct_bits)
+    header52.push(comp_tag)
+    header52.push(norm_mode)
+    header52.push_u32_le(mesh.headers.len().to_u32())
+    header52.push_u32_le(body.len().to_u32())
+    push_f32_le(mut header52, aabb_min.x)
+    push_f32_le(mut header52, aabb_min.y)
+    push_f32_le(mut header52, aabb_min.z)
+    push_f32_le(mut header52, step.x)
+    push_f32_le(mut header52, step.y)
+    push_f32_le(mut header52, step.z)
+    header52.push_u32_le(std.hash.crc32c(body.view_of()))
+
+    let frame_hash = compute_fmesh_v2_hash(header52.view_of(), compressed.view_of())
+
+    let out = Vec.with_capacity<u8>(FMESH_HEADER_BYTES + compressed.len())
+    for b in header52 { out.push(b) }
+    for b in frame_hash { out.push(b) }
+    for b in compressed { out.push(b) }
+    out
+}
+
+/// Measure total bit-rate (including outer frame header, meshlet headers,
+/// vertex positions, octahedral normals, and triangle micro-indices).
+///
+/// Computes `bits_per_vertex` against `referenced_vertices` (unique global
+/// vertices actually referenced by meshlets) so unreferenced vertex padding
+/// cannot artificially dilute reported bit-rates.
+pub fn measure_meshlet_bitrate(
+    encoded: [u8],
+    mesh: MeshletMesh,
+    config: MeshletCodecConfig,
+) -> MeshletBitrateReport {
+    let (mn, mx) = compute_aabb(mesh.positions.view_of())
+    let ext = mx.sub(mn)
+    let max_ext = std.f32.max(ext.x, std.f32.max(ext.y, ext.z))
+    let max_q = ((1u32 << config.pos_bits.to_u32()) - 1u32).to_f32()
+    let max_axis_err = max_ext / (2.0 * max_q)
+    let max_3d_err = max_axis_err * 1.7320508 + 1.0e-5
+    let src_verts = mesh.positions.len()
+    let ref_set = Set.new<u32>()
+    for gv in mesh.meshlet_vertices {
+        let _ = ref_set.insert(gv)
+    }
+    let ref_verts = ref_set.len()
+    let bpv = if ref_verts > 0 {
+        (encoded.len().to_f64() * 8.0) / ref_verts.to_f64()
+    } else {
+        0.0
+    }
+    MeshletBitrateReport {
+        encoded_bytes: encoded.len(),
+        source_vertices: src_verts,
+        referenced_vertices: ref_verts,
+        meshlet_count: mesh.headers.len(),
+        triangle_count: mesh.triangle_count(),
+        bits_per_vertex: bpv,
+        max_pos_quant_bound: max_3d_err,
+    }
+}

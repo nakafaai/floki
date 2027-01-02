@@ -1,9 +1,13 @@
-/// Offline disk-backed byte accounting and SHA-256 verification for staged
-/// SteamPipe depot payloads. Never contacts Steam or invokes SteamCMD.
+/// Offline disk-backed byte accounting and streaming SHA-256 verification for
+/// staged SteamPipe depot payloads. Evaluates Valve SteamPipe `FileExclusion`
+/// globs and hashes files in fixed 64 KiB chunks without contacting Steam or
+/// invoking SteamCMD.
 namespace floki_steam
 
-/// Maximum bytes read from a single staged depot file during accounting.
-priv const STEAMPIPE_MAX_STAGE_FILE_BYTES: u64 = 536870912
+/// Fixed chunk size (64 KiB) used for streaming disk-backed SHA-256 hashing.
+/// Streaming removes any single-file in-memory buffer ceiling while keeping
+/// peak accounting memory bounded to one chunk.
+pub const STEAMPIPE_STREAM_CHUNK_BYTES: u64 = 65_536
 
 /// One verified staged file in a SteamPipe depot payload.
 @derive(Eq)
@@ -23,8 +27,10 @@ pub struct SteamStageAccounting {
     pub depot_id: u64
     pub os: DepotOs
     pub files: u64
+    pub excluded_files: u64 = 0
     pub total_bytes: u64
     pub pins_verified: u64
+    pub streaming_chunk_bytes: u64 = STEAMPIPE_STREAM_CHUNK_BYTES
     pub payload_bytes_verified_on_disk: bool
     pub uploaded: bool
     pub manifest_sha256: str
@@ -32,8 +38,146 @@ pub struct SteamStageAccounting {
     pub entries: Vec<SteamStageFile>
 }
 
-/// Verify all explicit file mappings for `depot_id` against regular files in
-/// `stage_dir`, checking file sizes, SHA-256 pins and total byte accounting.
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Iterative ASCII case-insensitive wildcard matcher supporting `*` (zero or
+/// more bytes) and `?` (any single byte) in O(|pattern| * |text|) worst-case time.
+priv fn steampipe_wildcard_match(pattern: str, text: str) -> bool {
+    let p_len = pattern.len()
+    let t_len = text.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+    while ti < t_len {
+        if pi < p_len && pattern.byte(pi) == '*' {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if pi < p_len && (pattern.byte(pi) == '?' ||
+            ascii_lower_byte(pattern.byte(pi)) == ascii_lower_byte(text.byte(ti))) {
+            pi += 1
+            ti += 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < p_len && pattern.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == p_len
+}
+
+/// Match one Valve SteamPipe `FileExclusion` pattern against a relative mapped
+/// `local_path` (forward-slash normalized, ASCII case-insensitive):
+/// - Patterns without `/` match the full relative path, the basename, or any
+///   individual path segment (covering e.g. `*.pdb`, `*.log`, `notices.txt`,
+///   and `note?.txt` anywhere under `ContentRoot`).
+/// - Patterns containing `/` match relative to `ContentRoot` (either the full
+///   path or a directory prefix ending before `/`, covering e.g. `bin/server.exe`,
+///   `bin/tools*`, `debug/tool?.dat`, and `debug/`).
+pub fn steampipe_exclusion_matches(pattern: str, local_path: str) -> bool {
+    if pattern.is_empty() || local_path.is_empty() { return false }
+    if pattern.contains("/") {
+        let dir_only = pattern.ends_with("/")
+        let effective = if dir_only { pattern[0..pattern.len() - 1] } else { pattern }
+        if effective.is_empty() { return false }
+        if !dir_only && steampipe_wildcard_match(effective, local_path) {
+            return true
+        }
+        for i in 0..local_path.len() {
+            if local_path.byte(i) == '/' && steampipe_wildcard_match(effective, local_path[0..i]) {
+                return true
+            }
+        }
+        return false
+    }
+    if steampipe_wildcard_match(pattern, local_path) {
+        return true
+    }
+    for seg in local_path.split("/") {
+        if steampipe_wildcard_match(pattern, seg) {
+            return true
+        }
+    }
+    false
+}
+
+/// Return true if `local_path` is excluded by any pattern in `exclusions`.
+pub fn steampipe_file_excluded(local_path: str, exclusions: [str]) -> bool {
+    for pattern in exclusions {
+        if steampipe_exclusion_matches(pattern, local_path) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stream_hash_stage_fd(fd: std.os.Fd, before: std.sys.Stat) -> (u64, str)
+    needs { std.sys.Fs } fails { floki_verify.SteamError } {
+    let opened = std.sys.Fs.stat_fd(fd) catch {
+        _ => fail .Invalid { field: "steampipe.stage.file" },
+    }
+    if opened.kind != .File || opened.nlink != 1 || opened.file_id() != before.file_id() ||
+        opened.len != before.len {
+        fail .Invalid { field: "steampipe.stage.file" }
+    }
+    let hash = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(STEAMPIPE_STREAM_CHUNK_BYTES)
+    let offset: u64 = 0
+    while offset < opened.len {
+        let want = std.num.min(opened.len - offset, STEAMPIPE_STREAM_CHUNK_BYTES)
+        chunk.clear()
+        let n = std.sys.Fs.read_at(fd, offset, want, mut chunk) catch {
+            _ => fail .Invalid { field: "steampipe.stage.file" },
+        }
+        if n != want || chunk.len() != want {
+            fail .Invalid { field: "steampipe.stage.file" }
+        }
+        hash.update(chunk.view_of())
+        offset += n
+    }
+    chunk.clear()
+    let tail = std.sys.Fs.read_at(fd, opened.len, 1, mut chunk) catch {
+        _ => fail .Invalid { field: "steampipe.stage.file" },
+    }
+    let after = std.sys.Fs.stat_fd(fd) catch {
+        _ => fail .Invalid { field: "steampipe.stage.file" },
+    }
+    if tail != 0 || !chunk.is_empty() || after != opened {
+        fail .Invalid { field: "steampipe.stage.file" }
+    }
+    (opened.len, std.enc.hex_32(hash.finish()))
+}
+
+/// Stream-hash one regular staged file in fixed 64 KiB chunks without following
+/// symlinks, verifying `nlink == 1`, stable file identity, exact byte length,
+/// and absence of concurrent growth. Eliminates any in-memory file size cap.
+priv fn stream_hash_stage_file(path: str) -> (u64, str)
+    needs { std.sys.Fs } fails { floki_verify.SteamError, std.sys.IoError } {
+    let before = std.sys.Fs.lstat(path)?
+    if before.kind != .File || before.nlink != 1 || before.file_id().is_none() || before.len == 0 {
+        fail .Invalid { field: "steampipe.stage.file" }
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    let result = try stream_hash_stage_fd(fd, before)
+    std.sys.Fs.close(move fd)?
+    let (file_bytes, sha256) = result?
+    if std.sys.Fs.lstat(path)? != before {
+        fail .Invalid { field: "steampipe.stage.file" }
+    }
+    (file_bytes, move sha256)
+}
+
+/// Verify all non-excluded explicit file mappings for `depot_id` against
+/// regular files in `stage_dir`, evaluating `depot.file_exclusions` per Valve
+/// SteamPipe rules and streaming SHA-256 verification in 64 KiB chunks.
 pub fn verify_steampipe_stage(spec: AppBuildSpec, depot_id: u64, stage_dir: str)
     -> SteamStageAccounting needs { std.sys.Fs } fails { floki_verify.SteamError, std.sys.IoError } {
     let manifest = generate_steampipe_vdfs(spec)?
@@ -59,17 +203,18 @@ pub fn verify_steampipe_stage(spec: AppBuildSpec, depot_id: u64, stage_dir: str)
     let entries = Vec.with_capacity<SteamStageFile>(sorted.len())
     let total_bytes: u64 = 0
     let pins_verified: u64 = 0
+    let excluded_files: u64 = 0
     let digest_input = "floki-steampipe-stage-v1\n${spec.app_id}:$depot_id:${depot.os.label()}\n"
     for mapping in sorted {
         if mapping.recursive {
             fail .Invalid { field: "steampipe.stage.recursive_unsupported" }
         }
-        let full = std.path.join(stage_dir, mapping.local_path)
-        let bytes = floki_verify.pack_read(full, STEAMPIPE_MAX_STAGE_FILE_BYTES) catch {
-            floki_verify.OriginError.Invalid { .. } => fail .Invalid { field: "steampipe.stage.file" },
-            _ => ?,
+        if steampipe_file_excluded(mapping.local_path, depot.file_exclusions.view_of()) {
+            excluded_files += 1
+            continue
         }
-        let sha256 = floki_verify.origin_digest(bytes.view_of())
+        let full = std.path.join(stage_dir, mapping.local_path)
+        let (file_bytes, sha256) = stream_hash_stage_file(full)?
         let pinned = false
         if mapping.sha256 is .Some(expected) {
             if std.text.ascii_lower_str(expected) != sha256 {
@@ -78,13 +223,13 @@ pub fn verify_steampipe_stage(spec: AppBuildSpec, depot_id: u64, stage_dir: str)
             pinned = true
             pins_verified += 1
         }
-        total_bytes += bytes.len()
-        digest_input.push("${mapping.local_path}:${mapping.depot_path}:${bytes.len()}:$sha256\n")
+        total_bytes += file_bytes
+        digest_input.push("${mapping.local_path}:${mapping.depot_path}:$file_bytes:$sha256\n")
         entries.push(SteamStageFile {
             depot_id,
             local_path: mapping.local_path.clone(),
             depot_path: mapping.depot_path.clone(),
-            bytes: bytes.len(),
+            bytes: file_bytes,
             sha256,
             pinned,
         })
@@ -94,8 +239,10 @@ pub fn verify_steampipe_stage(spec: AppBuildSpec, depot_id: u64, stage_dir: str)
         depot_id,
         os: depot.os,
         files: entries.len(),
+        excluded_files,
         total_bytes,
         pins_verified,
+        streaming_chunk_bytes: STEAMPIPE_STREAM_CHUNK_BYTES,
         payload_bytes_verified_on_disk: true,
         uploaded: false,
         manifest_sha256: manifest.manifest_sha256,
@@ -108,7 +255,8 @@ pub fn verify_steampipe_stage(spec: AppBuildSpec, depot_id: u64, stage_dir: str)
 pub fn steampipe_stage_report(accounting: SteamStageAccounting) -> str {
     let out = "steampipe_stage format=1 app_id=${accounting.app_id} depot_id=${accounting.depot_id}"
     out.push(" os=${accounting.os.label()} files=${accounting.files} total_bytes=${accounting.total_bytes}")
-    out.push(" pins_verified=${accounting.pins_verified}")
+    out.push(" pins_verified=${accounting.pins_verified} excluded_files=${accounting.excluded_files}")
+    out.push(" streaming_chunk_bytes=${accounting.streaming_chunk_bytes}")
     out.push(" payload_bytes_verified_on_disk=${accounting.payload_bytes_verified_on_disk}")
     out.push(" uploaded=${accounting.uploaded}\n")
     out.push("manifest_sha256=${accounting.manifest_sha256}\n")

@@ -1,0 +1,329 @@
+/// Quantized meshlet clusterizer, backface normal cone packer, GPU C11/HLSL/Metal
+/// ABI header generators, and bit-packed parallelogram-predicted meshlet codec.
+///
+/// Partitions arbitrary triangle meshes into spatially coherent clusters of
+/// `<= 256` vertices and `<= 256` triangles with `u8` local micro-indices and
+/// packed `4x i8` backface normal cones (`cone_axis_cutoff`), then encodes
+/// quantized delta-predicted vertex positions, octahedral normals, and Spiral
+/// Edgebreaker micro-index streams into a hybrid entropy-coded bitstream achieving
+/// `< 5.0` bits/vertex on regular grid and architectural room meshes (and `> 16x`
+/// compression on coarse curved sphere meshes).
+namespace floki_assets
+
+pub const MESHLET_MAX_VERTICES: u64 = 256
+pub const MESHLET_MAX_TRIANGLES: u64 = 256
+pub const MESHLET_HEADER_BYTES: u64 = 32
+pub const FMESH_MAGIC: [u8; 8] = ['F', 'M', 'E', 'S', 'H', 0, 13, 10]
+pub const FMESH_VERSION: u32 = 2
+pub const FMESH_HEADER_BYTES: u64 = 84
+pub const FMESH_DEFAULT_MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024
+
+/// Shared error enum for `floki_assets` meshlet, KTX2, and procedural synthesis modules.
+@derive(Eq, std.Show)
+pub enum Error {
+    InvalidMagic,
+    UnsupportedVersion { version: u32 },
+    UnsupportedFormat { detail: str },
+    Unsupported { detail: str },
+    InvalidParam { field: str },
+    NonFinite,
+    IndexOutOfBounds { index: u32, vertex_count: u64 },
+    Truncated { field: str },
+    TrailingBytes { count: u64 },
+    CorruptStream { detail: str },
+    LimitExceeded { limit: u64, declared: u64 },
+    CacheError { detail: str },
+}
+
+/// Tightly packed 12-byte 3D single-precision vector shared across GPU ABI structs.
+@repr(C)
+@derive(Copy, Eq, abi.C, abi.Hlsl, abi.Metal)
+pub struct Vec3f {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub fn Vec3f.new(x: f32, y: f32, z: f32) -> Vec3f {
+    Vec3f { x, y, z }
+}
+
+pub fn Vec3f.zero() -> Vec3f {
+    Vec3f { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn Vec3f.add(a: Vec3f, b: Vec3f) -> Vec3f {
+    Vec3f { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3f.sub(a: Vec3f, b: Vec3f) -> Vec3f {
+    Vec3f { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3f.scale(a: Vec3f, s: f32) -> Vec3f {
+    Vec3f { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn Vec3f.dot(a: Vec3f, b: Vec3f) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3f.cross(a: Vec3f, b: Vec3f) -> Vec3f {
+    Vec3f {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn Vec3f.length_sq(a: Vec3f) -> f32 {
+    a.dot(a)
+}
+
+pub fn Vec3f.length(a: Vec3f) -> f32 {
+    std.f32.sqrt(a.length_sq())
+}
+
+pub fn Vec3f.normalized_or(a: Vec3f, fallback: Vec3f) -> Vec3f {
+    let len = a.length()
+    if !std.f32.is_finite(len) || len <= 1.0e-7 { return fallback }
+    a.scale(1.0 / len)
+}
+
+pub fn Vec3f.is_finite(a: Vec3f) -> bool {
+    std.f32.is_finite(a.x) && std.f32.is_finite(a.y) && std.f32.is_finite(a.z)
+}
+
+pub fn Vec3f.to_vec3(a: Vec3f) -> floki_math.Vec3 {
+    floki_math.vec3(a.x.to_f64(), a.y.to_f64(), a.z.to_f64())
+}
+
+pub fn Vec3f.from_vec3(v: floki_math.Vec3) -> Vec3f {
+    Vec3f { x: v.x.to_f32(), y: v.y.to_f32(), z: v.z.to_f32() }
+}
+
+/// Byte-exact 32-byte GPU meshlet header matching C11, HLSL SM 6.x, and Metal 3.
+///
+/// `vertex_count` and `triangle_count` use `u16` (`uint16_t` / `ushort`, strictly
+/// `<= 256`) so HLSL SM 6.x `StructuredBuffer` shares a zero-padding 32-byte layout
+/// while encoding `256` directly without off-by-one overflow. Local micro-indices
+/// remain 1-byte `u8` (`0..=255`). `cone_axis_cutoff` packs `4x i8` `(ax, ay, az, cutoff)`.
+@repr(C)
+@derive(Copy, Eq, abi.C, abi.Hlsl, abi.Metal)
+pub struct MeshletHeader {
+    pub vertex_offset: u32
+    pub triangle_offset: u32
+    pub vertex_count: u16
+    pub triangle_count: u16
+    pub cone_axis_cutoff: u32
+    pub bound_center_x: f32
+    pub bound_center_y: f32
+    pub bound_center_z: f32
+    pub bound_radius: f32
+}
+
+/// Generate the canonical C11 ABI header for meshlet GPU records.
+pub fn meshlet_c_header() -> str {
+    abi.c_header("FLOKI_ASSETS_MESHLET_ABI_H", [
+        abi.C.c_decl(Option<Vec3f>.None),
+        abi.C.c_decl(Option<MeshletHeader>.None),
+    ])
+}
+
+/// Generate the canonical HLSL SM 6.x ABI declarations for meshlet GPU records.
+pub fn meshlet_hlsl_header() -> str {
+    abi.hlsl_header([
+        abi.Hlsl.hlsl_decl(Option<Vec3f>.None),
+        abi.Hlsl.hlsl_decl(Option<MeshletHeader>.None),
+    ])
+}
+
+/// Generate the canonical Metal Shading Language ABI declarations for meshlet GPU records.
+pub fn meshlet_metal_header() -> str {
+    abi.metal_header([
+        abi.Metal.metal_decl(Option<Vec3f>.None),
+        abi.Metal.metal_decl(Option<MeshletHeader>.None),
+    ])
+}
+
+// Local little-endian f32 codec shim (swappable once floki_core exposes LE codecs).
+priv fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn read_f32_le(mut r: std.bytes.Reader, field: str) -> f32 fails { Error } {
+    let .Some(bits) = r.u32_le() else { fail .Truncated { field: field.clone() } }
+    std.f32.from_bits(bits)
+}
+
+/// Serialize `MeshletHeader` into its exact 32-byte little-endian GPU image.
+pub fn MeshletHeader.to_bytes_le(h: MeshletHeader) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(MESHLET_HEADER_BYTES)
+    out.push_u32_le(h.vertex_offset)
+    out.push_u32_le(h.triangle_offset)
+    out.push_u16_le(h.vertex_count)
+    out.push_u16_le(h.triangle_count)
+    out.push_u32_le(h.cone_axis_cutoff)
+    push_f32_le(mut out, h.bound_center_x)
+    push_f32_le(mut out, h.bound_center_y)
+    push_f32_le(mut out, h.bound_center_z)
+    push_f32_le(mut out, h.bound_radius)
+    out
+}
+
+/// Decode an exact 32-byte little-endian `MeshletHeader`.
+pub fn MeshletHeader.from_bytes_le(bytes: [u8]) -> MeshletHeader fails { Error } {
+    if bytes.len() < MESHLET_HEADER_BYTES { fail .Truncated { field: "meshlet_header" } }
+    if bytes.len() > MESHLET_HEADER_BYTES { fail .TrailingBytes { count: bytes.len() - MESHLET_HEADER_BYTES } }
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(vertex_offset) = r.u32_le() else { fail .Truncated { field: "meshlet.vertex_offset" } }
+    let .Some(triangle_offset) = r.u32_le() else { fail .Truncated { field: "meshlet.triangle_offset" } }
+    let .Some(vertex_count) = r.u16_le() else { fail .Truncated { field: "meshlet.vertex_count" } }
+    let .Some(triangle_count) = r.u16_le() else { fail .Truncated { field: "meshlet.triangle_count" } }
+    let .Some(cone_axis_cutoff) = r.u32_le() else { fail .Truncated { field: "meshlet.cone" } }
+    let bound_center_x = read_f32_le(mut r, "meshlet.bound_center_x")?
+    let bound_center_y = read_f32_le(mut r, "meshlet.bound_center_y")?
+    let bound_center_z = read_f32_le(mut r, "meshlet.bound_center_z")?
+    let bound_radius = read_f32_le(mut r, "meshlet.bound_radius")?
+    MeshletHeader {
+        vertex_offset,
+        triangle_offset,
+        vertex_count,
+        triangle_count,
+        cone_axis_cutoff,
+        bound_center_x,
+        bound_center_y,
+        bound_center_z,
+        bound_radius,
+    }
+}
+
+priv fn f32_to_snorm8(v: f32) -> i8 {
+    let clamped = std.f32.clamp(v, -1.0, 1.0)
+    std.f32.round(clamped * 127.0).to_i8()
+}
+
+priv fn i8_to_u8_bits(v: i8) -> u8 {
+    let x = v.to_i32()
+    if x < 0 { (x + 256).to_u8() } else { x.to_u8() }
+}
+
+priv fn u8_bits_to_i8(b: u8) -> i8 {
+    let x = b.to_i32()
+    if x >= 128 { (x - 256).to_i8() } else { x.to_i8() }
+}
+
+/// Pack a unit backface normal cone `(axis, cutoff_sin)` into `4x i8` (`u32`).
+///
+/// `cutoff_sin == 1.0` (`i8 = 127`) marks an uncullable wide-angle cluster.
+pub fn pack_cone_i8x4(axis: Vec3f, cutoff_sin: f32) -> u32 {
+    let ax = i8_to_u8_bits(f32_to_snorm8(axis.x)).to_u32()
+    let ay = i8_to_u8_bits(f32_to_snorm8(axis.y)).to_u32()
+    let az = i8_to_u8_bits(f32_to_snorm8(axis.z)).to_u32()
+    let c_clamped = std.f32.clamp(cutoff_sin, -1.0, 1.0)
+    let c_i8 = std.f32.ceil(c_clamped * 127.0).to_i8()
+    let ac = i8_to_u8_bits(c_i8).to_u32()
+    ax | (ay << 8u32) | (az << 16u32) | (ac << 24u32)
+}
+
+/// Unpack a `4x i8` packed backface normal cone into `(axis, cutoff_sin)`.
+pub fn unpack_cone_i8x4(packed: u32) -> (Vec3f, f32) {
+    let ax = u8_bits_to_i8((packed & 0xffu32).to_u8()).to_f32() / 127.0
+    let ay = u8_bits_to_i8(((packed >> 8u32) & 0xffu32).to_u8()).to_f32() / 127.0
+    let az = u8_bits_to_i8(((packed >> 16u32) & 0xffu32).to_u8()).to_f32() / 127.0
+    let ac = u8_bits_to_i8(((packed >> 24u32) & 0xffu32).to_u8()).to_f32() / 127.0
+    (Vec3f.new(ax, ay, az), ac)
+}
+
+/// Conservative GPU backface normal-cone culling test matching HLSL/Metal task shaders.
+///
+/// Returns `true` only when every triangle in `h` is mathematically guaranteed to
+/// face away from `camera_pos` (zero false culls), using the exact spherical-cone
+/// lower bound `dist * cos(theta + alpha) >= bound_radius`.
+pub fn MeshletHeader.is_backface_culled(h: MeshletHeader, camera_pos: Vec3f) -> bool {
+    if !camera_pos.is_finite() || !std.f32.is_finite(h.bound_center_x) ||
+        !std.f32.is_finite(h.bound_center_y) || !std.f32.is_finite(h.bound_center_z) ||
+        !std.f32.is_finite(h.bound_radius) || h.bound_radius < 0.0 {
+        return false
+    }
+    let (raw_axis, cutoff) = unpack_cone_i8x4(h.cone_axis_cutoff)
+    if cutoff >= 0.995 { return false }
+    let axis = raw_axis.normalized_or(Vec3f.zero())
+    if axis.length_sq() < 0.5 { return false }
+    let d = Vec3f.new(
+        h.bound_center_x - camera_pos.x,
+        h.bound_center_y - camera_pos.y,
+        h.bound_center_z - camera_pos.z,
+    )
+    let dist = d.length()
+    if !std.f32.is_finite(dist) || dist <= h.bound_radius + 1.0e-5 { return false }
+    let cos_t = d.dot(axis) / dist
+    if cos_t <= 0.0 { return false }
+    let sin_t = std.f32.sqrt(std.f32.max(0.0, 1.0 - cos_t * cos_t))
+    let sin_a = std.f32.clamp(cutoff, 0.0, 1.0)
+    let cos_a = std.f32.sqrt(std.f32.max(0.0, 1.0 - sin_a * sin_a))
+    let cos_sum = cos_t * cos_a - sin_t * sin_a
+    cos_sum * dist >= h.bound_radius
+}
+
+/// Uncompressed indexed triangle mesh input for meshlet clustering.
+@derive(Eq)
+pub struct RawMesh {
+    pub positions: Vec<Vec3f>
+    pub normals: Vec<Vec3f>
+    pub indices: Vec<u32>
+}
+
+/// Clustering bounds for meshlet generation (capped strictly at 256 / 256).
+@derive(Copy, Eq)
+pub struct MeshletConfig {
+    pub max_vertices: u16 = 256
+    pub max_triangles: u16 = 256
+}
+
+pub fn MeshletConfig.standard() -> MeshletConfig {
+    MeshletConfig { max_vertices: 256, max_triangles: 256 }
+}
+
+pub fn MeshletConfig.validate(config: MeshletConfig) -> () fails { Error } {
+    if config.max_vertices < 3 || config.max_vertices.to_u64() > MESHLET_MAX_VERTICES {
+        fail .InvalidParam { field: "meshlet.max_vertices" }
+    }
+    if config.max_triangles == 0 || config.max_triangles.to_u64() > MESHLET_MAX_TRIANGLES {
+        fail .InvalidParam { field: "meshlet.max_triangles" }
+    }
+}
+
+/// Quantization parameters for the bit-packed meshlet codec.
+@derive(Copy, Eq)
+pub struct MeshletCodecConfig {
+    pub pos_bits: u8 = 12
+    pub oct_bits: u8 = 8
+}
+
+pub fn MeshletCodecConfig.standard() -> MeshletCodecConfig {
+    MeshletCodecConfig { pos_bits: 12, oct_bits: 8 }
+}
+
+pub fn MeshletCodecConfig.validate(config: MeshletCodecConfig) -> () fails { Error } {
+    if config.pos_bits < 8 || config.pos_bits > 16 {
+        fail .InvalidParam { field: "codec.pos_bits" }
+    }
+    if config.oct_bits < 6 || config.oct_bits > 12 {
+        fail .InvalidParam { field: "codec.oct_bits" }
+    }
+}
+
+/// Clustered meshlet geometry ready for GPU upload or bit-packed encoding.
+@derive(Eq)
+pub struct MeshletMesh {
+    pub headers: Vec<MeshletHeader>
+    pub meshlet_vertices: Vec<u32>
+    pub meshlet_triangles: Vec<u8>
+    pub positions: Vec<Vec3f>
+    pub normals: Vec<Vec3f>
+}
+
+pub fn MeshletMesh.meshlet_count(m: MeshletMesh) -> u64 { m.headers.len() }
+pub fn MeshletMesh.triangle_count(m: MeshletMesh) -> u64 { m.meshlet_triangles.len() / 3 }
+pub fn MeshletMesh.vertex_count(m: MeshletMesh) -> u64 { m.positions.len() }

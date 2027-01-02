@@ -1,0 +1,223 @@
+/// ScriptVm live state container, accessors, and BLAKE3-pinned GGPO snapshots.
+namespace floki_scripting
+/// Sandboxed, deterministic, fuel-metered stack VM instance.
+pub struct ScriptVm {
+    priv module: ScriptModule
+    priv module_blake3_hex: str
+    priv budget: VmBudget
+    priv globals: Vec<Val>
+    priv memory: LinearMemory
+    priv rng: floki_core.Seed
+    priv stats: VmStats
+}
+
+pub fn ScriptVm.new(
+    module: ScriptModule,
+    budget: VmBudget,
+    seed: floki_core.Seed,
+) -> ScriptVm fails { ScriptError } {
+    budget.validate()?
+    validate_module(module)?
+    if module.initial_memory_pages > budget.max_memory_pages {
+        fail .MemoryLimitExceeded {
+            requested_pages: module.initial_memory_pages.to_u64(),
+            max_pages: budget.max_memory_pages.to_u64(),
+        }
+    }
+    let effective_max = std.num.min(module.max_memory_pages, budget.max_memory_pages)
+    let memory = LinearMemory.new(module.initial_memory_pages, effective_max)?
+    for seg in module.data_segments {
+        memory.write_bytes(seg.offset.to_u64(), seg.bytes.view_of())?
+    }
+    let globals = Vec.with_capacity<Val>(module.globals.len())
+    for g in module.globals {
+        globals.push(g.init.canonical())
+    }
+    let digest = module.blake3_hex()?
+    ScriptVm {
+        module: module.clone(),
+        module_blake3_hex: digest,
+        budget,
+        globals,
+        memory,
+        rng: seed,
+        stats: VmStats {},
+    }
+}
+
+pub fn ScriptVm.module(vm: ScriptVm) -> view ScriptModule { vm.module }
+pub fn ScriptVm.module_blake3_hex(vm: ScriptVm) -> str { vm.module_blake3_hex.clone() }
+pub fn ScriptVm.budget(vm: ScriptVm) -> VmBudget { vm.budget }
+pub fn ScriptVm.memory(vm: ScriptVm) -> view LinearMemory { vm.memory }
+pub fn ScriptVm.rng(vm: ScriptVm) -> floki_core.Seed { vm.rng }
+pub fn ScriptVm.stats(vm: ScriptVm) -> VmStats { vm.stats }
+pub fn ScriptVm.global_count(vm: ScriptVm) -> u64 { vm.globals.len() }
+
+pub fn ScriptVm.global_value(vm: ScriptVm, index: u64) -> Option<Val> {
+    vm.globals.get_cloned(index)
+}
+
+pub fn ScriptVm.global_by_name(vm: ScriptVm, name: str) -> Option<Val> {
+    for i in 0..vm.module.globals.len() {
+        if vm.module.globals[i].name == name {
+            return vm.globals.get_cloned(i)
+        }
+    }
+    .None
+}
+
+pub fn ScriptVm.set_global_by_name(mut vm: ScriptVm, name: str, value: Val) -> () fails { ScriptError } {
+    for i in 0..vm.module.globals.len() {
+        if vm.module.globals[i].name == name {
+            if !vm.module.globals[i].mutable {
+                fail .ValidationFailed { reason: "cannot assign to constant: $name" }
+            }
+            let expected = vm.module.globals[i].val_type
+            if value.val_type() != expected {
+                fail .TypeMismatch { expected: expected.name(), found: value.val_type().name() }
+            }
+            vm.globals[i] = value.canonical()
+            return
+        }
+    }
+    fail .ValidationFailed { reason: "unknown global: $name" }
+}
+
+pub fn ScriptVm.set_stats(mut vm: ScriptVm, stats: VmStats) -> () {
+    vm.stats = stats
+}
+
+pub fn ScriptVm.copy_memory_from(mut vm: ScriptVm, source: LinearMemory) -> u64 fails { ScriptError } {
+    if source.page_count() > vm.memory.max_pages() {
+        fail .AbiIncompatible { reason: "live memory pages exceed replacement module max_memory_pages" }
+    }
+    if source.page_count() > vm.memory.page_count() {
+        let delta = source.page_count() - vm.memory.page_count()
+        let _ = vm.memory.grow(delta)?
+    }
+    let src_bytes = source.bytes_view()
+    vm.memory.write_bytes(0, src_bytes)?
+    src_bytes.len
+}
+
+/// Capture full deterministic VM state (globals, linear memory, PRNG seed, and
+/// execution stats) into a BLAKE3-pinned `VmSnapshot` for GGPO rollback or replay.
+pub fn ScriptVm.snapshot(vm: ScriptVm) -> VmSnapshot {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x46)
+    out.push_byte(0x53)
+    out.push_byte(0x4E)
+    out.push_byte(0x50)
+    out.push_byte(0x01)
+
+    push_len_str(mut out, vm.module_blake3_hex)
+    out.push_u64_le(vm.rng.state)
+    out.push_u64_le(vm.stats.total_fuel_spent)
+    out.push_u64_le(vm.stats.total_ops_executed)
+    out.push_u64_le(vm.stats.total_host_calls)
+    out.push_u64_le(vm.stats.last_call_fuel)
+    out.push_u64_le(vm.stats.max_call_depth_seen)
+    out.push_u64_le(vm.stats.max_value_stack_seen)
+
+    out.push_u32_le(vm.globals.len().to_u32())
+    for g in vm.globals {
+        push_val(mut out, g)
+    }
+
+    out.push_u32_le(vm.memory.page_count())
+    out.push_u32_le(vm.memory.max_pages())
+    let mem_view = vm.memory.bytes_view()
+    out.push_u64_le(mem_view.len)
+    out.push_bytes(mem_view)
+
+    let digest = std.hash.blake3(out.view_of())
+    let hex = std.enc.hex_32(digest)
+    VmSnapshot {
+        module_blake3_hex: vm.module_blake3_hex.clone(),
+        bytes: std.bytes.Bytes.into_vec(move out),
+        blake3_hex: hex,
+    }
+}
+
+/// Atomically verify and restore a `VmSnapshot` into `vm`. Leaves `vm` completely
+/// untouched if the snapshot fails digest verification, parsing, or compatibility checks.
+pub fn ScriptVm.restore(mut vm: ScriptVm, snap: VmSnapshot) -> () fails { ScriptError } {
+    let computed = std.enc.hex_32(std.hash.blake3(snap.bytes.view_of()))
+    if computed != snap.blake3_hex {
+        fail .DigestMismatch
+    }
+    let data = snap.bytes.view_of()
+    if data.len < 5 {
+        fail .InvalidContainer { reason: "snapshot shorter than header" }
+    }
+    if data[0] != 0x46 || data[1] != 0x53 || data[2] != 0x4E || data[3] != 0x50 || data[4] != 0x01 {
+        fail .InvalidContainer { reason: "invalid FSNP snapshot magic" }
+    }
+
+    let cur = BinaryCursor { pos: 5 }
+    let mod_hex = cursor_take_str(data, mut cur)?
+    if mod_hex != vm.module_blake3_hex || snap.module_blake3_hex != mod_hex {
+        fail .AbiIncompatible { reason: "snapshot module digest does not match live VM" }
+    }
+    let rng_state = cursor_take_u64(data, mut cur)?
+    let stats = VmStats {
+        total_fuel_spent: cursor_take_u64(data, mut cur)?,
+        total_ops_executed: cursor_take_u64(data, mut cur)?,
+        total_host_calls: cursor_take_u64(data, mut cur)?,
+        last_call_fuel: cursor_take_u64(data, mut cur)?,
+        max_call_depth_seen: cursor_take_u64(data, mut cur)?,
+        max_value_stack_seen: cursor_take_u64(data, mut cur)?,
+    }
+
+    let g_count = cursor_take_u32(data, mut cur)?.to_u64()
+    if g_count != vm.module.globals.len() {
+        fail .AbiIncompatible { reason: "snapshot global count mismatch" }
+    }
+    let restored_globals = Vec.with_capacity<Val>(g_count)
+    for i in 0..g_count {
+        let v = cursor_take_val(data, mut cur)?
+        if v.val_type() != vm.module.globals[i].val_type {
+            fail .AbiIncompatible { reason: "snapshot global type mismatch" }
+        }
+        if !vm.module.globals[i].mutable && !v.bit_eq(vm.module.globals[i].init) {
+            fail .AbiIncompatible { reason: "snapshot changes a constant" }
+        }
+        restored_globals.push(v)
+    }
+
+    let pages = cursor_take_u32(data, mut cur)?
+    let snap_max_pages = cursor_take_u32(data, mut cur)?
+    let effective_max = std.num.min(vm.module.max_memory_pages, vm.budget.max_memory_pages)
+    if snap_max_pages != effective_max || pages < vm.module.initial_memory_pages {
+        fail .AbiIncompatible { reason: "snapshot memory limits differ from the live VM" }
+    }
+    if pages > effective_max {
+        fail .MemoryLimitExceeded {
+            requested_pages: pages.to_u64(),
+            max_pages: effective_max.to_u64(),
+        }
+    }
+    let mem_len = cursor_take_u64(data, mut cur)?
+    if mem_len != pages.to_u64() * WASM_PAGE_BYTES {
+        fail .InvalidContainer { reason: "snapshot memory byte length does not match page count" }
+    }
+    let end = cur.pos.checked_add(mem_len) catch {
+        _ => fail .InvalidContainer { reason: "snapshot memory length overflow" },
+    }
+    if end != data.len {
+        fail .InvalidContainer { reason: "snapshot memory length mismatch or trailing bytes" }
+    }
+
+    let restored_mem = LinearMemory.new(pages, effective_max)?
+    restored_mem.write_bytes(0, data[cur.pos..end])?
+
+    // Atomic commit after all checks succeed.
+    vm.globals = move restored_globals
+    vm.memory = move restored_mem
+    vm.rng = floki_core.Seed { state: rng_state }
+    vm.stats = stats
+}
+
+pub fn ScriptVm.state_blake3_hex(vm: ScriptVm) -> str {
+    vm.snapshot().blake3_hex
+}

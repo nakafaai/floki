@@ -1,0 +1,488 @@
+/// FrameGraph DAG ordering (RAW/WAR/WAW), Kahn topological sort, dead-pass
+/// RAW liveness culling, cross-queue fence syncs, happens-before matrix, and
+/// exact transition/UAV/post-pass Present barrier synthesis.
+namespace floki_render
+
+priv struct FgSchedule {
+    priv execution_order: Vec<u32>
+    priv pass_names: Vec<str>
+    priv pass_queues: Vec<QueueKind>
+    priv culled_passes: Vec<str>
+    priv queue_syncs: Vec<QueueSync>
+    priv hb: Vec<bool>
+    priv barriers: Vec<ResourceBarrier>
+    priv first_use: Vec<Option<u32>>
+    priv last_use: Vec<Option<u32>>
+    priv uses_of: Vec<Vec<u32>>
+}
+
+priv fn fg_add_edge(mut adj: Vec<Vec<u64>>, mut in_deg: Vec<u64>, u: u64, v: u64) {
+    if u == v { return }
+    if !adj[u].contains(v) {
+        adj[u].push(v)
+        in_deg[v] += 1
+    }
+}
+
+priv fn fg_build_ordering_graph(
+    g: FrameGraph,
+    include_pass: [bool],
+) -> (Vec<Vec<u64>>, Vec<u64>) {
+    let n = g.passes.len()
+    let rcount = g.resources.len()
+    let writers_of = Vec.with_capacity<Vec<u64>>(rcount)
+    let readers_of = Vec.with_capacity<Vec<u64>>(rcount)
+    for _ in 0u64..rcount {
+        writers_of.push([])
+        readers_of.push([])
+    }
+    for pi in 0u64..n {
+        if !include_pass[pi] { continue }
+        for acc in g.passes[pi].writes {
+            writers_of[acc.resource.to_u64()].push(pi)
+        }
+        for acc in g.passes[pi].reads {
+            readers_of[acc.resource.to_u64()].push(pi)
+        }
+    }
+
+    let adj = Vec.with_capacity<Vec<u64>>(n)
+    for _ in 0u64..n {
+        adj.push([])
+    }
+    let in_deg = Vec.filled<u64>(n, 0)
+
+    for ri in 0u64..rcount {
+        let ws = writers_of[ri].view_of()
+        let rs = readers_of[ri].view_of()
+        if ws.len() == 0 { continue }
+        let has_init = fg_resource_has_initial_data(g.resources[ri])
+
+        // WAW ordering among sequential writers of the same resource.
+        for wi in 1u64..ws.len() {
+            fg_add_edge(mut adj, mut in_deg, ws[wi - 1], ws[wi])
+        }
+
+        // Bind each reader to its reaching version producer and add WAR edge to the next writer.
+        for r in rs {
+            let prev_slot: Option<u64> = .None
+            for wi in 0u64..ws.len() {
+                if ws[wi] < r {
+                    prev_slot = .Some(wi)
+                } else {
+                    break
+                }
+            }
+            match prev_slot {
+                .Some(wi) => {
+                    fg_add_edge(mut adj, mut in_deg, ws[wi], r)
+                    if wi + 1 < ws.len() && ws[wi + 1] != r {
+                        fg_add_edge(mut adj, mut in_deg, r, ws[wi + 1])
+                    }
+                },
+                .None => {
+                    if has_init {
+                        // Reader consumes imported or cleared initial version before writer 0 overwrites it.
+                        if ws[0] != r {
+                            fg_add_edge(mut adj, mut in_deg, r, ws[0])
+                        }
+                    } else if ws[0] != r {
+                        // Forward read declared before writer 0: bind to writer 0 AND order before writer 1 (WAR).
+                        fg_add_edge(mut adj, mut in_deg, ws[0], r)
+                        if ws.len() > 1 && ws[1] != r {
+                            fg_add_edge(mut adj, mut in_deg, r, ws[1])
+                        }
+                    }
+                },
+            }
+        }
+    }
+    (adj, in_deg)
+}
+
+priv fn fg_kahn_sort(
+    n: u64,
+    include_pass: [bool],
+    adj: [Vec<u64>],
+    in_deg_init: [u64],
+) -> Vec<u64> fails { floki_core.FlokiError } {
+    let in_deg = Vec.with_capacity<u64>(n)
+    let active_count: u64 = 0
+    for pi in 0u64..n {
+        in_deg.push(in_deg_init[pi])
+        if include_pass[pi] { active_count += 1 }
+    }
+    let topo = Vec.with_capacity<u64>(active_count)
+    let emitted = Vec.filled<bool>(n, false)
+    for _ in 0u64..active_count {
+        let picked: Option<u64> = .None
+        for pi in 0u64..n {
+            if include_pass[pi] && !emitted[pi] && in_deg[pi] == 0 {
+                picked = .Some(pi)
+                break
+            }
+        }
+        let .Some(u) = picked else {
+            fail .Invalid { field: "framegraph.cycle" }
+        }
+        emitted[u] = true
+        topo.push(u)
+        for v in adj[u] {
+            in_deg[v] -= 1
+        }
+    }
+    topo
+}
+
+priv fn fg_queue_index(q: QueueKind) -> u64 {
+    match q {
+        .Graphics => 0,
+        .AsyncCompute => 1,
+        .Copy => 2,
+    }
+}
+
+priv fn fg_trace_live_passes(g: FrameGraph) -> Vec<bool> fails { floki_core.FlokiError } {
+    let n = g.passes.len()
+    let rcount = g.resources.len()
+
+    // Trace dead-pass liveness strictly through RAW version producers (never WAR/WAW).
+    let all_writers = Vec.with_capacity<Vec<u64>>(rcount)
+    for _ in 0u64..rcount { all_writers.push([]) }
+    for pi in 0u64..n {
+        for acc in g.passes[pi].writes {
+            all_writers[acc.resource.to_u64()].push(pi)
+        }
+    }
+
+    let data_preds = Vec.with_capacity<Vec<u64>>(n)
+    for _ in 0u64..n { data_preds.push([]) }
+    for pi in 0u64..n {
+        for acc in g.passes[pi].reads {
+            let ri = acc.resource.to_u64()
+            let ws = all_writers[ri].view_of()
+            let prev_slot: Option<u64> = .None
+            for wi in 0u64..ws.len() {
+                if ws[wi] < pi {
+                    prev_slot = .Some(wi)
+                } else {
+                    break
+                }
+            }
+            match prev_slot {
+                .Some(wi) => {
+                    let prod = ws[wi]
+                    if !data_preds[pi].contains(prod) {
+                        data_preds[pi].push(prod)
+                    }
+                },
+                .None => {
+                    if !fg_resource_has_initial_data(g.resources[ri]) && ws.len() > 0 && ws[0] != pi {
+                        let prod = ws[0]
+                        if !data_preds[pi].contains(prod) {
+                            data_preds[pi].push(prod)
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    let live = Vec.filled<bool>(n, false)
+    let stack = Vec.new<u64>()
+    for pi in 0u64..n {
+        let is_root = g.passes[pi].has_side_effect
+        if !is_root {
+            for acc in g.passes[pi].writes {
+                if g.resources[acc.resource.to_u64()].lifetime == .TerminalOutput {
+                    is_root = true
+                    break
+                }
+            }
+        }
+        if is_root {
+            live[pi] = true
+            stack.push(pi)
+        }
+    }
+    let head: u64 = 0
+    while head < stack.len() {
+        let cur = stack[head]
+        head += 1
+        for pred in data_preds[cur] {
+            if !live[pred] {
+                live[pred] = true
+                stack.push(pred)
+            }
+        }
+    }
+
+    // Validate that every read (including read-modify-write UAV access) on a live pass
+    // observes an imported resource, explicit clear_on_init, or a distinct reaching live writer.
+    for pi in 0u64..n {
+        if !live[pi] { continue }
+        for acc in g.passes[pi].reads {
+            let ri = acc.resource.to_u64()
+            if fg_resource_has_initial_data(g.resources[ri]) { continue }
+            let ws = all_writers[ri].view_of()
+            let has_producer = false
+            let prev_slot: Option<u64> = .None
+            for wi in 0u64..ws.len() {
+                if ws[wi] < pi {
+                    prev_slot = .Some(wi)
+                } else {
+                    break
+                }
+            }
+            match prev_slot {
+                .Some(wi) => {
+                    if live[ws[wi]] { has_producer = true }
+                },
+                .None => {
+                    if ws.len() > 0 && ws[0] != pi && live[ws[0]] {
+                        has_producer = true
+                    }
+                },
+            }
+            if !has_producer {
+                fail .Invalid { field: "framegraph.undefined_read" }
+            }
+        }
+    }
+    live
+}
+
+priv fn fg_synthesize_queue_syncs(
+    m: u64,
+    execution_order: [u32],
+    pass_queues: [QueueKind],
+    live_adj: [Vec<u64>],
+    pass_to_exec: [Option<u64>],
+) -> (Vec<QueueSync>, Vec<bool>) {
+    let exec_direct = Vec.with_capacity<Vec<u64>>(m)
+    for _ in 0u64..m { exec_direct.push([]) }
+
+    let last_on_queue: [Option<u64>; 3] = [.None, .None, .None]
+    for exec_i in 0u64..m {
+        let qi = fg_queue_index(pass_queues[exec_i])
+        if last_on_queue[qi] is .Some(prev_e) {
+            if !exec_direct[prev_e].contains(exec_i) {
+                exec_direct[prev_e].push(exec_i)
+            }
+        }
+        last_on_queue[qi] = .Some(exec_i)
+    }
+
+    // Deduplicate cross-queue dependencies: for each (wait_pass, signal_queue), wait on the latest signal_pass.
+    let latest_cross = Vec.filled<Option<u64>>(m * 3, .None)
+    for u_exec in 0u64..m {
+        let u_pass = execution_order[u_exec].to_u64()
+        let u_q = pass_queues[u_exec]
+        let u_qi = fg_queue_index(u_q)
+        for v_pass in live_adj[u_pass] {
+            let .Some(v_exec) = pass_to_exec[v_pass] else { continue }
+            if pass_queues[v_exec] != u_q {
+                let slot = v_exec * 3 + u_qi
+                let replace = match latest_cross[slot] {
+                    .None => true,
+                    .Some(prev_sig) => u_exec > prev_sig,
+                }
+                if replace {
+                    latest_cross[slot] = .Some(u_exec)
+                }
+            }
+        }
+    }
+
+    let queue_syncs = Vec.new<QueueSync>()
+    let next_fence: u64 = 1
+    for v_exec in 0u64..m {
+        for sq_idx in 0u64..3u64 {
+            if latest_cross[v_exec * 3 + sq_idx] is .Some(u_exec) {
+                queue_syncs.push(QueueSync {
+                    signal_pass: u_exec.to_u32(),
+                    wait_pass: v_exec.to_u32(),
+                    signal_queue: pass_queues[u_exec],
+                    wait_queue: pass_queues[v_exec],
+                    fence_value: next_fence,
+                })
+                next_fence += 1
+                if !exec_direct[u_exec].contains(v_exec) {
+                    exec_direct[u_exec].push(v_exec)
+                }
+            }
+        }
+    }
+
+    let hb = Vec.filled<bool>(m * m, false)
+    if m > 0 {
+        let i = m
+        while i > 0 {
+            i -= 1
+            let row_i = i * m
+            for nxt in exec_direct[i] {
+                hb[row_i + nxt] = true
+                let row_n = nxt * m
+                for k in (nxt + 1)..m {
+                    if hb[row_n + k] {
+                        hb[row_i + k] = true
+                    }
+                }
+            }
+        }
+    }
+    (queue_syncs, hb)
+}
+
+priv fn fg_record_access(
+    r: u32,
+    usage: ResourceUsage,
+    exec_idx: u32,
+    mut cur_state: Vec<ResourceUsage>,
+    mut last_writer_or_user: Vec<Option<u32>>,
+    mut first_use: Vec<Option<u32>>,
+    mut last_use: Vec<Option<u32>>,
+    mut uses_of: Vec<Vec<u32>>,
+    mut barriers: Vec<ResourceBarrier>,
+) {
+    let ru = r.to_u64()
+    if first_use[ru].is_none() { first_use[ru] = .Some(exec_idx) }
+    last_use[ru] = .Some(exec_idx)
+    uses_of[ru].push(exec_idx)
+    if cur_state[ru] != usage {
+        barriers.push(ResourceBarrier {
+            resource: r,
+            before: cur_state[ru],
+            after: usage,
+            from_pass: last_writer_or_user[ru],
+            to_pass: exec_idx,
+            is_uav_barrier: false,
+            is_post_pass: false,
+        })
+        cur_state[ru] = usage
+    } else if cur_state[ru] == .UnorderedAccess && last_writer_or_user[ru].is_some() {
+        barriers.push(ResourceBarrier {
+            resource: r,
+            before: .UnorderedAccess,
+            after: .UnorderedAccess,
+            from_pass: last_writer_or_user[ru],
+            to_pass: exec_idx,
+            is_uav_barrier: true,
+            is_post_pass: false,
+        })
+    }
+    last_writer_or_user[ru] = .Some(exec_idx)
+}
+
+priv fn fg_synthesize_barriers(
+    g: FrameGraph,
+    execution_order: [u32],
+) -> (Vec<ResourceBarrier>, Vec<Option<u32>>, Vec<Option<u32>>, Vec<Vec<u32>>) {
+    let rcount = g.resources.len()
+    let cur_state = Vec.with_capacity<ResourceUsage>(rcount)
+    let last_writer_or_user = Vec.filled<Option<u32>>(rcount, .None)
+    let first_use = Vec.filled<Option<u32>>(rcount, .None)
+    let last_use = Vec.filled<Option<u32>>(rcount, .None)
+    let uses_of = Vec.with_capacity<Vec<u32>>(rcount)
+    for ri in 0u64..rcount {
+        cur_state.push(g.resources[ri].initial_usage)
+        uses_of.push([])
+    }
+
+    let barriers = Vec.new<ResourceBarrier>()
+    for exec_idx_u64 in 0u64..execution_order.len() {
+        let exec_idx = exec_idx_u64.to_u32()
+        let pass_id = execution_order[exec_idx_u64].to_u64()
+        let pass: view PassNode = g.passes[pass_id]
+
+        let handled = Set.new<u32>()
+        for acc in pass.reads {
+            let _ = handled.insert(acc.resource)
+            fg_record_access(
+                acc.resource, acc.usage, exec_idx,
+                mut cur_state, mut last_writer_or_user, mut first_use, mut last_use, mut uses_of, mut barriers,
+            )
+        }
+        for acc in pass.writes {
+            if handled.contains(acc.resource) { continue }
+            fg_record_access(
+                acc.resource, acc.usage, exec_idx,
+                mut cur_state, mut last_writer_or_user, mut first_use, mut last_use, mut uses_of, mut barriers,
+            )
+        }
+    }
+
+    // Emit post-pass Present transitions for all live TerminalOutput resources (swapchain backbuffers).
+    for ri in 0u64..rcount {
+        if g.resources[ri].lifetime != .TerminalOutput { continue }
+        let .Some(last_exec) = last_writer_or_user[ri] else { continue }
+        if cur_state[ri] != .Present {
+            barriers.push(ResourceBarrier {
+                resource: ri.to_u32(),
+                before: cur_state[ri],
+                after: .Present,
+                from_pass: .Some(last_exec),
+                to_pass: last_exec,
+                is_uav_barrier: false,
+                is_post_pass: true,
+            })
+            cur_state[ri] = .Present
+        }
+    }
+    (barriers, first_use, last_use, uses_of)
+}
+
+priv fn fg_schedule_graph(g: FrameGraph) -> FgSchedule fails { floki_core.FlokiError } {
+    let n = g.passes.len()
+
+    // Step 1: Reject cycles on the complete declared graph (including forward-read WAR edges).
+    let all_included = Vec.filled<bool>(n, true)
+    let (full_adj, full_in_deg) = fg_build_ordering_graph(g, all_included.view_of())
+    let _ = fg_kahn_sort(n, all_included.view_of(), full_adj.view_of(), full_in_deg.view_of())?
+
+    // Step 2-3: Trace dead-pass liveness strictly through RAW version producers and validate reads.
+    let live = fg_trace_live_passes(g)?
+
+    // Step 4: Build ordering edges (RAW/WAW/WAR) strictly among live passes and sort via Kahn.
+    let (live_adj, live_in_deg) = fg_build_ordering_graph(g, live.view_of())
+    let live_topo = fg_kahn_sort(n, live.view_of(), live_adj.view_of(), live_in_deg.view_of())?
+
+    let m = live_topo.len()
+    let execution_order = Vec.with_capacity<u32>(m)
+    let pass_names = Vec.with_capacity<str>(m)
+    let pass_queues = Vec.with_capacity<QueueKind>(m)
+    let pass_to_exec = Vec.filled<Option<u64>>(n, .None)
+    for exec_i in 0u64..m {
+        let pi = live_topo[exec_i]
+        pass_to_exec[pi] = .Some(exec_i)
+        execution_order.push(pi.to_u32())
+        pass_names.push(g.passes[pi].name.clone())
+        pass_queues.push(g.passes[pi].queue)
+    }
+
+    let culled_passes = Vec.new<str>()
+    for pi in 0u64..n {
+        if !live[pi] {
+            culled_passes.push(g.passes[pi].name.clone())
+        }
+    }
+
+    // Step 5-6: Synthesize cross-queue fence syncs, happens-before, and state/UAV/Present barriers.
+    let (queue_syncs, hb) = fg_synthesize_queue_syncs(
+        m, execution_order.view_of(), pass_queues.view_of(), live_adj.view_of(), pass_to_exec.view_of(),
+    )
+    let (barriers, first_use, last_use, uses_of) = fg_synthesize_barriers(g, execution_order.view_of())
+
+    FgSchedule {
+        execution_order: move execution_order,
+        pass_names: move pass_names,
+        pass_queues: move pass_queues,
+        culled_passes: move culled_passes,
+        queue_syncs: move queue_syncs,
+        hb: move hb,
+        barriers: move barriers,
+        first_use: move first_use,
+        last_use: move last_use,
+        uses_of: move uses_of,
+    }
+}
