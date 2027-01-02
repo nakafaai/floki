@@ -1,7 +1,7 @@
 namespace floki_gpu.film_path
 
-/// One solved primary hit per pixel. Positions are camera relative, +Z
-/// forward, Y down. A corner addresses the split Mikk triangle stream.
+/// One solved primary hit per pixel. Right-handed camera space has +X right,
+/// +Y up, -Z forward. Raster rows increase down. A corner addresses the split Mikk triangle stream.
 pub struct PrimaryHit {
     pub receiver: floki_gpu.surface.Receiver
     pub corner: u32
@@ -52,8 +52,7 @@ pub struct Scene {
 }
 
 priv struct Closure {
-    full: floki_gpu.OpenPbr
-    glossy: floki_gpu.OpenPbr
+    reflectance: Option<[f32; 3]>
     finish: floki_gpu.surface.Finish
     ior: f32
 }
@@ -61,6 +60,7 @@ priv struct Closure {
 pub struct PreparedScene {
     priv scene: Scene
     priv settings: UnifiedPipelineConfig
+    priv optics: Vec<floki_gpu.OpenPbr>
     priv closures: Vec<Closure>
     priv receivers: Vec<floki_gpu.integrator.Surface>
     priv depth: Vec<f32>
@@ -98,19 +98,28 @@ priv fn check_light(light: Emitter, patch: bool) fails { floki_core.FlokiError }
     }
 }
 
-priv fn bake(material: floki_gpu.OpenPbrMaterial, finish: floki_gpu.surface.Finish, airy: bool)
-    -> Closure fails { floki_core.FlokiError } {
-    let m = material.clone()
+priv fn layer(s: PreparedScene, i: u64) -> floki_gpu.OpenPbrMaterial {
+    let m = s.scene.materials[s.scene.hits[i].material.to_u64()].clone()
+    let finish = s.closures[i].finish
     m.base_color = wide(finish.albedo)
     m.base_metalness = finish.metalness.to_f64()
     m.specular_roughness = finish.roughness.to_f64()
-    if !airy { m.thin_film_weight = 0.0 }
-    // Remove only the local diffuse and subsurface exit. This keeps coat
-    // darkening, transmission, metal, fuzz and spectral Fresnel identical.
-    let spec = m.clone()
-    spec.subsurface_weight = 1.0
-    spec.subsurface_color = [0.0; 3]
-    Closure { full: m.prepare()?, glossy: spec.prepare()?, finish, ior: material.specular_ior.to_f32() }
+    m.specular_ior = s.closures[i].ior.to_f64()
+    m
+}
+
+priv fn finish_closure(m: floki_gpu.OpenPbrMaterial, original: [f32; 3], finish: floki_gpu.surface.Finish)
+    -> Closure fails { floki_core.FlokiError } {
+    for v in [finish.albedo, finish.f0] {
+        for x in v { if !(x >= 0.0 && x <= 1.0) { fail .OutOfRange } }
+    }
+    if !(finish.roughness >= 0.0 && finish.roughness <= 1.0 &&
+        finish.metalness >= 0.0 && finish.metalness <= 1.0) { fail .OutOfRange }
+    if finish.f0 == original { return Closure { finish, ior: m.specular_ior.to_f32(), reflectance: .None } }
+    // Invert the dielectric Fresnel equation for the scalar Snell guide.
+    // Keep colored reflectance independent of the OpenPBR IOR range.
+    let r = std.f32.sqrt(std.f32.min(luminance(finish.f0), 0.25))
+    Closure { finish, ior: (1.0 + r) / (1.0 - r), reflectance: .Some(finish.f0) }
 }
 
 pub fn Scene.prepare(move scene: Scene, move settings: UnifiedPipelineConfig)
@@ -130,12 +139,17 @@ pub fn Scene.prepare(move scene: Scene, move settings: UnifiedPipelineConfig)
     }
     for light in scene.emitters { check_light(light, false)? }
     for patch in scene.patches { check_light(patch, true)? }
+    let optics = Vec.with_capacity<floki_gpu.OpenPbr>(scene.materials.len())
+    for m in mut scene.materials {
+        if !f.airy { m.thin_film_weight = 0.0 }
+        optics.push(m.clone().prepare()?)
+    }
     let (closures, receivers, depth) = prepare_hits(scene, settings)?
     let camera = floki_gpu.lighting.Camera { width: size.width, height: size.height, focal_pixels: scene.focal_pixels }
     let sh = scene.sky.project_sh()
     let mips = scene.sky.mip_chain(settings.ibl_samples)?
     let dfg = floki_gpu.lighting.dfg_lut(32, settings.ibl_samples)?
-    PreparedScene { scene: move scene, settings: move settings, closures: move closures,
+    PreparedScene { scene: move scene, settings: move settings, optics: move optics, closures: move closures,
         receivers: move receivers, depth: move depth, camera, lut: floki_gpu.GgxLut.new(),
         sh: move sh, dfg: move dfg, mips: move mips, noise }
 }
@@ -154,22 +168,23 @@ priv fn draw(s: PreparedScene, frame: u32, i: u64, dim: u32, mut seed: floki_cor
 priv fn prepare_hits(scene: Scene, c: UnifiedPipelineConfig)
     -> (Vec<Closure>, Vec<floki_gpu.integrator.Surface>, Vec<f32>) fails { floki_core.FlokiError } {
     let batch = scene.surface_batch(c)?
-    let f = c.features
     let closures = Vec.with_capacity<Closure>(scene.hits.len())
     let receivers = Vec.with_capacity<floki_gpu.integrator.Surface>(scene.hits.len())
     let depth = Vec.with_capacity<f32>(scene.hits.len())
     for i in 0..scene.hits.len() {
         let index = scene.hits[i].material.to_u64()
         let r: view floki_gpu.surface.Receiver = batch.receivers[i]
-        let shaded = if f.detail {
+        let shaded = if c.features.detail {
             r.shade(scene.decals, batch.indices, { id, _ => scene.texels[id.to_u64()] })?
         } else { floki_gpu.surface.Material { finish: r.paint.finish, normal: r.normal } }
         let normal = triple(shaded.normal).unit()
         if !(normal.dot(triple(r.position)) < 0.0) { fail .Invalid { field: "unified.facing" } }
+        let through = scene.materials[index].transmission_weight > 0.0 && shaded.finish.metalness < 1.0
+        let tag = if through { i.to_u32() | 0x80000000 } else { i.to_u32() }
         receivers.push(floki_gpu.integrator.Surface { position: r.position, normal: narrow(normal),
-            depth: r.position[2], tag: i.to_u32() })
-        depth.push(r.position[2])
-        closures.push(bake(scene.materials[index], shaded.finish, f.airy)?)
+            depth: -r.position[2], tag })
+        depth.push(-r.position[2])
+        closures.push(finish_closure(scene.materials[index], r.paint.finish.f0, shaded.finish)?)
     }
     (move closures, move receivers, move depth)
 }
