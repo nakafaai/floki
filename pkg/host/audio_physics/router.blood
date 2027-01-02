@@ -1,0 +1,369 @@
+/// Zero-allocation physics-to-audio coordinator (`AudioPhysicsRouter`) uniting raycast
+/// wall/bulkhead occlusion, room reverb zones, and fluid/surface contact Foley routing
+/// into `floki_audio.AudioCommandQueue`.
+namespace floki_host
+
+/// Pre-allocation sizing and acoustic solver configuration for `AudioPhysicsRouter` (`<= 64 B`).
+@derive(Copy, Eq)
+pub struct AudioPhysicsConfig {
+    pub max_emitters: u32 = 64
+    pub max_barriers: u32 = 128
+    pub max_zones: u32 = 32
+    pub max_cooldown_bodies: u32 = 128
+    pub foley_voice_base: u32 = 10000
+    pub foley_voice_pool: u32 = 64
+    pub diffraction_radius_m: f32 = 0.85
+    pub default_smoothing_ms: f32 = floki_audio.OCCLUSION_DEFAULT_SMOOTHING_MS
+    pub seed: u64 = 0x9e3779b97f4a7c15
+}
+
+/// Telemetry emitted by one `AudioPhysicsRouter.step_frame` call (`<= 64 B`).
+@derive(Copy, Eq)
+pub struct AudioPhysicsStepStats {
+    pub emitters_raycast: u32 = 0
+    pub occlusion_commands: u32 = 0
+    pub foley_voices_emitted: u32 = 0
+    pub contacts_throttled: u32 = 0
+    pub contacts_below_threshold: u32 = 0
+    pub reverb_updated: bool = false
+    pub queue_dropped: u32 = 0
+}
+
+@derive(Copy)
+priv struct TrackedEmitter {
+    priv active: bool = false
+    priv voice_id: u32 = 0
+    priv pos: floki_math.Vec3 = floki_math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv base_reverb_send: f32 = 0.25
+    priv smoothing_ms: f32 = floki_audio.OCCLUSION_DEFAULT_SMOOTHING_MS
+    priv last_solve: AcousticOcclusionSolve = AcousticOcclusionSolve {}
+}
+
+/// Fixed-capacity physics-to-audio bridge pre-allocating emitters, barriers, room zones,
+/// and Foley cooldown slots at init so `step_frame` executes with strictly zero heap allocations.
+pub struct AudioPhysicsRouter {
+    priv cfg: AudioPhysicsConfig
+    priv emitters: Vec<TrackedEmitter>
+    priv barriers: Vec<AcousticBarrier>
+    priv zones: Vec<AcousticRoomZone>
+    priv foley_bank: FoleyAssetBank
+    priv cooldowns: FoleyCooldownTable
+    priv rng: floki_core.Seed
+    priv next_foley_slot: u32 = 0
+    priv active_zone_id: Option<u32> = .None
+    priv active_reverb: Option<floki_audio.ReverbPreset> = .None
+    priv active_room_send: f32 = 0.25
+}
+
+priv fn validate_router_config(cfg: AudioPhysicsConfig) -> () fails { floki_core.FlokiError } {
+    if cfg.max_emitters == 0 || cfg.max_emitters > 512 ||
+        cfg.max_barriers == 0 || cfg.max_barriers > 2048 ||
+        cfg.max_zones == 0 || cfg.max_zones > 256 ||
+        cfg.max_cooldown_bodies == 0 || cfg.max_cooldown_bodies > 4096 ||
+        cfg.foley_voice_pool == 0 || cfg.foley_voice_pool > 4096 ||
+        !std.f32.is_finite(cfg.diffraction_radius_m) || cfg.diffraction_radius_m <= 0.0f32 ||
+        !std.f32.is_finite(cfg.default_smoothing_ms) ||
+        cfg.default_smoothing_ms < 0.0f32 || cfg.default_smoothing_ms > 500.0f32 {
+        fail .Invalid { field: "audio_physics.router_config" }
+    }
+}
+
+pub fn AudioPhysicsRouter.new(config: AudioPhysicsConfig = AudioPhysicsConfig {})
+    -> AudioPhysicsRouter fails { floki_core.FlokiError } {
+    validate_router_config(config)?
+    let cooldowns = FoleyCooldownTable.new(config.max_cooldown_bodies.to_u64())?
+    AudioPhysicsRouter {
+        cfg: config,
+        emitters: Vec.filled<TrackedEmitter>(config.max_emitters.to_u64(), TrackedEmitter {}),
+        barriers: Vec.with_capacity<AcousticBarrier>(config.max_barriers.to_u64()),
+        zones: Vec.with_capacity<AcousticRoomZone>(config.max_zones.to_u64()),
+        foley_bank: FoleyAssetBank.new(),
+        cooldowns,
+        rng: floki_core.Seed { state: config.seed },
+    }
+}
+
+/// Register one variation QOA/PCM `asset_id` for a `ContactSurfaceKind`.
+pub fn AudioPhysicsRouter.register_foley_asset(
+    mut router: AudioPhysicsRouter,
+    surface: ContactSurfaceKind,
+    asset_id: u32,
+) -> bool {
+    router.foley_bank.register_asset(surface, asset_id)
+}
+
+/// Override surface impulse/pitch/cooldown tuning in the Foley bank.
+pub fn AudioPhysicsRouter.set_foley_tuning(
+    mut router: AudioPhysicsRouter,
+    surface: ContactSurfaceKind,
+    tuning: FoleySurfaceTuning,
+) -> () fails { floki_core.FlokiError } {
+    router.foley_bank.set_tuning(surface, tuning)?
+}
+
+/// Insert or replace an `AcousticBarrier` by `barrier_id` within pre-allocated capacity.
+pub fn AudioPhysicsRouter.upsert_barrier(
+    mut router: AudioPhysicsRouter,
+    move barrier: AcousticBarrier,
+) -> () fails { floki_core.FlokiError } {
+    for i in 0u64..router.barriers.len() {
+        if router.barriers[i].barrier_id == barrier.barrier_id {
+            router.barriers[i] = move barrier
+            return
+        }
+    }
+    if router.barriers.len() >= router.cfg.max_barriers.to_u64() {
+        fail .OutOfRange
+    }
+    router.barriers.push(move barrier)
+}
+
+/// Toggle an airlock door or bulkhead barrier open (`true`) or closed (`false`) with zero allocations.
+pub fn AudioPhysicsRouter.set_barrier_open(
+    mut router: AudioPhysicsRouter,
+    barrier_id: u32,
+    open: bool,
+) -> bool {
+    router.set_barrier_open_fraction(barrier_id, if open { 1.0f32 } else { 0.0f32 })
+}
+
+/// Set a barrier's continuous opening fraction (`0.0` closed .. `1.0` open) with zero allocations.
+pub fn AudioPhysicsRouter.set_barrier_open_fraction(
+    mut router: AudioPhysicsRouter,
+    barrier_id: u32,
+    open_fraction: f32,
+) -> bool {
+    if !std.f32.is_finite(open_fraction) { return false }
+    let clamped = std.f64.clamp(open_fraction.to_f64(), 0.0, 1.0).to_f32()
+    for i in 0u64..router.barriers.len() {
+        if router.barriers[i].barrier_id == barrier_id {
+            router.barriers[i].open_fraction = clamped
+            return true
+        }
+    }
+    false
+}
+
+/// Insert or replace an `AcousticRoomZone` by `zone_id` within pre-allocated capacity.
+pub fn AudioPhysicsRouter.upsert_room_zone(
+    mut router: AudioPhysicsRouter,
+    zone: AcousticRoomZone,
+) -> () fails { floki_core.FlokiError } {
+    zone.validate()?
+    for i in 0u64..router.zones.len() {
+        if router.zones[i].zone_id == zone.zone_id {
+            router.zones[i] = zone
+            return
+        }
+    }
+    if router.zones.len() >= router.cfg.max_zones.to_u64() {
+        fail .OutOfRange
+    }
+    router.zones.push(zone)
+}
+
+/// Track or update a persistent spatial voice for per-frame occlusion raycasting (zero alloc).
+pub fn AudioPhysicsRouter.track_emitter(
+    mut router: AudioPhysicsRouter,
+    voice_id: u32,
+    pos: floki_math.Vec3,
+    base_reverb_send: f32 = 0.25,
+    smoothing_ms: Option<f32> = .None,
+) -> () fails { floki_core.FlokiError } {
+    if !pos.is_finite() || !std.f32.is_finite(base_reverb_send) ||
+        base_reverb_send < 0.0f32 || base_reverb_send > 1.0f32 {
+        fail .Invalid { field: "audio_physics.emitter" }
+    }
+    let smooth = match smoothing_ms {
+        .Some(ms) => {
+            if !std.f32.is_finite(ms) || ms < 0.0f32 || ms > 500.0f32 {
+                fail .Invalid { field: "audio_physics.emitter_smoothing" }
+            }
+            ms
+        },
+        .None => router.cfg.default_smoothing_ms,
+    }
+    let free_slot: Option<u64> = .None
+    for i in 0u64..router.emitters.len() {
+        if router.emitters[i].active && router.emitters[i].voice_id == voice_id {
+            router.emitters[i].pos = pos
+            router.emitters[i].base_reverb_send = base_reverb_send
+            router.emitters[i].smoothing_ms = smooth
+            return
+        }
+        if !router.emitters[i].active && free_slot.is_none() {
+            free_slot = .Some(i)
+        }
+    }
+    let .Some(slot) = free_slot else { fail .OutOfRange }
+    router.emitters[slot] = TrackedEmitter {
+        active: true,
+        voice_id,
+        pos,
+        base_reverb_send,
+        smoothing_ms: smooth,
+        last_solve: AcousticOcclusionSolve { reverb_send: base_reverb_send },
+    }
+}
+
+/// Move a tracked emitter's world position in place (zero allocations).
+pub fn AudioPhysicsRouter.set_emitter_position(
+    mut router: AudioPhysicsRouter,
+    voice_id: u32,
+    pos: floki_math.Vec3,
+) -> bool {
+    if !pos.is_finite() { return false }
+    for i in 0u64..router.emitters.len() {
+        if router.emitters[i].active && router.emitters[i].voice_id == voice_id {
+            router.emitters[i].pos = pos
+            return true
+        }
+    }
+    false
+}
+
+/// Stop tracking a voice slot and free it for reuse (zero allocations).
+pub fn AudioPhysicsRouter.untrack_emitter(mut router: AudioPhysicsRouter, voice_id: u32) -> bool {
+    for i in 0u64..router.emitters.len() {
+        if router.emitters[i].active && router.emitters[i].voice_id == voice_id {
+            router.emitters[i].active = false
+            return true
+        }
+    }
+    false
+}
+
+/// Inspect the most recent solved occlusion telemetry for a tracked `voice_id`.
+pub fn AudioPhysicsRouter.emitter_occlusion(
+    router: AudioPhysicsRouter,
+    voice_id: u32,
+) -> Option<AcousticOcclusionSolve> {
+    for e in router.emitters {
+        if e.active && e.voice_id == voice_id {
+            return .Some(e.last_solve)
+        }
+    }
+    .None
+}
+
+pub fn AudioPhysicsRouter.active_reverb_preset(router: AudioPhysicsRouter) -> Option<floki_audio.ReverbPreset> {
+    router.active_reverb
+}
+
+/// Execute one deterministic physics-to-audio step with strictly zero heap allocations:
+/// 1. Resolve listener `AcousticRoomZone` and emit `SetReverbPreset` on room change.
+/// 2. Raycast all tracked emitters against `barriers` and emit canonical `SetAcousticOcclusion`.
+/// 3. Filter `contacts` through cooldowns and `FoleyAssetBank`, emitting spatial `PlayVoice`
+///    (plus immediate snapped occlusion when the contact occurs behind a closed barrier).
+pub fn AudioPhysicsRouter.step_frame(
+    mut router: AudioPhysicsRouter,
+    tick: u64,
+    listener_pos: floki_math.Vec3,
+    contacts: [ContactEvent],
+    mut queue: floki_audio.AudioCommandQueue,
+) -> AudioPhysicsStepStats {
+    let stats = AudioPhysicsStepStats {}
+    if !listener_pos.is_finite() { return stats }
+
+    // 1. Update room reverb preset from listener zone.
+    if resolve_room_zone(router.zones.view_of(), listener_pos) is .Some(zone) {
+        router.active_room_send = zone.base_reverb_send
+        let changed = match router.active_zone_id {
+            .None => true,
+            .Some(prev_id) => prev_id != zone.zone_id,
+        }
+        if changed {
+            if queue.try_push(.SetReverbPreset { preset: zone.reverb_preset, wet_gain: zone.wet_gain }) {
+                router.active_zone_id = .Some(zone.zone_id)
+                router.active_reverb = .Some(zone.reverb_preset)
+                stats.reverb_updated = true
+            } else {
+                stats.queue_dropped += 1
+            }
+        }
+    }
+
+    // 2. Raycast active tracked emitters against barriers -> emit SetAcousticOcclusion.
+    let diff_r = router.cfg.diffraction_radius_m.to_f64()
+    for i in 0u64..router.emitters.len() {
+        if !router.emitters[i].active { continue }
+        stats.emitters_raycast += 1
+        let solve = solve_emitter_occlusion(
+            listener_pos,
+            router.emitters[i].pos,
+            router.barriers.view_of(),
+            diff_r,
+            router.emitters[i].base_reverb_send,
+        )
+        router.emitters[i].last_solve = solve
+        let cmd = floki_audio.AudioCommand.emitter_occlusion(
+            router.emitters[i].voice_id,
+            solve.to_params(router.emitters[i].smoothing_ms),
+        )
+        if queue.try_push(cmd) {
+            stats.occlusion_commands += 1
+        } else {
+            stats.queue_dropped += 1
+        }
+    }
+
+    // 3. Route material & fluid contact events -> cooldown-throttled spatial PlayVoice (+ occlusion).
+    for ev in contacts {
+        let tuning = router.foley_bank.tuning(ev.surface)
+        if !std.f32.is_finite(ev.impulse_speed_mps) || ev.impulse_speed_mps < tuning.min_impulse_mps {
+            stats.contacts_below_threshold += 1
+            continue
+        }
+        if router.foley_bank.variation_count(ev.surface) == 0 {
+            continue
+        }
+        if !router.cooldowns.try_acquire(ev.body_id, ev.surface, tick, tuning.cooldown_ticks) {
+            stats.contacts_throttled += 1
+            continue
+        }
+        let .Some(sel) = router.foley_bank.select_for_contact(ev, mut router.rng) else {
+            stats.contacts_below_threshold += 1
+            continue
+        }
+        let voice_id = router.cfg.foley_voice_base + router.next_foley_slot
+        router.next_foley_slot = (router.next_foley_slot + 1) % router.cfg.foley_voice_pool
+        let rsend = std.f32.max(sel.reverb_send, router.active_room_send)
+        let play_cmd = floki_audio.AudioCommand.PlayVoice {
+            voice_id,
+            asset_id: sel.asset_id,
+            bus: sel.bus,
+            spatial_mode: sel.spatial_mode,
+            priority: ev.priority,
+            looping: false,
+            gain: sel.gain,
+            pitch: sel.pitch,
+            reverb_send: rsend,
+            pos_x: ev.pos_x,
+            pos_y: ev.pos_y,
+            pos_z: ev.pos_z,
+        }
+        if queue.try_push(play_cmd) {
+            stats.foley_voices_emitted += 1
+            // Immediately occlude transient impacts occurring behind a closed wall or bulkhead.
+            let cpos = floki_math.vec3(ev.pos_x.to_f64(), ev.pos_y.to_f64(), ev.pos_z.to_f64())
+            let csolve = solve_emitter_occlusion(
+                listener_pos,
+                cpos,
+                router.barriers.view_of(),
+                diff_r,
+                rsend,
+            )
+            if csolve.occlusion > 1e-4f32 {
+                let occ_cmd = floki_audio.AudioCommand.emitter_occlusion(voice_id, csolve.to_params(0.0f32))
+                if queue.try_push(occ_cmd) {
+                    stats.occlusion_commands += 1
+                } else {
+                    stats.queue_dropped += 1
+                }
+            }
+        } else {
+            stats.queue_dropped += 1
+        }
+    }
+    stats
+}

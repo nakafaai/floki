@@ -1,0 +1,301 @@
+/// Unit and zero-allocation budget tests for `AcousticOcclusionParams` and
+/// `AcousticOcclusionProcessor` (unobstructed transparency, steel bulkhead spectral rolloff,
+/// click-free sudden closure/reopening, NaN rejection, and zero heap allocations).
+namespace floki_audio
+
+priv fn occ_sine_f64(freq_hz: f64, amplitude: f64, frames: u64, start_sample: u64 = 0) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(frames)
+    for i in 0u64..frames {
+        let n = (start_sample + i).to_f64()
+        out.push(amplitude * std.f64.sin(std.f64.TAU * freq_hz * n / FS))
+    }
+    out
+}
+
+priv fn occ_rms_f64(samples: [f64], skip: u64) -> f64 {
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for i in skip..samples.len() {
+        let v = samples[i]
+        sum += v * v
+        count += 1
+    }
+    std.f64.sqrt(sum / std.num.max(1u64, count).to_f64())
+}
+
+priv fn occ_max_step_diff(samples: [f64]) -> f64 {
+    let max_d: f64 = 0.0
+    for i in 1u64..samples.len() {
+        let d = std.f64.abs(samples[i] - samples[i - 1])
+        if d > max_d { max_d = d }
+    }
+    max_d
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_occlusion_dsp_step(
+    mut proc: AcousticOcclusionProcessor,
+    mut mono: [f64],
+    mut left: [f64],
+    mut right: [f64],
+    params: AcousticOcclusionParams,
+) -> f64 {
+    let _ = AudioCommand.emitter_occlusion(7, params)
+    proc.set_target(params, 0.25)
+    proc.process_mono(mut mono)
+    proc.process_stereo(mut left, mut right)
+    proc.direct_gain() + proc.reverb_send() + proc.current_occlusion() + proc.current_cutoff_hz()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_mixer_occlusion_transition(
+    mut mixer: RealtimeAudioMixer,
+    mut queue: AudioCommandQueue,
+    mut out: [f32],
+    params: AcousticOcclusionParams,
+) -> u64 fails { floki_core.FlokiError } {
+    let _ = queue.try_push(AudioCommand.emitter_occlusion(1, params))
+    mixer.render_block_from(mut queue, mut out)?
+}
+
+test "AcousticOcclusionParams validates bounds, sanitizes NaN/Inf, and computes logarithmic cutoff" {
+    let open = AcousticOcclusionParams.open()
+    open.validate()?
+    assert open.occlusion == 0.0f32
+    assert open.transmission_lp_hz == OCCLUSION_MAX_CUTOFF_HZ
+    assert open.direct_gain == 1.0f32
+    assert open.reverb_send_override.is_none()
+
+    // Reject out-of-range and non-finite inputs in strict validation.
+    assert (try AcousticOcclusionParams { occlusion: -0.1 }.validate()).is_err()
+    assert (try AcousticOcclusionParams { occlusion: 1.2 }.validate()).is_err()
+    assert (try AcousticOcclusionParams { occlusion: std.f32.NAN }.validate()).is_err()
+    assert (try AcousticOcclusionParams { transmission_lp_hz: 150.0 }.validate()).is_err()
+    assert (try AcousticOcclusionParams { transmission_lp_hz: 25000.0 }.validate()).is_err()
+    assert (try AcousticOcclusionParams { direct_gain: 1.5 }.validate()).is_err()
+    assert (try AcousticOcclusionParams { reverb_send_override: .Some(1.2) }.validate()).is_err()
+    assert (try AcousticOcclusionParams { smoothing_ms: -1.0 }.validate()).is_err()
+    assert (try AcousticOcclusionParams { smoothing_ms: 900.0 }.validate()).is_err()
+
+    // Real-time sanitizer and AudioCommand.emitter_occlusion never leak NaN or Inf.
+    let bad = AcousticOcclusionParams {
+        occlusion: std.f32.NAN,
+        transmission_lp_hz: std.f32.INFINITY,
+        direct_gain: std.f32.NEG_INFINITY,
+        reverb_send_override: .Some(std.f32.NAN),
+        smoothing_ms: std.f32.NAN,
+    }
+    let clean = bad.sanitized()
+    clean.validate()?
+    assert clean.occlusion == 0.0f32
+    assert clean.transmission_lp_hz == OCCLUSION_MAX_CUTOFF_HZ
+    assert clean.direct_gain == 1.0f32
+    assert clean.reverb_send_override.is_none()
+    assert clean.smoothing_ms == OCCLUSION_DEFAULT_SMOOTHING_MS
+
+    let cmd = AudioCommand.emitter_occlusion(42, bad)
+    assert cmd == .SetAcousticOcclusion { voice_id: 42, params: clean }
+
+    // Logarithmic cutoff interpolation: open = 20 kHz, full = 500 Hz, half = sqrt(20000 * 500) = 3162.28 Hz.
+    assert std.f64.abs(effective_occlusion_cutoff_hz(0.0, 500.0) - 20000.0) < 1e-6
+    assert std.f64.abs(effective_occlusion_cutoff_hz(1.0, 500.0) - 500.0) < 1e-6
+    let mid_hz = effective_occlusion_cutoff_hz(0.5, 500.0)
+    assert std.f64.abs(mid_hz - std.f64.sqrt(20000.0 * 500.0)) < 1e-3
+}
+
+test "unobstructed occlusion preserves high frequencies at 0 dB while steel bulkhead drops 4 kHz > 12 dB" {
+    let steel = AcousticOcclusionParams {
+        occlusion: 1.0,
+        transmission_lp_hz: 550.0,
+        direct_gain: 0.35,
+        reverb_send_override: .Some(0.45),
+        smoothing_ms: 15.0,
+    }
+    steel.validate()?
+
+    // 1. Unobstructed path at 4 kHz and 10 kHz preserves amplitude at ~0 dB.
+    let p_open = AcousticOcclusionProcessor.new()
+    assert p_open.is_settled() && p_open.is_bypassed()
+    let hi4_ref = occ_sine_f64(4000.0, 0.5, 4800)
+    let hi4_open = hi4_ref.clone()
+    p_open.process_mono(mut hi4_open.items.slice_mut(0, hi4_open.len()))
+    let open_db = 20.0 * std.f64.log10(
+        occ_rms_f64(hi4_open.view_of(), 400) / occ_rms_f64(hi4_ref.view_of(), 400),
+    )
+    assert std.f64.abs(open_db) < 0.01
+
+    let hi10_ref = occ_sine_f64(10000.0, 0.5, 4800)
+    let hi10_open = hi10_ref.clone()
+    p_open.process_mono(mut hi10_open.items.slice_mut(0, hi10_open.len()))
+    let open10_db = 20.0 * std.f64.log10(
+        occ_rms_f64(hi10_open.view_of(), 400) / occ_rms_f64(hi10_ref.view_of(), 400),
+    )
+    assert std.f64.abs(open10_db) < 0.01
+
+    // 2. Steel bulkhead occlusion strongly drops 4 kHz (> 12 dB, actually > 35 dB) while keeping 120 Hz audible.
+    let p_steel_hi = AcousticOcclusionProcessor.new()
+    p_steel_hi.snap(steel, 0.2)
+    assert p_steel_hi.is_settled() && !p_steel_hi.is_bypassed()
+    assert std.f64.abs(p_steel_hi.reverb_send() - 0.45) < 1e-6
+
+    let hi4_occ = hi4_ref.clone()
+    p_steel_hi.process_mono(mut hi4_occ.items.slice_mut(0, hi4_occ.len()))
+    for s in hi4_occ { assert std.f64.is_finite(s) }
+    let hi4_drop_db = 20.0 * std.f64.log10(
+        occ_rms_f64(hi4_ref.view_of(), 800) / std.f64.max(occ_rms_f64(hi4_occ.view_of(), 800), 1e-12),
+    )
+
+    let p_steel_lo = AcousticOcclusionProcessor.new()
+    p_steel_lo.snap(steel, 0.2)
+    let lo_ref = occ_sine_f64(120.0, 0.5, 4800)
+    let lo_occ = lo_ref.clone()
+    p_steel_lo.process_mono(mut lo_occ.items.slice_mut(0, lo_occ.len()))
+    for s in lo_occ { assert std.f64.is_finite(s) }
+    let lo_rms = occ_rms_f64(lo_occ.view_of(), 800)
+    let lo_drop_db = 20.0 * std.f64.log10(
+        occ_rms_f64(lo_ref.view_of(), 800) / std.f64.max(lo_rms, 1e-12),
+    )
+
+    assert hi4_drop_db > 35.0
+    assert lo_rms > 0.10
+    assert hi4_drop_db - lo_drop_db > 25.0
+
+    // 3. Stereo processing produces identical symmetric attenuation on both channels.
+    let p_st = AcousticOcclusionProcessor.new()
+    p_st.snap(steel, 0.2)
+    let st_l = hi4_ref.clone()
+    let st_r = hi4_ref.clone()
+    p_st.process_stereo(
+        mut st_l.items.slice_mut(0, st_l.len()),
+        mut st_r.items.slice_mut(0, st_r.len()),
+    )
+    for i in 0u64..st_l.len() {
+        assert std.f64.is_finite(st_l[i]) && std.f64.abs(st_l[i] - st_r[i]) < 1e-12
+    }
+    let st_drop_db = 20.0 * std.f64.log10(
+        occ_rms_f64(hi4_ref.view_of(), 800) / std.f64.max(occ_rms_f64(st_l.view_of(), 800), 1e-12),
+    )
+    assert std.f64.abs(st_drop_db - hi4_drop_db) < 0.05
+}
+
+test "sudden steel bulkhead closure and reopening transitions smoothly without clicks or zipper noise" {
+    let proc = AcousticOcclusionProcessor.new()
+    // 220 Hz continuous sine at amplitude 0.6: natural max sample-to-sample step is ~0.0173.
+    let block0 = occ_sine_f64(220.0, 0.6, 512, 0)
+    let block1 = occ_sine_f64(220.0, 0.6, 4800, 512)
+    let block2 = occ_sine_f64(220.0, 0.6, 4800, 5312)
+
+    // Phase 1: open corridor (bypassed, primes Direct Form I tail automatically).
+    proc.process_mono(mut block0.items.slice_mut(0, block0.len()))
+    let last_open = block0[block0.len() - 1]
+    assert proc.is_settled() && proc.is_bypassed()
+
+    // Phase 2: sudden steel bulkhead slam (0 -> 1 occlusion, 20 kHz -> 500 Hz, gain 1.0 -> 0.2).
+    let steel = AcousticOcclusionParams {
+        occlusion: 1.0,
+        transmission_lp_hz: 500.0,
+        direct_gain: 0.2,
+        reverb_send_override: .Some(0.4),
+        smoothing_ms: 12.0,
+    }
+    proc.set_target(steel, 0.15)
+    assert !proc.is_settled()
+    proc.process_mono(mut block1.items.slice_mut(0, block1.len()))
+    for s in block1 { assert std.f64.is_finite(s) }
+
+    // Boundary continuity and absence of step click (raw step would jump by ~0.48; smooth stays < 0.03).
+    let boundary_jump_close = std.f64.abs(block1[0] - last_open)
+    let max_step_close = occ_max_step_diff(block1.view_of())
+    assert boundary_jump_close < 0.025
+    assert max_step_close < 0.025
+
+    // Wait a second 100 ms block so exponential smoother settles completely and hoists coefficients.
+    let settle_blk = occ_sine_f64(220.0, 0.6, 4800, 5312)
+    proc.process_mono(mut settle_blk.items.slice_mut(0, settle_blk.len()))
+    assert proc.is_settled() && !proc.is_bypassed()
+    assert std.f64.abs(proc.current_occlusion() - 1.0) < 1e-4
+    assert std.f64.abs(proc.direct_gain() - 0.2) < 1e-4
+    assert std.f64.abs(proc.current_cutoff_hz() - 500.0) < 1.0
+
+    // Identical target on settled processor is an O(1) no-op that preserves settled hoisted state.
+    proc.set_target(steel, 0.15)
+    assert proc.is_settled()
+
+    // Phase 3: sudden bulkhead reopening back to open bypass without clicks.
+    let last_closed = settle_blk[settle_blk.len() - 1]
+    proc.set_target(AcousticOcclusionParams.open(), 0.15)
+    assert !proc.is_settled()
+    proc.process_mono(mut block2.items.slice_mut(0, block2.len()))
+    let boundary_jump_open = std.f64.abs(block2[0] - last_closed)
+    let max_step_open = occ_max_step_diff(block2.view_of())
+    assert boundary_jump_open < 0.025
+    assert max_step_open < 0.025
+
+    let reopen_settle = occ_sine_f64(220.0, 0.6, 9600, 10112)
+    proc.process_mono(mut reopen_settle.items.slice_mut(0, reopen_settle.len()))
+    assert proc.is_settled() && proc.is_bypassed()
+    assert std.f64.abs(proc.direct_gain() - 1.0) < 1e-4
+}
+
+test "acoustic occlusion DSP and live mixer transition execute with strictly zero heap allocations" {
+    let proc = AcousticOcclusionProcessor.new()
+    let mono = occ_sine_f64(4000.0, 0.4, 256, 0)
+    let left = occ_sine_f64(4000.0, 0.4, 256, 0)
+    let right = occ_sine_f64(4000.0, 0.4, 256, 0)
+    let target = AcousticOcclusionParams {
+        occlusion: 0.9,
+        transmission_lp_hz: 600.0,
+        direct_gain: 0.3,
+        reverb_send_override: .Some(0.35),
+        smoothing_ms: 12.0,
+    }
+    let telemetry = zero_alloc_occlusion_dsp_step(
+        mut proc,
+        mut mono.items.slice_mut(0, mono.len()),
+        mut left.items.slice_mut(0, left.len()),
+        mut right.items.slice_mut(0, right.len()),
+        target,
+    )
+    assert std.f64.is_finite(telemetry) && telemetry > 0.0
+
+    // Live RealtimeAudioMixer mid-stream bulkhead closure under zero-alloc budget.
+    let mixer = RealtimeAudioMixer.new(MixerConfig { max_active_voices: 8, max_virtual_voices: 16, max_block_frames: 512 })?
+    let queue = AudioCommandQueue.new(64)?
+    let tone_id = mixer.register_pcm(make_sine_mono(4000.0, 0.4, 16000))?
+    assert queue.try_push(.PlayVoice {
+        voice_id: 1,
+        asset_id: tone_id,
+        bus: .Sfx,
+        spatial_mode: .StereoPan,
+        looping: true,
+        gain: 0.8,
+        reverb_send: 0.2,
+        pos_z: -2.0,
+    })
+    let out_open = Vec.filled<f32>(512 * 2, 0.0)
+    let _ = mixer.render_block_from(mut queue, mut out_open.items.slice_mut(0, out_open.len()))?
+    let open_rms = rms_interleaved(out_open.view_of(), 0, 128)
+
+    let out_closing = Vec.filled<f32>(512 * 2, 0.0)
+    let rendered = zero_alloc_mixer_occlusion_transition(
+        mut mixer,
+        mut queue,
+        mut out_closing.items.slice_mut(0, out_closing.len()),
+        AcousticOcclusionParams {
+            occlusion: 1.0,
+            transmission_lp_hz: 550.0,
+            direct_gain: 0.25,
+            reverb_send_override: .Some(0.4),
+            smoothing_ms: 10.0,
+        },
+    )?
+    assert rendered == 512
+
+    // Render enough blocks for smoother to settle, then verify > 25 dB drop at 4 kHz.
+    let out_closed = Vec.filled<f32>(4096 * 2, 0.0)
+    let _ = mixer.render_block_from(mut queue, mut out_closed.items.slice_mut(0, out_closed.len()))?
+    let closed_rms = rms_interleaved(out_closed.view_of(), 0, 3072)
+    let drop_db = 20.0 * std.f64.log10(open_rms / std.f64.max(closed_rms, 1e-12))
+    assert drop_db > 25.0
+    for s in out_closed { assert std.f32.is_finite(s) }
+}

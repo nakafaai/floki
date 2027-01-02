@@ -1,0 +1,547 @@
+/// Zero-allocation physics acoustic occlusion raycaster and room-zone reverb resolver
+/// for `floki_host`. Supports axis-aligned walls, oriented bulkhead/airlock doors with
+/// continuous `open_fraction`, multi-ray doorway diffraction probes, and priority room zones.
+namespace floki_host
+
+priv const RAY_PARALLEL_EPS: f64 = 1e-12
+priv const RAY_ENDPOINT_EPS: f64 = 1e-4
+priv const DIFFRACTION_EDGE_GAIN: f64 = 0.68
+priv const DIFFRACTION_CUTOFF_HZ: f64 = 3800.0
+
+/// Physical acoustic barrier material classes with calibrated transmission loss and low-pass cutoff.
+@derive(Copy, Eq)
+pub enum AcousticMaterial {
+    SteelBulkhead,
+    ReinforcedGlass,
+    ConcreteWall,
+    WoodDoor,
+    OpenPortal,
+}
+
+/// Acoustic transmission properties of one `AcousticMaterial` (`16 B`).
+@derive(Copy, Eq)
+pub struct AcousticMaterialSpec {
+    pub transmission_loss_db: f32
+    pub transmission_lp_hz: f32
+    pub occlusion_weight: f32
+    pub reverb_boost: f32
+}
+
+pub fn AcousticMaterial.spec(material: AcousticMaterial) -> AcousticMaterialSpec {
+    match material {
+        .SteelBulkhead => AcousticMaterialSpec {
+            transmission_loss_db: 18.0,
+            transmission_lp_hz: 550.0,
+            occlusion_weight: 1.0,
+            reverb_boost: 0.22,
+        },
+        .ConcreteWall => AcousticMaterialSpec {
+            transmission_loss_db: 22.0,
+            transmission_lp_hz: 420.0,
+            occlusion_weight: 1.0,
+            reverb_boost: 0.18,
+        },
+        .ReinforcedGlass => AcousticMaterialSpec {
+            transmission_loss_db: 11.0,
+            transmission_lp_hz: 1600.0,
+            occlusion_weight: 0.75,
+            reverb_boost: 0.12,
+        },
+        .WoodDoor => AcousticMaterialSpec {
+            transmission_loss_db: 9.0,
+            transmission_lp_hz: 2200.0,
+            occlusion_weight: 0.65,
+            reverb_boost: 0.10,
+        },
+        .OpenPortal => AcousticMaterialSpec {
+            transmission_loss_db: 0.0,
+            transmission_lp_hz: floki_audio.OCCLUSION_MAX_CUTOFF_HZ,
+            occlusion_weight: 0.0,
+            reverb_boost: 0.0,
+        },
+    }
+}
+
+/// World-space acoustic barrier (axis-aligned wall or oriented bulkhead/airlock door).
+/// Local orthonormal basis axes and enclosing world AABB are hoisted at creation or update
+/// so per-tick raycasts perform zero quaternion math and zero heap allocations.
+@derive(Eq)
+pub struct AcousticBarrier {
+    pub barrier_id: u32
+    pub material: AcousticMaterial
+    pub center: floki_math.Vec3
+    pub half_extents: floki_math.Vec3
+    pub orientation: floki_math.Quat = floki_math.Quat.IDENTITY
+    pub axis_aligned: bool = true
+    pub open_fraction: f32 = 0.0
+    pub enabled: bool = true
+    priv axis_x: floki_math.Vec3 = floki_math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    priv axis_y: floki_math.Vec3 = floki_math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    priv axis_z: floki_math.Vec3 = floki_math.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    priv world_min: floki_math.Vec3 = floki_math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv world_max: floki_math.Vec3 = floki_math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+priv fn barrier_compute_aabb(
+    center: floki_math.Vec3,
+    half_extents: floki_math.Vec3,
+    ax: floki_math.Vec3,
+    ay: floki_math.Vec3,
+    az: floki_math.Vec3,
+) -> (floki_math.Vec3, floki_math.Vec3) {
+    let rx = std.f64.abs(ax.x) * half_extents.x + std.f64.abs(ay.x) * half_extents.y + std.f64.abs(az.x) * half_extents.z
+    let ry = std.f64.abs(ax.y) * half_extents.x + std.f64.abs(ay.y) * half_extents.y + std.f64.abs(az.y) * half_extents.z
+    let rz = std.f64.abs(ax.z) * half_extents.x + std.f64.abs(ay.z) * half_extents.y + std.f64.abs(az.z) * half_extents.z
+    let r = floki_math.vec3(rx, ry, rz)
+    (center.sub(r), center.add(r))
+}
+
+priv fn normalize_unit_quat(q: floki_math.Quat) -> floki_math.Quat fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(q.x) || !std.f64.is_finite(q.y) || !std.f64.is_finite(q.z) || !std.f64.is_finite(q.w) {
+        fail .Invalid { field: "audio_physics.barrier_orientation" }
+    }
+    let norm = std.f64.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if !std.f64.is_finite(norm) || norm < 1e-9 {
+        fail .Invalid { field: "audio_physics.barrier_orientation" }
+    }
+    let inv = 1.0 / norm
+    floki_math.Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv }
+}
+
+/// Construct an axis-aligned wall or bulkhead barrier from world `Aabb` bounds.
+pub fn AcousticBarrier.from_aabb(
+    barrier_id: u32,
+    material: AcousticMaterial,
+    bounds: floki_math.Aabb,
+    open_fraction: f32 = 0.0,
+) -> AcousticBarrier fails { floki_core.FlokiError } {
+    if !bounds.min.is_finite() || !bounds.max.is_finite() ||
+        bounds.max.x < bounds.min.x || bounds.max.y < bounds.min.y || bounds.max.z < bounds.min.z ||
+        !std.f32.is_finite(open_fraction) {
+        fail .Invalid { field: "audio_physics.barrier_bounds" }
+    }
+    let center = bounds.min.add(bounds.max).scale(0.5)
+    let half_extents = bounds.max.sub(bounds.min).scale(0.5)
+    let clamped_open = std.f64.clamp(open_fraction.to_f64(), 0.0, 1.0).to_f32()
+    AcousticBarrier {
+        barrier_id,
+        material,
+        center,
+        half_extents,
+        orientation: floki_math.Quat.IDENTITY,
+        axis_aligned: true,
+        open_fraction: clamped_open,
+        enabled: true,
+        axis_x: floki_math.vec3(1.0, 0.0, 0.0),
+        axis_y: floki_math.vec3(0.0, 1.0, 0.0),
+        axis_z: floki_math.vec3(0.0, 0.0, 1.0),
+        world_min: bounds.min,
+        world_max: bounds.max,
+    }
+}
+
+/// Construct an oriented bulkhead panel or airlock door with precomputed orthonormal basis axes.
+pub fn AcousticBarrier.from_obb(
+    barrier_id: u32,
+    material: AcousticMaterial,
+    center: floki_math.Vec3,
+    half_extents: floki_math.Vec3,
+    orientation: floki_math.Quat,
+    open_fraction: f32 = 0.0,
+) -> AcousticBarrier fails { floki_core.FlokiError } {
+    if !center.is_finite() || !half_extents.is_finite() ||
+        half_extents.x < 0.0 || half_extents.y < 0.0 || half_extents.z < 0.0 ||
+        !std.f32.is_finite(open_fraction) {
+        fail .Invalid { field: "audio_physics.barrier_obb" }
+    }
+    let q = normalize_unit_quat(orientation)?
+    let ax = q.rotate(floki_math.vec3(1.0, 0.0, 0.0))
+    let ay = q.rotate(floki_math.vec3(0.0, 1.0, 0.0))
+    let az = q.rotate(floki_math.vec3(0.0, 0.0, 1.0))
+    let (wmin, wmax) = barrier_compute_aabb(center, half_extents, ax, ay, az)
+    let clamped_open = std.f64.clamp(open_fraction.to_f64(), 0.0, 1.0).to_f32()
+    AcousticBarrier {
+        barrier_id,
+        material,
+        center,
+        half_extents,
+        orientation: q,
+        axis_aligned: false,
+        open_fraction: clamped_open,
+        enabled: true,
+        axis_x: ax,
+        axis_y: ay,
+        axis_z: az,
+        world_min: wmin,
+        world_max: wmax,
+    }
+}
+
+/// Effective blocking factor in `[0.0, 1.0]` accounting for enabled flag, `OpenPortal`, and `open_fraction`.
+pub fn AcousticBarrier.blocking_factor(barrier: AcousticBarrier) -> f64 {
+    if !barrier.enabled || barrier.material == .OpenPortal { return 0.0 }
+    let open = std.f64.clamp(barrier.open_fraction.to_f64(), 0.0, 1.0)
+    1.0 - open
+}
+
+/// World-space acoustic room zone mapping an AABB volume to a `floki_audio.ReverbPreset`.
+@derive(Copy, Eq)
+pub struct AcousticRoomZone {
+    pub zone_id: u32
+    pub bounds: floki_math.Aabb
+    pub reverb_preset: floki_audio.ReverbPreset
+    pub wet_gain: f32 = 0.35
+    pub base_reverb_send: f32 = 0.25
+    pub priority: u8 = 0
+    pub enabled: bool = true
+}
+
+pub fn AcousticRoomZone.validate(zone: AcousticRoomZone) -> () fails { floki_core.FlokiError } {
+    if !zone.bounds.min.is_finite() || !zone.bounds.max.is_finite() ||
+        zone.bounds.max.x < zone.bounds.min.x ||
+        zone.bounds.max.y < zone.bounds.min.y ||
+        zone.bounds.max.z < zone.bounds.min.z ||
+        !std.f32.is_finite(zone.wet_gain) || zone.wet_gain < 0.0f32 || zone.wet_gain > 2.0f32 ||
+        !std.f32.is_finite(zone.base_reverb_send) ||
+        zone.base_reverb_send < 0.0f32 || zone.base_reverb_send > 1.0f32 {
+        fail .Invalid { field: "audio_physics.room_zone" }
+    }
+}
+
+priv fn aabb_contains_point(bounds: floki_math.Aabb, pos: floki_math.Vec3) -> bool {
+    pos.x >= bounds.min.x && pos.x <= bounds.max.x &&
+        pos.y >= bounds.min.y && pos.y <= bounds.max.y &&
+        pos.z >= bounds.min.z && pos.z <= bounds.max.z
+}
+
+priv fn aabb_volume(bounds: floki_math.Aabb) -> f64 {
+    let d = bounds.max.sub(bounds.min)
+    std.f64.max(0.0, d.x) * std.f64.max(0.0, d.y) * std.f64.max(0.0, d.z)
+}
+
+/// Resolve the active `AcousticRoomZone` at `pos` with zero heap allocations.
+/// Highest `priority` wins; ties break toward the smallest room volume (nested rooms win).
+pub fn resolve_room_zone(zones: [AcousticRoomZone], pos: floki_math.Vec3) -> Option<AcousticRoomZone> {
+    if !pos.is_finite() { return .None }
+    let best: Option<AcousticRoomZone> = .None
+    let best_vol: f64 = std.f64.INFINITY
+    for zone in zones {
+        if !zone.enabled || !aabb_contains_point(zone.bounds, pos) { continue }
+        let vol = aabb_volume(zone.bounds)
+        let better = match best {
+            .None => true,
+            .Some(cur) => zone.priority > cur.priority ||
+                (zone.priority == cur.priority && vol < best_vol),
+        }
+        if better {
+            best = .Some(zone)
+            best_vol = vol
+        }
+    }
+    best
+}
+
+/// Solved physical acoustic occlusion result for one listener-to-emitter pair (`24 B`).
+@derive(Copy, Eq)
+pub struct AcousticOcclusionSolve {
+    pub occlusion: f32 = 0.0
+    pub transmission_lp_hz: f32 = 20000.0
+    pub direct_gain: f32 = 1.0
+    pub reverb_send: f32 = 0.0
+    pub direct_hits: u32 = 0
+    pub diffraction_open_rays: u32 = 0
+}
+
+pub fn AcousticOcclusionSolve.to_params(
+    solve: AcousticOcclusionSolve,
+    smoothing_ms: f32 = floki_audio.OCCLUSION_DEFAULT_SMOOTHING_MS,
+) -> floki_audio.AcousticOcclusionParams {
+    floki_audio.AcousticOcclusionParams {
+        occlusion: solve.occlusion,
+        transmission_lp_hz: solve.transmission_lp_hz,
+        direct_gain: solve.direct_gain,
+        reverb_send_override: .Some(solve.reverb_send),
+        smoothing_ms,
+    }
+}
+
+/// Precomputed ray-segment constants hoisted 1x outside the barrier loop.
+priv struct SegmentRay {
+    priv origin: floki_math.Vec3
+    priv dir: floki_math.Vec3
+    priv inv_dx: f64
+    priv inv_dy: f64
+    priv inv_dz: f64
+    priv par_x: bool
+    priv par_y: bool
+    priv par_z: bool
+    priv t_min: f64
+    priv t_max: f64
+}
+
+@derive(Copy)
+priv struct RayTraceAccum {
+    priv hit_count: u32
+    priv occlusion: f64
+    priv transmission_gain: f64
+    priv min_lp_hz: f64
+    priv reverb_boost: f64
+}
+
+priv fn make_segment_ray(a: floki_math.Vec3, b: floki_math.Vec3) -> Option<SegmentRay> {
+    let delta = b.sub(a)
+    let len = delta.length()
+    if !std.f64.is_finite(len) || len <= 2.0 * RAY_ENDPOINT_EPS {
+        return .None
+    }
+    let inv_len = 1.0 / len
+    let dir = delta.scale(inv_len)
+    let par_x = std.f64.abs(dir.x) <= RAY_PARALLEL_EPS
+    let par_y = std.f64.abs(dir.y) <= RAY_PARALLEL_EPS
+    let par_z = std.f64.abs(dir.z) <= RAY_PARALLEL_EPS
+    .Some(SegmentRay {
+        origin: a,
+        dir,
+        inv_dx: if par_x { 0.0 } else { 1.0 / dir.x },
+        inv_dy: if par_y { 0.0 } else { 1.0 / dir.y },
+        inv_dz: if par_z { 0.0 } else { 1.0 / dir.z },
+        par_x,
+        par_y,
+        par_z,
+        t_min: RAY_ENDPOINT_EPS,
+        t_max: len - RAY_ENDPOINT_EPS,
+    })
+}
+
+priv fn slab_interval(
+    o: f64,
+    inv_d: f64,
+    parallel: bool,
+    bmin: f64,
+    bmax: f64,
+    mut tmin: f64,
+    mut tmax: f64,
+) -> bool {
+    if parallel {
+        return o >= bmin && o <= bmax
+    }
+    let t0 = (bmin - o) * inv_d
+    let t1 = (bmax - o) * inv_d
+    let lo = std.f64.min(t0, t1)
+    let hi = std.f64.max(t0, t1)
+    if lo > tmin { tmin = lo }
+    if hi < tmax { tmax = hi }
+    tmin <= tmax
+}
+
+priv fn segment_hits_aabb(ray: SegmentRay, bmin: floki_math.Vec3, bmax: floki_math.Vec3) -> bool {
+    let tmin = ray.t_min
+    let tmax = ray.t_max
+    if !slab_interval(ray.origin.x, ray.inv_dx, ray.par_x, bmin.x, bmax.x, mut tmin, mut tmax) {
+        return false
+    }
+    if !slab_interval(ray.origin.y, ray.inv_dy, ray.par_y, bmin.y, bmax.y, mut tmin, mut tmax) {
+        return false
+    }
+    slab_interval(ray.origin.z, ray.inv_dz, ray.par_z, bmin.z, bmax.z, mut tmin, mut tmax)
+}
+
+priv fn segment_hits_barrier(ray: SegmentRay, barrier: AcousticBarrier) -> bool {
+    // Broadphase AABB reject using hoisted inverse direction (exact for axis-aligned barriers).
+    if !segment_hits_aabb(ray, barrier.world_min, barrier.world_max) {
+        return false
+    }
+    if barrier.axis_aligned {
+        return true
+    }
+    // Exact OBB slab test using precomputed orthonormal local axes (zero quaternion math).
+    let rel = ray.origin.sub(barrier.center)
+    let tmin = ray.t_min
+    let tmax = ray.t_max
+
+    let ox = rel.dot(barrier.axis_x)
+    let dx = ray.dir.dot(barrier.axis_x)
+    let px = std.f64.abs(dx) <= RAY_PARALLEL_EPS
+    if !slab_interval(
+        ox,
+        if px { 0.0 } else { 1.0 / dx },
+        px,
+        -barrier.half_extents.x,
+        barrier.half_extents.x,
+        mut tmin,
+        mut tmax,
+    ) { return false }
+
+    let oy = rel.dot(barrier.axis_y)
+    let dy = ray.dir.dot(barrier.axis_y)
+    let py = std.f64.abs(dy) <= RAY_PARALLEL_EPS
+    if !slab_interval(
+        oy,
+        if py { 0.0 } else { 1.0 / dy },
+        py,
+        -barrier.half_extents.y,
+        barrier.half_extents.y,
+        mut tmin,
+        mut tmax,
+    ) { return false }
+
+    let oz = rel.dot(barrier.axis_z)
+    let dz = ray.dir.dot(barrier.axis_z)
+    let pz = std.f64.abs(dz) <= RAY_PARALLEL_EPS
+    slab_interval(
+        oz,
+        if pz { 0.0 } else { 1.0 / dz },
+        pz,
+        -barrier.half_extents.z,
+        barrier.half_extents.z,
+        mut tmin,
+        mut tmax,
+    )
+}
+
+priv fn trace_segment(a: floki_math.Vec3, b: floki_math.Vec3, barriers: [AcousticBarrier]) -> RayTraceAccum {
+    let acc = RayTraceAccum {
+        hit_count: 0,
+        occlusion: 0.0,
+        transmission_gain: 1.0,
+        min_lp_hz: floki_audio.OCCLUSION_MAX_CUTOFF_HZ.to_f64(),
+        reverb_boost: 0.0,
+    }
+    let .Some(ray) = make_segment_ray(a, b) else { return acc }
+    for barrier in barriers {
+        let block = barrier.blocking_factor()
+        if block <= 1e-6 { continue }
+        if !segment_hits_barrier(ray, barrier) { continue }
+        let spec = barrier.material.spec()
+        let eff_occ = std.f64.clamp(spec.occlusion_weight.to_f64() * block, 0.0, 1.0)
+        let eff_loss_db = spec.transmission_loss_db.to_f64() * block
+        let eff_gain = floki_audio.db_to_lin(-eff_loss_db)
+        acc.hit_count += 1
+        // Probabilistic union for multi-wall occlusion: 1 - (1 - a)(1 - b).
+        acc.occlusion = 1.0 - (1.0 - acc.occlusion) * (1.0 - eff_occ)
+        acc.transmission_gain *= eff_gain
+        let lp = spec.transmission_lp_hz.to_f64()
+        if lp < acc.min_lp_hz { acc.min_lp_hz = lp }
+        acc.reverb_boost = std.f64.max(acc.reverb_boost, spec.reverb_boost.to_f64() * block)
+    }
+    acc
+}
+
+/// Multi-ray listener-to-emitter acoustic occlusion solver (direct ray + 4 doorway
+/// diffraction offset paths) running with zero heap allocations.
+///
+/// When direct line-of-sight is unobstructed, exits early in O(barriers) with zero
+/// occlusion so narrow corridors never suffer false side-wall attenuation. When the
+/// direct ray hits a wall or bulkhead, casts 4 bent diffraction probes (`+/-right`,
+/// `+/-up`) around midpoint offsets so sound bends smoothly through open doorways and
+/// seals cleanly when airlock doors close.
+pub fn solve_emitter_occlusion(
+    listener: floki_math.Vec3,
+    emitter: floki_math.Vec3,
+    barriers: [AcousticBarrier],
+    diffraction_radius_m: f64 = 0.85,
+    base_reverb_send: f32 = 0.25,
+) -> AcousticOcclusionSolve {
+    let base_rev = if std.f32.is_finite(base_reverb_send) {
+        std.f64.clamp(base_reverb_send.to_f64(), 0.0, 1.0)
+    } else { 0.0 }
+    if !listener.is_finite() || !emitter.is_finite() {
+        return AcousticOcclusionSolve { reverb_send: base_rev.to_f32() }
+    }
+    let delta = emitter.sub(listener)
+    let dist = delta.length()
+    if !std.f64.is_finite(dist) || dist <= 2.0 * RAY_ENDPOINT_EPS {
+        return AcousticOcclusionSolve { reverb_send: base_rev.to_f32() }
+    }
+
+    let direct = trace_segment(listener, emitter, barriers)
+    if direct.hit_count == 0 || direct.occlusion <= 1e-6 {
+        return AcousticOcclusionSolve {
+            occlusion: 0.0,
+            transmission_lp_hz: floki_audio.OCCLUSION_MAX_CUTOFF_HZ,
+            direct_gain: 1.0,
+            reverb_send: base_rev.to_f32(),
+            direct_hits: 0,
+            diffraction_open_rays: 4,
+        }
+    }
+
+    // Direct ray is occluded: construct orthonormal basis perpendicular to listener->emitter
+    // once and evaluate 4 bent diffraction paths through midpoint doorway probes.
+    let fwd = delta.scale(1.0 / dist)
+    let ref_up = if std.f64.abs(fwd.y) < 0.98 {
+        floki_math.vec3(0.0, 1.0, 0.0)
+    } else {
+        floki_math.vec3(1.0, 0.0, 0.0)
+    }
+    let right_raw = fwd.cross(ref_up)
+    let right_len = right_raw.length()
+    let right = if right_len > 1e-9 { right_raw.scale(1.0 / right_len) } else { floki_math.vec3(1.0, 0.0, 0.0) }
+    let up = right.cross(fwd)
+
+    let r = std.f64.clamp(
+        if std.f64.is_finite(diffraction_radius_m) { diffraction_radius_m } else { 0.85 },
+        0.1,
+        std.f64.max(0.1, 0.45 * dist),
+    )
+    let mid = listener.add(emitter).scale(0.5)
+    let offsets: [floki_math.Vec3; 4] = [
+        right.scale(r),
+        right.scale(-r),
+        up.scale(r),
+        up.scale(-r),
+    ]
+    let bent_len = 2.0 * std.f64.hypot(0.5 * dist, r)
+    let path_ratio = std.f64.clamp(dist / std.f64.max(dist, bent_len), 0.25, 1.0)
+
+    let open_rays: u32 = 0
+    let diff_trans_sum: f64 = 0.0
+    for off in offsets {
+        let probe = mid.add(off)
+        let leg1 = trace_segment(listener, probe, barriers)
+        if leg1.hit_count > 0 && leg1.occlusion >= 0.99 { continue }
+        let leg2 = trace_segment(probe, emitter, barriers)
+        let path_occ = 1.0 - (1.0 - leg1.occlusion) * (1.0 - leg2.occlusion)
+        let path_gain = leg1.transmission_gain * leg2.transmission_gain
+        if leg1.hit_count == 0 && leg2.hit_count == 0 {
+            open_rays += 1
+        }
+        diff_trans_sum += path_gain * (1.0 - 0.5 * path_occ)
+    }
+
+    // Smooth blend between sealed direct wall transmission and diffracted doorway bypass.
+    let diff_frac = std.f64.clamp(diff_trans_sum * 0.25, 0.0, 1.0)
+    let occ_relief = diff_frac * 0.65 * path_ratio
+    let final_occ = std.f64.clamp(direct.occlusion * (1.0 - occ_relief), 0.0, 1.0)
+    let diff_gain = diff_frac * DIFFRACTION_EDGE_GAIN * path_ratio
+    let final_gain = std.f64.clamp(
+        std.f64.max(direct.transmission_gain, direct.transmission_gain + diff_gain * (1.0 - direct.transmission_gain)),
+        0.02,
+        1.0,
+    )
+    let log_wall = std.f64.ln(std.f64.clamp(
+        direct.min_lp_hz,
+        floki_audio.OCCLUSION_MIN_CUTOFF_HZ.to_f64(),
+        floki_audio.OCCLUSION_MAX_CUTOFF_HZ.to_f64(),
+    ))
+    let log_diff = std.f64.ln(DIFFRACTION_CUTOFF_HZ)
+    let final_lp = std.f64.clamp(
+        std.f64.exp(log_wall + (log_diff - log_wall) * diff_frac * 0.75),
+        floki_audio.OCCLUSION_MIN_CUTOFF_HZ.to_f64(),
+        floki_audio.OCCLUSION_MAX_CUTOFF_HZ.to_f64(),
+    )
+    let final_rev = std.f64.clamp(
+        base_rev + direct.reverb_boost + 0.15 * diff_frac,
+        0.0,
+        1.0,
+    )
+
+    AcousticOcclusionSolve {
+        occlusion: final_occ.to_f32(),
+        transmission_lp_hz: final_lp.to_f32(),
+        direct_gain: final_gain.to_f32(),
+        reverb_send: final_rev.to_f32(),
+        direct_hits: direct.hit_count,
+        diffraction_open_rays: open_rays,
+    }
+}

@@ -1,0 +1,588 @@
+/// Click-free real-time per-voice acoustic occlusion smoother and 2nd-order Butterworth
+/// RBJ low-pass transmission filter (`48 kHz`, zero heap allocations).
+///
+/// Hot-path roofline design (48 kHz, 256-sample block = 5,333 us across 64 voices):
+/// - Settled unobstructed voices bypass the filter completely (0 filter FLOPs/sample,
+///   O(1) tail priming at block end so future door closures remain click-free).
+/// - Settled occluded voices hoist cached Direct Form I Butterworth coefficients outside
+///   the sample loop (~10 FLOPs/sample, zero transcendentals).
+/// - Transitioning voices apply per-sample one-pole exponential smoothing to gain,
+///   occlusion, log-cutoff, and reverb send while hoisting Butterworth RBJ coefficient
+///   recomputation to 32-sample control-rate chunks (0.667 ms at 48 kHz). Direct Form I
+///   signal-domain state `(x1, x2, y1, y2)` stays DC-invariant across cutoff sweeps.
+namespace floki_audio
+
+pub const OCCLUSION_MIN_CUTOFF_HZ: f32 = 200.0
+pub const OCCLUSION_MAX_CUTOFF_HZ: f32 = 20000.0
+pub const OCCLUSION_DEFAULT_SMOOTHING_MS: f32 = 15.0
+
+priv const OCCLUSION_MAX_SMOOTHING_MS: f32 = 500.0
+priv const OCCLUSION_CTRL_STRIDE: u32 = 32
+priv const OCCLUSION_SETTLE_EPS: f64 = 1e-4
+priv const OCCLUSION_LOG_MAX: f64 = 9.903487552536127
+priv const OCCLUSION_WET_RAMP_INV: f64 = 20.0
+
+/// Compact per-voice physical acoustic occlusion and transmission parameters (`<= 64 B`).
+@derive(Copy, Eq)
+pub struct AcousticOcclusionParams {
+    pub occlusion: f32 = 0.0
+    pub transmission_lp_hz: f32 = 20000.0
+    pub direct_gain: f32 = 1.0
+    pub reverb_send_override: Option<f32> = .None
+    pub smoothing_ms: f32 = 15.0
+}
+
+/// Construct unobstructed acoustic occlusion parameters (`0 dB`, full `20 kHz` bandwidth).
+pub fn AcousticOcclusionParams.open() -> AcousticOcclusionParams {
+    AcousticOcclusionParams {}
+}
+
+/// Validate that all fields are finite and within physical acoustic bounds.
+pub fn AcousticOcclusionParams.validate(params: AcousticOcclusionParams) -> () fails { floki_core.FlokiError } {
+    if !std.f32.is_finite(params.occlusion) || params.occlusion < 0.0f32 || params.occlusion > 1.0f32 {
+        fail .Invalid { field: "occlusion.factor" }
+    }
+    if !std.f32.is_finite(params.transmission_lp_hz) ||
+        params.transmission_lp_hz < OCCLUSION_MIN_CUTOFF_HZ ||
+        params.transmission_lp_hz > OCCLUSION_MAX_CUTOFF_HZ {
+        fail .Invalid { field: "occlusion.transmission_lp_hz" }
+    }
+    if !std.f32.is_finite(params.direct_gain) || params.direct_gain < 0.0f32 || params.direct_gain > 1.0f32 {
+        fail .Invalid { field: "occlusion.direct_gain" }
+    }
+    if params.reverb_send_override is .Some(rev) {
+        if !std.f32.is_finite(rev) || rev < 0.0f32 || rev > 1.0f32 {
+            fail .Invalid { field: "occlusion.reverb_send_override" }
+        }
+    }
+    if !std.f32.is_finite(params.smoothing_ms) ||
+        params.smoothing_ms < 0.0f32 ||
+        params.smoothing_ms > OCCLUSION_MAX_SMOOTHING_MS {
+        fail .Invalid { field: "occlusion.smoothing_ms" }
+    }
+}
+
+/// Real-time-safe clamp replacing any non-finite input with bounded defaults (zero alloc).
+pub fn AcousticOcclusionParams.sanitized(params: AcousticOcclusionParams) -> AcousticOcclusionParams {
+    let occ = if std.f32.is_finite(params.occlusion) {
+        std.f64.clamp(params.occlusion.to_f64(), 0.0, 1.0).to_f32()
+    } else { 0.0f32 }
+    let lp = if std.f32.is_finite(params.transmission_lp_hz) {
+        std.f64.clamp(
+            params.transmission_lp_hz.to_f64(),
+            OCCLUSION_MIN_CUTOFF_HZ.to_f64(),
+            OCCLUSION_MAX_CUTOFF_HZ.to_f64(),
+        ).to_f32()
+    } else { OCCLUSION_MAX_CUTOFF_HZ }
+    let gain = if std.f32.is_finite(params.direct_gain) {
+        std.f64.clamp(params.direct_gain.to_f64(), 0.0, 1.0).to_f32()
+    } else { 1.0f32 }
+    let rev: Option<f32> = match params.reverb_send_override {
+        .Some(r) => if std.f32.is_finite(r) {
+            .Some(std.f64.clamp(r.to_f64(), 0.0, 1.0).to_f32())
+        } else { .None },
+        .None => .None,
+    }
+    let smooth = if std.f32.is_finite(params.smoothing_ms) {
+        std.f64.clamp(params.smoothing_ms.to_f64(), 0.0, OCCLUSION_MAX_SMOOTHING_MS.to_f64()).to_f32()
+    } else { OCCLUSION_DEFAULT_SMOOTHING_MS }
+    AcousticOcclusionParams {
+        occlusion: occ,
+        transmission_lp_hz: lp,
+        direct_gain: gain,
+        reverb_send_override: rev,
+        smoothing_ms: smooth,
+    }
+}
+
+/// Logarithmic effective low-pass cutoff interpolating from `20 kHz` (open) to
+/// `transmission_lp_hz` at full occlusion (`occlusion == 1.0`).
+pub fn effective_occlusion_cutoff_hz(occlusion: f64, transmission_lp_hz: f64) -> f64 {
+    let occ = std.f64.clamp(occlusion, 0.0, 1.0)
+    let lp = std.f64.clamp(
+        transmission_lp_hz,
+        OCCLUSION_MIN_CUTOFF_HZ.to_f64(),
+        OCCLUSION_MAX_CUTOFF_HZ.to_f64(),
+    )
+    if occ <= 1e-6 { return OCCLUSION_MAX_CUTOFF_HZ.to_f64() }
+    std.f64.clamp(
+        OCCLUSION_MAX_CUTOFF_HZ.to_f64() * std.f64.pow(lp / OCCLUSION_MAX_CUTOFF_HZ.to_f64(), occ),
+        OCCLUSION_MIN_CUTOFF_HZ.to_f64(),
+        OCCLUSION_MAX_CUTOFF_HZ.to_f64(),
+    )
+}
+
+/// Construct the canonical `AudioCommand.SetAcousticOcclusion` with sanitized finite parameters.
+pub fn AudioCommand.emitter_occlusion(voice_id: u32, params: AcousticOcclusionParams) -> AudioCommand {
+    .SetAcousticOcclusion {
+        voice_id,
+        params: params.sanitized(),
+    }
+}
+
+priv fn occlusion_alpha_from_ms(smoothing_ms: f64) -> f64 {
+    if smoothing_ms <= 0.0 { return 1.0 }
+    let tau_samples = smoothing_ms * 0.001 * FS
+    1.0 - std.f64.exp(-1.0 / tau_samples)
+}
+
+priv fn flush_subnormal(v: f64) -> f64 {
+    if std.f64.abs(v) < 1e-18 { 0.0 } else { v }
+}
+
+priv fn resolve_reverb_target(params: AcousticOcclusionParams, base_reverb_send: f64) -> f64 {
+    match params.reverb_send_override {
+        .Some(r) => std.f64.clamp(r.to_f64(), 0.0, 1.0),
+        .None => std.f64.clamp(base_reverb_send, 0.0, 1.0) * (1.0 - 0.5 * params.occlusion.to_f64()),
+    }
+}
+
+/// Per-voice click-free one-pole acoustic occlusion smoother and 2nd-order Butterworth
+/// RBJ low-pass filter (Direct Form I). Inline scalar state only (zero heap allocations).
+pub struct AcousticOcclusionProcessor {
+    priv cur_occlusion: f64 = 0.0
+    priv target_occlusion: f64 = 0.0
+    priv cur_log_cutoff: f64 = OCCLUSION_LOG_MAX
+    priv target_log_cutoff: f64 = OCCLUSION_LOG_MAX
+    priv cur_direct_gain: f64 = 1.0
+    priv target_direct_gain: f64 = 1.0
+    priv cur_reverb_send: f64 = 0.0
+    priv target_reverb_send: f64 = 0.0
+    priv alpha_sample: f64
+    priv ctrl_countdown: u32 = 0
+    priv settled: bool = true
+    priv bypass: bool = true
+    priv b0: f64 = 1.0
+    priv b1: f64 = 0.0
+    priv b2: f64 = 0.0
+    priv a1: f64 = 0.0
+    priv a2: f64 = 0.0
+    priv xl1: f64 = 0.0
+    priv xl2: f64 = 0.0
+    priv yl1: f64 = 0.0
+    priv yl2: f64 = 0.0
+    priv xr1: f64 = 0.0
+    priv xr2: f64 = 0.0
+    priv yr1: f64 = 0.0
+    priv yr2: f64 = 0.0
+}
+
+pub fn AcousticOcclusionProcessor.new() -> AcousticOcclusionProcessor {
+    AcousticOcclusionProcessor {
+        alpha_sample: occlusion_alpha_from_ms(OCCLUSION_DEFAULT_SMOOTHING_MS.to_f64()),
+    }
+}
+
+priv fn occlusion_set_butterworth_coeffs(mut p: AcousticOcclusionProcessor, cutoff_hz: f64) {
+    let fc = std.f64.clamp(
+        cutoff_hz,
+        OCCLUSION_MIN_CUTOFF_HZ.to_f64(),
+        OCCLUSION_MAX_CUTOFF_HZ.to_f64(),
+    )
+    let w0 = std.f64.TAU * fc / FS
+    let (sn, cs) = std.f64.sin_cos(w0)
+    // Butterworth Q = 1 / sqrt(2) => alpha = sin(w0) / (2 * Q) = sin(w0) * INV_SQRT2.
+    let alpha = sn * INV_SQRT2
+    let inv_a0 = 1.0 / (1.0 + alpha)
+    let one_m_cs = 1.0 - cs
+    p.b0 = 0.5 * one_m_cs * inv_a0
+    p.b1 = one_m_cs * inv_a0
+    p.b2 = p.b0
+    p.a1 = -2.0 * cs * inv_a0
+    p.a2 = (1.0 - alpha) * inv_a0
+}
+
+/// Reset filter state and smoother cleanly for a freshly triggered voice.
+pub fn AcousticOcclusionProcessor.reset_with_reverb(mut p: AcousticOcclusionProcessor, base_reverb_send: f64) {
+    let rev = std.f64.clamp(base_reverb_send, 0.0, 1.0)
+    p.cur_occlusion = 0.0
+    p.target_occlusion = 0.0
+    p.cur_log_cutoff = OCCLUSION_LOG_MAX
+    p.target_log_cutoff = OCCLUSION_LOG_MAX
+    p.cur_direct_gain = 1.0
+    p.target_direct_gain = 1.0
+    p.cur_reverb_send = rev
+    p.target_reverb_send = rev
+    p.alpha_sample = occlusion_alpha_from_ms(OCCLUSION_DEFAULT_SMOOTHING_MS.to_f64())
+    p.ctrl_countdown = 0
+    p.settled = true
+    p.bypass = true
+    p.b0 = 1.0
+    p.b1 = 0.0
+    p.b2 = 0.0
+    p.a1 = 0.0
+    p.a2 = 0.0
+    p.xl1 = 0.0
+    p.xl2 = 0.0
+    p.yl1 = 0.0
+    p.yl2 = 0.0
+    p.xr1 = 0.0
+    p.xr2 = 0.0
+    p.yr1 = 0.0
+    p.yr2 = 0.0
+}
+
+/// Immediately apply occlusion parameters without ramping (for initial voice spawn before audio begins).
+pub fn AcousticOcclusionProcessor.snap(
+    mut p: AcousticOcclusionProcessor,
+    params: AcousticOcclusionParams,
+    base_reverb_send: f64,
+) {
+    let clean = params.sanitized()
+    let occ = clean.occlusion.to_f64()
+    let eff_hz = effective_occlusion_cutoff_hz(occ, clean.transmission_lp_hz.to_f64())
+    let log_fc = std.f64.ln(eff_hz)
+    let gain = clean.direct_gain.to_f64()
+    let rev = resolve_reverb_target(clean, base_reverb_send)
+
+    p.cur_occlusion = occ
+    p.target_occlusion = occ
+    p.cur_log_cutoff = log_fc
+    p.target_log_cutoff = log_fc
+    p.cur_direct_gain = gain
+    p.target_direct_gain = gain
+    p.cur_reverb_send = rev
+    p.target_reverb_send = rev
+    p.alpha_sample = occlusion_alpha_from_ms(clean.smoothing_ms.to_f64())
+    p.ctrl_countdown = 0
+    p.settled = true
+    p.bypass = occ <= 1e-6
+    if !p.bypass {
+        occlusion_set_butterworth_coeffs(mut p, eff_hz)
+    } else {
+        p.b0 = 1.0
+        p.b1 = 0.0
+        p.b2 = 0.0
+        p.a1 = 0.0
+        p.a2 = 0.0
+    }
+}
+
+/// Smoothly transition toward new occlusion parameters using a one-pole exponential smoother.
+/// Identical targets on an already-settled processor return in O(1) without recomputing coefficients.
+pub fn AcousticOcclusionProcessor.set_target(
+    mut p: AcousticOcclusionProcessor,
+    params: AcousticOcclusionParams,
+    base_reverb_send: f64,
+) {
+    let clean = params.sanitized()
+    if clean.smoothing_ms <= 0.0f32 {
+        p.snap(clean, base_reverb_send)
+        return
+    }
+    let occ = clean.occlusion.to_f64()
+    let eff_hz = effective_occlusion_cutoff_hz(occ, clean.transmission_lp_hz.to_f64())
+    let log_fc = std.f64.ln(eff_hz)
+    let gain = clean.direct_gain.to_f64()
+    let rev = resolve_reverb_target(clean, base_reverb_send)
+
+    if p.settled &&
+        std.f64.abs(occ - p.target_occlusion) <= OCCLUSION_SETTLE_EPS &&
+        std.f64.abs(log_fc - p.target_log_cutoff) <= OCCLUSION_SETTLE_EPS &&
+        std.f64.abs(gain - p.target_direct_gain) <= OCCLUSION_SETTLE_EPS &&
+        std.f64.abs(rev - p.target_reverb_send) <= OCCLUSION_SETTLE_EPS {
+        return
+    }
+
+    p.target_occlusion = occ
+    p.target_log_cutoff = log_fc
+    p.target_direct_gain = gain
+    p.target_reverb_send = rev
+    p.alpha_sample = occlusion_alpha_from_ms(clean.smoothing_ms.to_f64())
+    p.ctrl_countdown = 0
+    p.settled = false
+    p.bypass = false
+}
+
+pub fn AcousticOcclusionProcessor.is_settled(p: AcousticOcclusionProcessor) -> bool { p.settled }
+
+pub fn AcousticOcclusionProcessor.is_bypassed(p: AcousticOcclusionProcessor) -> bool { p.bypass }
+
+pub fn AcousticOcclusionProcessor.current_occlusion(p: AcousticOcclusionProcessor) -> f64 { p.cur_occlusion }
+
+pub fn AcousticOcclusionProcessor.current_cutoff_hz(p: AcousticOcclusionProcessor) -> f64 {
+    std.f64.exp(p.cur_log_cutoff)
+}
+
+pub fn AcousticOcclusionProcessor.direct_gain(p: AcousticOcclusionProcessor) -> f64 { p.cur_direct_gain }
+
+pub fn AcousticOcclusionProcessor.reverb_send(p: AcousticOcclusionProcessor) -> f64 { p.cur_reverb_send }
+
+pub fn AcousticOcclusionProcessor.has_reverb_send(p: AcousticOcclusionProcessor) -> bool {
+    p.cur_reverb_send > 1e-6 || p.target_reverb_send > 1e-6
+}
+
+priv fn occlusion_refresh_control(mut p: AcousticOcclusionProcessor) {
+    let converged =
+        std.f64.abs(p.target_occlusion - p.cur_occlusion) <= OCCLUSION_SETTLE_EPS &&
+        std.f64.abs(p.target_log_cutoff - p.cur_log_cutoff) <= OCCLUSION_SETTLE_EPS &&
+        std.f64.abs(p.target_direct_gain - p.cur_direct_gain) <= OCCLUSION_SETTLE_EPS &&
+        std.f64.abs(p.target_reverb_send - p.cur_reverb_send) <= OCCLUSION_SETTLE_EPS
+    if converged {
+        p.cur_occlusion = p.target_occlusion
+        p.cur_log_cutoff = p.target_log_cutoff
+        p.cur_direct_gain = p.target_direct_gain
+        p.cur_reverb_send = p.target_reverb_send
+        p.settled = true
+        p.bypass = p.target_occlusion <= 1e-6
+        if !p.bypass {
+            occlusion_set_butterworth_coeffs(mut p, std.f64.exp(p.cur_log_cutoff))
+        }
+        return
+    }
+    occlusion_set_butterworth_coeffs(mut p, std.f64.exp(p.cur_log_cutoff))
+    p.ctrl_countdown = OCCLUSION_CTRL_STRIDE - 1
+}
+
+/// Prime Direct Form I history at the end of a bypassed mono block (O(1)) so subsequent
+/// bulkhead closures start from live signal continuity with zero click.
+priv fn occlusion_prime_bypass_mono(mut p: AcousticOcclusionProcessor, prev2: f64, prev1: f64) {
+    p.xl2 = prev2
+    p.xl1 = prev1
+    p.yl2 = prev2
+    p.yl1 = prev1
+}
+
+/// Prime Direct Form I stereo history at the end of a bypassed stereo block (O(1)).
+priv fn occlusion_prime_bypass_stereo(
+    mut p: AcousticOcclusionProcessor,
+    l2: f64,
+    l1: f64,
+    r2: f64,
+    r1: f64,
+) {
+    p.xl2 = l2
+    p.xl1 = l1
+    p.yl2 = l2
+    p.yl1 = l1
+    p.xr2 = r2
+    p.xr1 = r1
+    p.yr2 = r2
+    p.yr1 = r1
+}
+
+/// Advance one mono sample during an active occlusion transition and return `(sample, reverb_send)`.
+priv fn occlusion_step_mono_reverb(mut p: AcousticOcclusionProcessor, x: f64) -> (f64, f64) {
+    if !p.settled {
+        let a = p.alpha_sample
+        p.cur_occlusion += a * (p.target_occlusion - p.cur_occlusion)
+        p.cur_log_cutoff += a * (p.target_log_cutoff - p.cur_log_cutoff)
+        p.cur_direct_gain += a * (p.target_direct_gain - p.cur_direct_gain)
+        p.cur_reverb_send += a * (p.target_reverb_send - p.cur_reverb_send)
+        if p.ctrl_countdown == 0 {
+            occlusion_refresh_control(mut p)
+        } else {
+            p.ctrl_countdown -= 1
+        }
+    }
+    if p.bypass {
+        p.xl2 = p.xl1
+        p.xl1 = x
+        p.yl2 = p.yl1
+        p.yl1 = x
+        return (x * p.cur_direct_gain, p.cur_reverb_send)
+    }
+    let wet = p.b0 * x + p.b1 * p.xl1 + p.b2 * p.xl2 - p.a1 * p.yl1 - p.a2 * p.yl2
+    p.xl2 = p.xl1
+    p.xl1 = x
+    p.yl2 = p.yl1
+    p.yl1 = wet
+    let wet_mix = std.f64.clamp(p.cur_occlusion * OCCLUSION_WET_RAMP_INV, 0.0, 1.0)
+    let shaped = x + wet_mix * (wet - x)
+    (shaped * p.cur_direct_gain, p.cur_reverb_send)
+}
+
+/// Advance one stereo sample pair during an active occlusion transition and return `(l, r, reverb_send)`.
+priv fn occlusion_step_stereo_reverb(
+    mut p: AcousticOcclusionProcessor,
+    xl: f64,
+    xr: f64,
+) -> (f64, f64, f64) {
+    if !p.settled {
+        let a = p.alpha_sample
+        p.cur_occlusion += a * (p.target_occlusion - p.cur_occlusion)
+        p.cur_log_cutoff += a * (p.target_log_cutoff - p.cur_log_cutoff)
+        p.cur_direct_gain += a * (p.target_direct_gain - p.cur_direct_gain)
+        p.cur_reverb_send += a * (p.target_reverb_send - p.cur_reverb_send)
+        if p.ctrl_countdown == 0 {
+            occlusion_refresh_control(mut p)
+        } else {
+            p.ctrl_countdown -= 1
+        }
+    }
+    if p.bypass {
+        p.xl2 = p.xl1
+        p.xl1 = xl
+        p.yl2 = p.yl1
+        p.yl1 = xl
+        p.xr2 = p.xr1
+        p.xr1 = xr
+        p.yr2 = p.yr1
+        p.yr1 = xr
+        return (xl * p.cur_direct_gain, xr * p.cur_direct_gain, p.cur_reverb_send)
+    }
+    let wl = p.b0 * xl + p.b1 * p.xl1 + p.b2 * p.xl2 - p.a1 * p.yl1 - p.a2 * p.yl2
+    p.xl2 = p.xl1
+    p.xl1 = xl
+    p.yl2 = p.yl1
+    p.yl1 = wl
+
+    let wr = p.b0 * xr + p.b1 * p.xr1 + p.b2 * p.xr2 - p.a1 * p.yr1 - p.a2 * p.yr2
+    p.xr2 = p.xr1
+    p.xr1 = xr
+    p.yr2 = p.yr1
+    p.yr1 = wr
+
+    let wet_mix = std.f64.clamp(p.cur_occlusion * OCCLUSION_WET_RAMP_INV, 0.0, 1.0)
+    let sl = xl + wet_mix * (wl - xl)
+    let sr = xr + wet_mix * (wr - xr)
+    (sl * p.cur_direct_gain, sr * p.cur_direct_gain, p.cur_reverb_send)
+}
+
+/// Process a mono block in place with hoisted coefficients and zero heap allocations.
+pub fn AcousticOcclusionProcessor.process_mono(
+    mut p: AcousticOcclusionProcessor,
+    mut samples: [f64],
+) {
+    let n = samples.len()
+    if n == 0 { return }
+    if p.settled {
+        let g = p.cur_direct_gain
+        if p.bypass {
+            let prev2 = if n >= 2 { samples[n - 2] } else { p.xl1 }
+            let prev1 = samples[n - 1]
+            occlusion_prime_bypass_mono(mut p, prev2, prev1)
+            if std.f64.abs(g - 1.0) > 1e-9 {
+                for i in 0u64..n { samples[i] *= g }
+            }
+            return
+        }
+        let b0 = p.b0
+        let b1 = p.b1
+        let b2 = p.b2
+        let a1 = p.a1
+        let a2 = p.a2
+        let x1 = p.xl1
+        let x2 = p.xl2
+        let y1 = p.yl1
+        let y2 = p.yl2
+        let wet_mix = std.f64.clamp(p.cur_occlusion * OCCLUSION_WET_RAMP_INV, 0.0, 1.0)
+        if wet_mix >= 1.0 - 1e-9 {
+            for i in 0u64..n {
+                let x = samples[i]
+                let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+                x2 = x1
+                x1 = x
+                y2 = y1
+                y1 = y
+                samples[i] = y * g
+            }
+        } else {
+            for i in 0u64..n {
+                let x = samples[i]
+                let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+                x2 = x1
+                x1 = x
+                y2 = y1
+                y1 = y
+                samples[i] = (x + wet_mix * (y - x)) * g
+            }
+        }
+        p.xl1 = flush_subnormal(x1)
+        p.xl2 = flush_subnormal(x2)
+        p.yl1 = flush_subnormal(y1)
+        p.yl2 = flush_subnormal(y2)
+        return
+    }
+
+    for i in 0u64..n {
+        let (out_s, _) = occlusion_step_mono_reverb(mut p, samples[i])
+        samples[i] = out_s
+    }
+    p.xl1 = flush_subnormal(p.xl1)
+    p.xl2 = flush_subnormal(p.xl2)
+    p.yl1 = flush_subnormal(p.yl1)
+    p.yl2 = flush_subnormal(p.yl2)
+}
+
+/// Process a stereo block in place with hoisted coefficients and zero heap allocations.
+pub fn AcousticOcclusionProcessor.process_stereo(
+    mut p: AcousticOcclusionProcessor,
+    mut left: [f64],
+    mut right: [f64],
+) {
+    let n = std.num.min(left.len(), right.len())
+    if n == 0 { return }
+    if p.settled {
+        let g = p.cur_direct_gain
+        if p.bypass {
+            let l2 = if n >= 2 { left[n - 2] } else { p.xl1 }
+            let l1 = left[n - 1]
+            let r2 = if n >= 2 { right[n - 2] } else { p.xr1 }
+            let r1 = right[n - 1]
+            occlusion_prime_bypass_stereo(mut p, l2, l1, r2, r1)
+            if std.f64.abs(g - 1.0) > 1e-9 {
+                for i in 0u64..n {
+                    left[i] *= g
+                    right[i] *= g
+                }
+            }
+            return
+        }
+        let b0 = p.b0
+        let b1 = p.b1
+        let b2 = p.b2
+        let a1 = p.a1
+        let a2 = p.a2
+        let xl1 = p.xl1
+        let xl2 = p.xl2
+        let yl1 = p.yl1
+        let yl2 = p.yl2
+        let xr1 = p.xr1
+        let xr2 = p.xr2
+        let yr1 = p.yr1
+        let yr2 = p.yr2
+        let wet_mix = std.f64.clamp(p.cur_occlusion * OCCLUSION_WET_RAMP_INV, 0.0, 1.0)
+        for i in 0u64..n {
+            let xl = left[i]
+            let wl = b0 * xl + b1 * xl1 + b2 * xl2 - a1 * yl1 - a2 * yl2
+            xl2 = xl1
+            xl1 = xl
+            yl2 = yl1
+            yl1 = wl
+
+            let xr = right[i]
+            let wr = b0 * xr + b1 * xr1 + b2 * xr2 - a1 * yr1 - a2 * yr2
+            xr2 = xr1
+            xr1 = xr
+            yr2 = yr1
+            yr1 = wr
+
+            left[i] = (xl + wet_mix * (wl - xl)) * g
+            right[i] = (xr + wet_mix * (wr - xr)) * g
+        }
+        p.xl1 = flush_subnormal(xl1)
+        p.xl2 = flush_subnormal(xl2)
+        p.yl1 = flush_subnormal(yl1)
+        p.yl2 = flush_subnormal(yl2)
+        p.xr1 = flush_subnormal(xr1)
+        p.xr2 = flush_subnormal(xr2)
+        p.yr1 = flush_subnormal(yr1)
+        p.yr2 = flush_subnormal(yr2)
+        return
+    }
+
+    for i in 0u64..n {
+        let (ol, or, _) = occlusion_step_stereo_reverb(mut p, left[i], right[i])
+        left[i] = ol
+        right[i] = or
+    }
+    p.xl1 = flush_subnormal(p.xl1)
+    p.xl2 = flush_subnormal(p.xl2)
+    p.yl1 = flush_subnormal(p.yl1)
+    p.yl2 = flush_subnormal(p.yl2)
+    p.xr1 = flush_subnormal(p.xr1)
+    p.xr2 = flush_subnormal(p.xr2)
+    p.yr1 = flush_subnormal(p.yr1)
+    p.yr2 = flush_subnormal(p.yr2)
+}
