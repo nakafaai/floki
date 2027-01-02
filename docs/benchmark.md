@@ -38,7 +38,7 @@ The [frame binder](../pkg/verify/abba/rainlight.blood) accepts 1 to 8 strictly i
 
 #### Freeze the approved inputs
 
-The [offline reader](../pkg/cli/abba.blood) takes single-record files. Use Blood 0.0.30 `std.json.encode` order, compact UTF-8 without a BOM, no extra keys and no whitespace except an optional final LF or CRLF. Include default fields. File pins cover **every byte on disk**, including any terminator. Canonical trace encoding strips that terminator. Keep 64-bit integers exact. A host that converts them through a binary64 JSON number will damage the clock bits.
+The [offline reader](../pkg/cli/dispatch/abba.blood) takes single-record files. Use Blood 0.0.30 `std.json.encode` order, compact UTF-8 without a BOM, no extra keys and no whitespace except an optional final LF or CRLF. Include default fields. File pins cover **every byte on disk**, including any terminator. Canonical trace encoding strips that terminator. Keep 64-bit integers exact. A host that converts them through a binary64 JSON number will damage the clock bits.
 
 Use these object fields in the listed order. SHA-256 values are lower-case hex strings. Counts, indices, bit patterns and nanoseconds are unsigned integers.
 
@@ -82,7 +82,7 @@ On an authorized Windows host use an independent monotonic collector. Freeze the
 & .\A\floki.exe rainlight render .\A\shaders .\originals\3 100 1920 128 --enable-hardware 0
 ```
 
-Keep the [producer receipt](../pkg/cli/rainlight.blood) and original PNG. The producer uses `std.perf.now_ns()` on both sides of sensor allocation, simulation, submission, synchronous readback, resolve and print. The application interval ends before output locking and PNG encoding. The separate `write` span includes PNG encoding, round-trip verification and storage. Measure launch, preparation, warm-up, waits and final validation in leg wall time. Use the same monotonic nanosecond epoch as the producer, calibrate cross-process agreement and bound the clock error. Never infer a GPU timer or subtract a guessed launch overhead.
+Keep the [producer receipt](../pkg/cli/rainlight/command.blood) and original PNG. The producer uses `std.perf.now_ns()` on both sides of sensor allocation, simulation, submission, synchronous readback, resolve and print. The application interval ends before output locking and PNG encoding. The separate `write` span includes PNG encoding, round-trip verification and storage. Measure launch, preparation, warm-up, waits and final validation in leg wall time. Use the same monotonic nanosecond epoch as the producer, calibrate cross-process agreement and bound the clock error. Never infer a GPU timer or subtract a guessed launch overhead.
 
 Make `legs` a closed directory with just the ordinal subdirectories `0` through `4 × blocks - 1` in decimal without leading zeroes. Inside each directory put only these files.
 
@@ -173,5 +173,5 @@ A failed, skipped or partial capture still occupies its ordinal. Preserve its pi
 Run the [fixture](../pkg/verify/abba/fixture_tests.blood), [record](../pkg/verify/abba/json_tests.blood), [review](../pkg/verify/abba/review_tests.blood), [timing](../pkg/verify/abba/trace_tests.blood), [movie](../pkg/verify/abba/movie_tests.blood) and [route and sync](../pkg/verify/abba/output_tests.blood) tests from the workspace with the locked packages available.
 
 ```sh
-blood --frozen test pkg/verify/abba/fixture_tests.blood pkg/verify/abba/json_tests.blood pkg/verify/abba/desktop_tests.blood pkg/verify/abba/review_tests.blood pkg/verify/abba/trace_tests.blood pkg/verify/abba/movie_tests.blood pkg/verify/abba/output_tests.blood pkg/verify/abba/rainlight_tests.blood pkg/cli/abba_tests.blood --engine native
+blood --frozen test pkg/verify/abba/fixture_tests.blood pkg/verify/abba/json_tests.blood pkg/verify/abba/desktop_tests.blood pkg/verify/abba/review_tests.blood pkg/verify/abba/trace_tests.blood pkg/verify/abba/movie_tests.blood pkg/verify/abba/output_tests.blood pkg/verify/abba/rainlight_tests.blood pkg/cli/dispatch/abba_tests.blood --engine native
 ```

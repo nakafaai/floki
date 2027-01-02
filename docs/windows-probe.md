@@ -8,12 +8,12 @@ On success the report identifies the adapter by DXGI index, PCI vendor and devic
 
 Use Blood 0.0.30 with its matching standard library. The probe adds no package dependency, SDK source, C shim or import library. The [GPU manifest](../pkg/gpu/package.blood) lists `@indirect`, `LoadLibraryExW`, `GetProcAddress`, `FreeLibrary` and `GetLastError` in `ffi.symbols`. Its existing `floki_gpu_*` pattern covers the test-only `floki_gpu_dx_test_*` symbols. Blood requires the literal `@indirect` even with a wildcard.
 
-Use the locked workspace and the same [argument parser](../pkg/cli/device_probe.blood) as the shipping CLI. Select these tests explicitly. The complete GPU suite also contains hardware tests.
+Use the locked workspace and the same [argument parser](../pkg/cli/device/probe.blood) as the shipping CLI. Select these tests explicitly. The complete GPU suite also contains hardware tests.
 
 ```sh
 blood pkg fetch
 blood --frozen check
-blood --frozen --read-only-store test pkg/gpu/dx_probe_tests.blood pkg/gpu/dx_probe_callback_tests.blood pkg/gpu/dx_probe_fixture_tests.blood pkg/cli/device_probe_tests.blood --engine native --dev
+blood --frozen --read-only-store test pkg/gpu/dx_probe_tests.blood pkg/gpu/dx_probe_callback_tests.blood pkg/gpu/dx_probe_fixture_tests.blood pkg/cli/device/probe_tests.blood --engine native --dev
 ```
 
 The portable tests pass Blood `@c_fn` addresses through `@c_symbol` and the same typed `@indirect` calls used for hardware. The test objects have independent vtables and counters. They exercise equal and distinct IUnknown pointers, failure after acquisition, missing slots, version failures, nonzero NVENC status, partial opens, duplicate handles, close twice and cleanup errors. The boundary test injects a fault into every word of two adjacent 32-byte records. Windows adds the disabled entry test and a loader test using only `kernel32.dll`, `GetCurrentProcessId` and a deliberately absent export. Check the executed count and failures, skips and refusals.

@@ -8,13 +8,13 @@ The [catalog](../pkg/verify/torture/plan.blood) defines 160 cases. Each run adva
 
 | Solver | Full CPU trajectories | RTX 4070 Ti, D3D12 | M3 Pro, Metal |
 | --- | --- | --- | --- |
-| [Sheet and drape](../pkg/cli/torture_cloth.blood), [folds and layered fabrics](../pkg/cli/torture_layer_patterns_tests.blood), [impact](../pkg/cli/torture_impact_tests.blood) and [tearing](../pkg/cli/torture_tear_tests.blood) | C01 through C61 | C01 and C43 | C01 and C43 |
-| [Tetrahedral solids](../pkg/cli/torture_soft_loads_tests.blood) | S01 through S59 | S01 through S59 | No measurement |
-| [Ocean and buoyancy](../pkg/cli/torture_ocean_tests.blood) | O01 through O08 | O01 through O08 | O01 |
-| [Vehicles](../pkg/cli/torture_vehicle_tests.blood) | V01 through V08 | V01 through V08 | No measurement |
-| [Contact islands](../pkg/cli/torture_islands_tests.blood) | I01 through I08 | I01 through I08 | I07 |
-| [Rigid stacks](../pkg/cli/torture_pile_tests.blood) | R01 through R08 | R01 through R08 | No measurement |
-| [Fluid](../pkg/cli/torture_continuum_tests.blood) and [effects](../pkg/cli/torture_effects_tests.blood) | E01 through E08 | E01 and E02 | No measurement |
+| [Sheet and drape](../pkg/cli/torture/cloth/trial.blood), [folds and layered fabrics](../pkg/cli/torture/layer/patterns_tests.blood), [impact](../pkg/cli/torture/impact/trial_tests.blood) and [tearing](../pkg/cli/torture/tear/trial_tests.blood) | C01 through C61 | C01 and C43 | C01 and C43 |
+| [Tetrahedral solids](../pkg/cli/torture/soft/loads_tests.blood) | S01 through S59 | S01 through S59 | No measurement |
+| [Ocean and buoyancy](../pkg/cli/torture/ocean/trial_tests.blood) | O01 through O08 | O01 through O08 | O01 |
+| [Vehicles](../pkg/cli/torture/vehicle/trial_tests.blood) | V01 through V08 | V01 through V08 | No measurement |
+| [Contact islands](../pkg/cli/torture/islands/trial_tests.blood) | I01 through I08 | I01 through I08 | I07 |
+| [Rigid stacks](../pkg/cli/torture/pile/trial_tests.blood) | R01 through R08 | R01 through R08 | No measurement |
+| [Fluid](../pkg/cli/torture/continuum/trial_tests.blood) and [effects](../pkg/cli/torture/effects_tests.blood) | E01 through E08 | E01 and E02 | No measurement |
 
 Run these from the workspace with the matching Blood 0.0.30 standard library. The first test command excludes all device cases. The second requires a reserved supported device and selects its native backend.
 
@@ -23,15 +23,15 @@ blood pkg fetch
 blood --frozen check
 blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/torture_*_tests.blood
 blood --frozen --read-only-store test --release --engine native --show-output --tag hardware \
-  pkg/cli/torture_device_tests.blood pkg/cli/torture_resident_tests.blood \
-  pkg/cli/torture_dynamics_device_tests.blood pkg/cli/particle_device_tests.blood
+  pkg/cli/torture/device_tests.blood pkg/cli/torture/resident_tests.blood \
+  pkg/cli/torture/dynamics_device_tests.blood pkg/cli/particle_device_tests.blood
 ```
 
 The [particle tests](../pkg/cli/particle_device_tests.blood) exercise pool saturation, expiry, reuse and collision on both devices. They cover 36 dispatches over three ticks plus 12 for a collision with one death and two births. These short tests are separate from E01 through E08.
 
 ### Command sweep on D3D12
 
-At [`f119237`](https://github.com/nakafaai/floki/commit/f119237141de47fec8609d829627f726a9a1517b), the [CLI](../pkg/cli/torture_run.blood) completed each of the 95 catalog cases in the D3D12 column plus the C43 intact control on an RTX 4070 Ti with driver 621.47. The readers verified all 1,200 ticks of each run, covering 284,400 dispatches in 2,298 completed batches. The runs returned 10,240,639,232 bytes in total. The largest single history was S59 at 1,574,400,000 bytes.
+At [`f119237`](https://github.com/nakafaai/floki/commit/f119237141de47fec8609d829627f726a9a1517b), the [CLI](../pkg/cli/torture/run.blood) completed each of the 95 catalog cases in the D3D12 column plus the C43 intact control on an RTX 4070 Ti with driver 621.47. The readers verified all 1,200 ticks of each run, covering 284,400 dispatches in 2,298 completed batches. The runs returned 10,240,639,232 bytes in total. The largest single history was S59 at 1,574,400,000 bytes.
 
 With an authorized DXGI adapter 0, build and run a case from the checkout on Windows.
 
@@ -42,11 +42,11 @@ blood --frozen --read-only-store build floki_cli.main --release -o floki.exe
 .\floki.exe torture run C43 d3d12 --enable-hardware 0 --strong
 ```
 
-Check `observation.event_tick` and `observation.readback_bytes` in the returned JSON. The [island checks](../pkg/cli/torture_resident_tests.blood) observed I04 sleep on tick 313, I05 wake on tick 156 and I06 impact on tick 17. O06 recorded a crest on tick 206 and returned 315,187,200 bytes. C43 opened on tick 106. Its intact control returned a null event. For Metal, substitute `metal --enable-hardware default` on an Apple silicon host. The Metal column records earlier measurements at the revisions below.
+Check `observation.event_tick` and `observation.readback_bytes` in the returned JSON. The [island checks](../pkg/cli/torture/resident_tests.blood) observed I04 sleep on tick 313, I05 wake on tick 156 and I06 impact on tick 17. O06 recorded a crest on tick 206 and returned 315,187,200 bytes. C43 opened on tick 106. Its intact control returned a null event. For Metal, substitute `metal --enable-hardware default` on an Apple silicon host. The Metal column records earlier measurements at the revisions below.
 
 ### Device observations
 
-The [dynamics tests](../pkg/cli/torture_dynamics_device_tests.blood) added after [v0.2.0](https://github.com/nakafaai/floki/releases/tag/v0.2.0) ran at [`e6bcb72`](https://github.com/nakafaai/floki/commit/e6bcb72c71f6f1550c2fac1aa19b7999421380fd). The table shows the D3D12 dispatch and fence counts on an RTX 4070 Ti with driver 621.47. The device retained its state for all 1,200 ticks of each case.
+The [dynamics tests](../pkg/cli/torture/dynamics_device_tests.blood) added after [v0.2.0](https://github.com/nakafaai/floki/releases/tag/v0.2.0) ran at [`e6bcb72`](https://github.com/nakafaai/floki/commit/e6bcb72c71f6f1550c2fac1aa19b7999421380fd). The table shows the D3D12 dispatch and fence counts on an RTX 4070 Ti with driver 621.47. The device retained its state for all 1,200 ticks of each case.
 
 | Case | Dispatches | Fences | First observed event |
 | --- | ---: | ---: | --- |
@@ -69,9 +69,9 @@ At [`1c97eae`](https://github.com/nakafaai/floki/commit/1c97eae89ec54d28e1c925ce
 | Windows x64, RTX 4070 Ti, driver 621.47 | One calibrated C01 batch | 630,343,680 ns on the device |
 | macOS 27.2.1, Apple M3 Pro, 14 GPU cores | Ten calibrated C01 batches | 1,374,989,624 ns in device intervals and 1,411,613,833 ns from first submit to final wait |
 
-On the M3 Pro, the [Metal run at `9b61115`](https://github.com/nakafaai/floki/commit/9b611155a1d8ce1c5c3b5ca202027127bf5b19a3) also passed the [resident tests](../pkg/cli/torture_resident_tests.blood). The reader checked 1,200 ticks of I07 and O01 and both substeps of every C43 tick. The weaker seam split 28 vertices on the second substep of tick 106. The stronger seam stayed intact. The position errors below come from the RTX run.
+On the M3 Pro, the [Metal run at `9b61115`](https://github.com/nakafaai/floki/commit/9b611155a1d8ce1c5c3b5ca202027127bf5b19a3) also passed the [resident tests](../pkg/cli/torture/resident_tests.blood). The reader checked 1,200 ticks of I07 and O01 and both substeps of every C43 tick. The weaker seam split 28 vertices on the second substep of tick 106. The stronger seam stayed intact. The position errors below come from the RTX run.
 
-On the RTX 4070 Ti, the [resident tests](../pkg/cli/torture_resident_tests.blood) recorded all 1,200 ticks of the following workloads. Each batch ended with a completed fence. C43 uses two substeps per tick. The two runs share the same rest geometry. Only the strength changes.
+On the RTX 4070 Ti, the [resident tests](../pkg/cli/torture/resident_tests.blood) recorded all 1,200 ticks of the following workloads. Each batch ended with a completed fence. C43 uses two substeps per tick. The two runs share the same rest geometry. Only the strength changes.
 
 | Case | Dispatches | Batches | Observation |
 | --- | ---: | ---: | --- |
@@ -164,7 +164,7 @@ Measured with `BLOOD_NO_VERDICT_CACHE=1` and `--slowest 10`. Suite wall times in
 ### Kestrel First Shot and Helio Unit Regressions
 
 - `pkg/cli/first_shot_tests.blood` (1 passed; compile + run wall time: `5,647 ms`; test execution: `55 ms`)
-- `pkg/cli/helio_tests.blood` (3 passed): vane separation and checkpoint restore (`167 ms`), decoded GLB rasterization and EXR ID masks (`144 ms`), existing-output rejection (`59 ms`)
+- `pkg/cli/helio/demo_tests.blood` (3 passed): vane separation and checkpoint restore (`167 ms`), decoded GLB rasterization and EXR ID masks (`144 ms`), existing-output rejection (`59 ms`)
 
 ## Hardware GPU Timings and Measurement Scope
 

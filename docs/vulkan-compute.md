@@ -27,9 +27,9 @@ floki device-compute vulkan . --enable-hardware 0
 if ($LASTEXITCODE) { throw 'Vulkan compute failed' }
 ```
 
-The [calibration](../pkg/cli/compute_pyro.blood) creates 72 cells with mixed ignition and a solid neighbor. It also supplies the [DirectCompute](direct-compute.md) case. The [Vulkan workload](../pkg/cli/vk_compute_chain.blood) dispatches reaction and buoyancy in sequence. It uploads a separate signed pressure stencil prepared by the CPU and keeps sixteen Jacobi iterations on the GPU. These two paths meet at the terminal readback. The Vulkan test ends before face projection, advection, obstacle heat exchange or a committed tick.
+The [calibration](../pkg/cli/shader/compute_pyro.blood) creates 72 cells with mixed ignition and a solid neighbor. It also supplies the [DirectCompute](direct-compute.md) case. The [Vulkan workload](../pkg/cli/vk/compute_chain.blood) dispatches reaction and buoyancy in sequence. It uploads a separate signed pressure stencil prepared by the CPU and keeps sixteen Jacobi iterations on the GPU. These two paths meet at the terminal readback. The Vulkan test ends before face projection, advection, obstacle heat exchange or a committed tick.
 
-A second pressure problem has two neighboring cells. Its initial pressure is zero. Opposite right-hand sides of magnitude three and unit degree give impulses of +2 and -2 after the first pass. The second pass reverses the input and output buffers and produces +4/3 and -4/3. The [reader](../pkg/cli/vk_compute.blood) checks their binary32 words and six padding words exactly.
+A second pressure problem has two neighboring cells. Its initial pressure is zero. Opposite right-hand sides of magnitude three and unit degree give impulses of +2 and -2 after the first pass. The second pass reverses the input and output buffers and produces +4/3 and -4/3. The [reader](../pkg/cli/vk/compute.blood) checks their binary32 words and six padding words exactly.
 
 | Readback order | Size | Acceptance |
 | --- | ---: | --- |
@@ -51,4 +51,4 @@ Expect 20 dispatches, 38 groups, 18,944 resident bytes including alignment, 7,36
 
 The planner accepts up to ten programs, 32 buffers, 256 dispatches and 4,194,304 groups. One logical buffer can occupy at most 512 MiB. The resident limit is 768 MiB including padding. Up to 32 validation ranges can request a total of 128 MiB. Hardware limits can be lower.
 
-For CPU tests run `blood --frozen test pkg/gpu/vk_query_compute_tests.blood pkg/gpu/vk_query_compute_native_tests.blood pkg/cli/vk_compute_tests.blood --engine native`. These tests use injected calls and in-memory files. The explicit device command supplies the hardware evidence.
+For CPU tests run `blood --frozen test pkg/gpu/vk_query_compute_tests.blood pkg/gpu/vk_query_compute_native_tests.blood pkg/cli/vk/compute_tests.blood --engine native`. These tests use injected calls and in-memory files. The explicit device command supplies the hardware evidence.

@@ -1,12 +1,12 @@
 # Floki CLI
 
-For a Windows Blood host with a drained encoder report, [`mux_windows`](mux_pair.blood) combines the two streams with their stereo mixes; it adapts `DxEncodedStream` metadata to `floki_interop.MovieMix` and calls the generic `floki_interop.mux_movie` helper. Inside `floki_cli`, the package-private `mux_apple` helper does the same for Apple encoder reports. Neither opens a device. The [paired movie guide](../../docs/mux.md#consume-a-paired-encoder-report) describes the shared inputs.
+For a Windows Blood host with a drained encoder report, [`mux_windows`](io/mux_pair.blood) combines the two streams with their stereo mixes; it adapts `DxEncodedStream` metadata to `floki_interop.MovieMix` and calls the generic `floki_interop.mux_movie` helper. Inside `floki_cli`, the package-private `mux_apple` helper does the same for Apple encoder reports. Neither opens a device. The [paired movie guide](../../docs/mux.md#consume-a-paired-encoder-report) describes the shared inputs.
 
 Build [the CLI](../../README.md#get-started) once from the workspace root. Use `./floki` on Unix or `.\floki.exe` in PowerShell. Run commands from the repository root unless a section specifies another working directory.
 
 The [Blood APIs](../../README.md#author-a-shot-in-blood) construct procedural geometry, materials and solver inputs. A world JSON file is a serialized input to a subset of commands. It carries the ABI 1 fields and cannot express every typed solver binding. MCP sessions edit validated fields of a loaded world. See [ADR 0001](../../docs/adr/0001-coupled-pure-blood-cinema-architecture.md), the [Floki agent skill](../../skills/floki/SKILL.md), [measured benchmarks](../../docs/benchmarks.md), and [current limits](../../docs/limits.md).
 
-The [room catalog](inspect.blood) uses [`floki_graph.world`](../graph/README.md#build-a-room) to build the geometry behind each prop ID and decal count. Existing scene JSON and CLI arguments stay the same.
+The [room catalog](io/inspect.blood) uses [`floki_graph.world`](../graph/README.md#build-a-room) to build the geometry behind each prop ID and decal count. Existing scene JSON and CLI arguments stay the same.
 
 The [OpenXR host](../xr/README.md) organizes its ABI, session tracking, and D3D11 runtime owner under `pkg/xr/openxr/`, `pkg/xr/session/`, and `pkg/xr/runtime/`, retiring the `pkg/xr` module ceilings from [the source limits table](standards/limits.blood).
 
@@ -308,7 +308,7 @@ On Windows, run `floki game play . --window --audio` to rebuild a trusted projec
 
 Use `game view` after a native desktop build to check the existing executable without rebuilding it. CPU inspection reads the verified player stream without entering the native graphics or audio provider. Other view modes require Windows. On an unsupported host the CLI rejects them before launching the player or starting a rebuild.
 
-The [CLI entry](cli.blood) selects native services by mode. Readback supplies graphics services only. Audio preview supplies the audio services and shared COM and library access, without window or rendering calls. Only the combined probe and interactive window supply both. The Windows host still uses `std.Unsafe` for indirect driver calls.
+The [CLI entry](dispatch/entrypoint.blood) selects native services by mode. Readback supplies graphics services only. Audio preview supplies the audio services and shared COM and library access, without window or rendering calls. Only the combined probe and interactive window supply both. The Windows host still uses `std.Unsafe` for indirect driver calls.
 
 | Command | Output |
 | --- | --- |
@@ -481,9 +481,9 @@ Use `git diff --name-only --no-renames BASE...HEAD > changed.txt` with the revie
 
 Run `floki proof run fps-horror --seed 4197 --out escape` in a directory where `escape` does not exist. The command records the player's route and an alternate decision at the same seed. It restores a checkpoint in each simulation and checks the resulting state against continuous play. The JSON response includes `plan_sha256`. Keep this value separately from the directory.
 
-Run `floki proof replay escape --plan-sha256 SHA256` using that value in place of `SHA256`. The [replay command](proof_command.blood) reads both input logs, runs each simulation again and compares every recorded byte, including events, checkpoint, frame states and final result. An extra file, changed input, missing sample or outdated plan fails the replay. The wall time includes verification and file access.
+Run `floki proof replay escape --plan-sha256 SHA256` using that value in place of `SHA256`. The [replay command](proof/command.blood) reads both input logs, runs each simulation again and compares every recorded byte, including events, checkpoint, frame states and final result. An extra file, changed input, missing sample or outdated plan fails the replay. The wall time includes verification and file access.
 
-Choose `fps-horror`, `action-rpg`, `metroidvania`, `rts-city`, `vehicle-flight-marine`, `online-coop` or `cinema`. Each [take](proof_take.blood) records one scene state every eight simulation ticks at 240 Hz. The [input log](proof_command.blood) retains every command, including controls that start and end between two frames. The cooperative replay uses the deterministic packet simulation. No replay opens a socket or renders images.
+Choose `fps-horror`, `action-rpg`, `metroidvania`, `rts-city`, `vehicle-flight-marine`, `online-coop` or `cinema`. Each [take](proof/take.blood) records one scene state every eight simulation ticks at 240 Hz. The [input log](proof/command.blood) retains every command, including controls that start and end between two frames. The cooperative replay uses the deterministic packet simulation. No replay opens a socket or renders images.
 
 ## Sparse continuum tests
 
@@ -510,9 +510,9 @@ The [volume fixture](press/fixture_tests.blood) checks a 100-tick specimen heigh
 
 With an explicitly reserved adapter, run `blood --frozen --read-only-store test --release --engine native --tag hardware --show-output pkg/cli/press/device_tests.blood`. The [stroke checks](../deformable/README.md#inspect-the-embedded-stroke) require every generation, an accepted Schwarz correction and full compression, hold and rebound measurements. The plan budget is 16 MiB.
 
-The [resident tests](torture_resident_tests.blood) pack a tearing sheet and its intact twin, a fast wall collision and an ocean at static draft. After the frozen check, run `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/torture_resident_tests.blood pkg/cli/torture_timeline_tests.blood` for the host checks. Omit the skip flag only with access to the matching device. The [readers](torture_resident.blood) check every returned row. The [timeline](torture_timeline.blood) distinguishes GPU timestamps, queue waits and host copies. An uncalibrated batch makes device duration unavailable for the run.
+The [resident tests](torture/resident_tests.blood) pack a tearing sheet and its intact twin, a fast wall collision and an ocean at static draft. After the frozen check, run `blood --frozen --read-only-store test --release --engine native --skip-tag hardware pkg/cli/torture/resident_tests.blood pkg/cli/torture/timeline_tests.blood` for the host checks. Omit the skip flag only with access to the matching device. The [readers](torture/resident.blood) check every returned row. The [timeline](torture/timeline.blood) distinguishes GPU timestamps, queue waits and host copies. An uncalibrated batch makes device duration unavailable for the run.
 
-The [binary history tests](torture_history_tests.blood) exercise the press, wheel, tower and bonded lintel readers with scalar fixtures. The readers reject incomplete frames, changed seeds and a repeated final state even when the impact is still present earlier in the trace. Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_history_tests.blood` to check this protocol without a device.
+The [binary history tests](torture/history_tests.blood) exercise the press, wheel, tower and bonded lintel readers with scalar fixtures. The readers reject incomplete frames, changed seeds and a repeated final state even when the impact is still present earlier in the trace. Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture/history_tests.blood` to check this protocol without a device.
 
 ### Compare CPU time steps
 
@@ -566,7 +566,7 @@ The [platform tests](rigid/device_tests.blood) print adapter, plan and
 readback identities, fences and timing brackets. The [observations](rigid/evidence_tests.blood)
 check the captured values and reseal corrupted copies to test rejection.
 
-Decomposing `pkg/rigid/shaders.blood` into [rigid shaders](../rigid/shaders/headers.blood) and `pkg/rigid/solver.blood` into [rigid solver modules](../rigid/solver/world.blood) retired both rigid ceilings from [the limits table](standards/limits.blood), and [proof_beacon.blood](proof_beacon.blood), [proof_beacon_contact.blood](proof_beacon_contact.blood), and [proof_convoy_physics.blood](proof_convoy_physics.blood) align onto `floki_math.Mat3` and `.transform(...)` returned by `floki_rigid`.
+Decomposing `pkg/rigid/shaders.blood` into [rigid shaders](../rigid/shaders/headers.blood) and `pkg/rigid/solver.blood` into [rigid solver modules](../rigid/solver/world.blood) retired both rigid ceilings from [the limits table](standards/limits.blood), and [proof_beacon.blood](proof/beacon.blood), [proof_beacon_contact.blood](proof/beacon_contact.blood), and [proof_convoy_physics.blood](proof/convoy_physics.blood) align onto `floki_math.Mat3` and `.transform(...)` returned by `floki_rigid`.
 
 ## Verify cloth and strand operations
 
@@ -603,7 +603,7 @@ Run `floki torture list` for the ordered JSON catalog of [physics cases](../veri
 
 ## Run a physics case on a device
 
-Select one backend and one adapter for each [run](torture_run.blood). On Windows, `floki torture run I07 d3d12 --enable-hardware 0` selects DXGI adapter 0. On Apple silicon, `floki torture run I07 metal --enable-hardware default` selects the default Metal device. Append `--strong` only for the intact C43 control. An unsupported case or a rejected device ends the command without a host fallback.
+Select one backend and one adapter for each [run](torture/run.blood). On Windows, `floki torture run I07 d3d12 --enable-hardware 0` selects DXGI adapter 0. On Apple silicon, `floki torture run I07 metal --enable-hardware default` selects the default Metal device. Append `--strong` only for the intact C43 control. An unsupported case or a rejected device ends the command without a host fallback.
 
 | Cases | What the reader measures |
 | --- | --- |
@@ -614,7 +614,7 @@ Select one backend and one adapter for each [run](torture_run.blood). On Windows
 | V01 through V08 | Tire traction and suspension response |
 | E01 and E02 | Dam front arrival and plume rise from all 1,200 observations |
 
-The [memory budget](torture_run.blood) allows 512 MiB for solver work and accounts for large histories separately. Tetrahedral cases retain 32 bytes per node per tick. S59 alone returns 1,574,400,000 bytes for 41,000 nodes. O06 retains 1,200 rows with a 256 by 256 surface and 128 vessel words per row. Each copy takes 315,187,200 bytes. The ocean budget covers the initial upload, device storage and readback. Leave room on the host for the returned copy while the staging buffer is live.
+The [memory budget](torture/run.blood) allows 512 MiB for solver work and accounts for large histories separately. Tetrahedral cases retain 32 bytes per node per tick. S59 alone returns 1,574,400,000 bytes for 41,000 nodes. O06 retains 1,200 rows with a 256 by 256 surface and 128 vessel words per row. Each copy takes 315,187,200 bytes. The ocean budget covers the initial upload, device storage and readback. Leave room on the host for the returned copy while the staging buffer is live.
 
 The [benchmark table](../../docs/benchmarks.md#reproduce-the-physics-checks) lists the cases measured on each device.
 
@@ -622,26 +622,26 @@ The command writes one JSON record after the queue retires and the physical read
 
 ## Verify device motion and final fields
 
-After `blood --frozen check`, run the [packet checks](torture_dynamics_tests.blood) on any host. The second command requires an available D3D12 or Metal device.
+After `blood --frozen check`, run the [packet checks](torture/dynamics_tests.blood) on any host. The second command requires an available D3D12 or Metal device.
 
 ```sh
-blood --frozen --read-only-store test --release --engine native pkg/cli/torture_dynamics_tests.blood
-blood --frozen --read-only-store test --release --engine native --tag hardware --show-output pkg/cli/torture_dynamics_device_tests.blood
+blood --frozen --read-only-store test --release --engine native pkg/cli/torture/dynamics_tests.blood
+blood --frozen --read-only-store test --release --engine native --tag hardware --show-output pkg/cli/torture/dynamics_device_tests.blood
 ```
 
-The [device tests](torture_dynamics_device_tests.blood) compare each resolved S01 node against the reference and every R01 and R07 body against the integer solve. The V01 and V02 readers reconstruct wheel contact and measure the first response from all 1,200 ticks. E01 and E02 compare [measurements](../continuum/README.md#compute-contract) at all 1,200 ticks and every byte of the final field. E01 measures the first crossing of a plane 1.2 m into the tank. E02 measures the first hot smoke at 0.4 m. Each test alters a single mass unit at tick 601 and requires the reader to reject that copy even with a correct final field. The independent replays run after device completion and never supply state to the next dispatch.
+The [device tests](torture/dynamics_device_tests.blood) compare each resolved S01 node against the reference and every R01 and R07 body against the integer solve. The V01 and V02 readers reconstruct wheel contact and measure the first response from all 1,200 ticks. E01 and E02 compare [measurements](../continuum/README.md#compute-contract) at all 1,200 ticks and every byte of the final field. E01 measures the first crossing of a plane 1.2 m into the tank. E02 measures the first hot smoke at 0.4 m. Each test alters a single mass unit at tick 601 and requires the reader to reject that copy even with a correct final field. The independent replays run after device completion and never supply state to the next dispatch.
 
 ## Compare a resident cloth run
 
-Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_device_tests.blood` after the workspace check, with permission to use a Windows Direct3D 12 or Apple Metal device. Add `--skip-tag hardware` to exercise plan validation alone. The [resident solver check](torture_device_tests.blood) records one C01 history and compares each tick with the scalar reference. The [timeline check](torture_timeline.blood) keeps each submission window aligned with its actual fence and dispatch range. A host wait is separate from the calibrated GPU work.
+Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture/device_tests.blood` after the workspace check, with permission to use a Windows Direct3D 12 or Apple Metal device. Add `--skip-tag hardware` to exercise plan validation alone. The [resident solver check](torture/device_tests.blood) records one C01 history and compares each tick with the scalar reference. The [timeline check](torture/timeline.blood) keeps each submission window aligned with its actual fence and dispatch range. A host wait is separate from the calibrated GPU work.
 
 ## Check a moving sphere against a pinned sheet
 
-[Case C01](torture_cloth.blood) clamps the perimeter of a 15 by 20 sheet with 50 mm spacing. At 240 Hz the CPU reference advances four XPBD substeps per tick, then projects free vertices against a frictionless sphere. The sphere rises for 240 ticks and leaves at tick 961. Each of the 1,200 records preserves position, Verlet history, velocity, inverse mass, contact, solver metadata, sphere input and topology identity.
+[Case C01](torture/cloth/trial.blood) clamps the perimeter of a 15 by 20 sheet with 50 mm spacing. At 240 Hz the CPU reference advances four XPBD substeps per tick, then projects free vertices against a frictionless sphere. The sphere rises for 240 ticks and leaves at tick 961. Each of the 1,200 records preserves position, Verlet history, velocity, inverse mass, contact, solver metadata, sphere input and topology identity.
 
-The [geometric checks](torture_cloth_sweeps.blood) sweep nonincident vertices and edges over linear tick paths. The [controls](torture_cloth_tests.blood) accept the untouched sheet and reject a folded corner passing through an interior face, even when both endpoints are clear. These CPU checks cover the 1 mm penetration limit, strain, pin motion, mass and profile symmetry. Tearing, self-contact response and device measurements require separate tests.
+The [geometric checks](torture/cloth/sweeps.blood) sweep nonincident vertices and edges over linear tick paths. The [controls](torture/cloth/trial_tests.blood) accept the untouched sheet and reject a folded corner passing through an interior face, even when both endpoints are clear. These CPU checks cover the 1 mm penetration limit, strain, pin motion, mass and profile symmetry. Tearing, self-contact response and device measurements require separate tests.
 
-During each active tick the [contact measurement](torture_cloth_metrics.blood) includes both endpoints and the moving triangle faces between them. The solver subdivides each linear path until a sampled depth is within 0.00001 mm of the peak. A separate geometric bound must certify the 1 mm limit. An interval still unresolved after 16 subdivisions fails verification.
+During each active tick the [contact measurement](torture/cloth/metrics.blood) includes both endpoints and the moving triangle faces between them. The solver subdivides each linear path until a sampled depth is within 0.00001 mm of the peak. A separate geometric bound must certify the 1 mm limit. An interval still unresolved after 16 subdivisions fails verification.
 
 ## Built-in module help
 
@@ -649,15 +649,15 @@ Run `./floki help` or `./floki help TOPIC [--json]` offline without loading a wo
 
 ## Measure an elastic drape over a moving form
 
-[C02 through C12](torture_drape.blood) load a woven sheet from above. Air support leaves a net downward acceleration of 0.7 m/s². Moving forms make frictional contact until release at tick 961. Compare all 1,200 ticks against the [swept contact checks](torture_drape_ccd.blood), including paths whose endpoints are clear. Each vertex retains position, previous position, contact and the absolute tick in [the feedback stream](../cloth_xpbd/drape.blood).
+[C02 through C12](torture/drape/trial.blood) load a woven sheet from above. Air support leaves a net downward acceleration of 0.7 m/s². Moving forms make frictional contact until release at tick 961. Compare all 1,200 ticks against the [swept contact checks](torture/drape/ccd.blood), including paths whose endpoints are clear. Each vertex retains position, previous position, contact and the absolute tick in [the feedback stream](../cloth_xpbd/drape.blood).
 
 ## Replay the signal house escape
 
-In the [signal house](proof_harbor.blood), the player crosses a flooded room behind cabinets, aims down at a shutter release and steps onto the quay. At tick 240, continuing sideways instead exposes the player to the watcher. A missed release leaves the shutter shut. The [route tests](proof_harbor_tests.blood) restore the same checkpoint and compare the remaining inputs, events, poses and final state. A five-second take contains 1,200 ticks and 150 frames.
+In the [signal house](proof/harbor.blood), the player crosses a flooded room behind cabinets, aims down at a shutter release and steps onto the quay. At tick 240, continuing sideways instead exposes the player to the watcher. A missed release leaves the shutter shut. The [route tests](proof/harbor_tests.blood) restore the same checkpoint and compare the remaining inputs, events, poses and final state. A five-second take contains 1,200 ticks and 150 frames.
 
 ## Replay decisions through a camera
 
-The [game chapter cameras](showcase_play.blood) follow the signal house, warden, aqueduct, district, trainer and relay recordings. The [shutter clock](showcase_play_clock.blood) reconstructs each exposure from the surrounding world states. For [cooperative play](showcase_play_relay.blood), both 1,920 by 2,160 views cover the same interval. Keep the two readers on the same take, frame and shutter sample when comparing player actions.
+The [game chapter cameras](showcase/play/director.blood) follow the signal house, warden, aqueduct, district, trainer and relay recordings. The [shutter clock](showcase/play/core/clock.blood) reconstructs each exposure from the surrounding world states. For [cooperative play](showcase/play/relay/scene.blood), both 1,920 by 2,160 views cover the same interval. Keep the two readers on the same take, frame and shutter sample when comparing player actions.
 
 ## Pack, verify, and preview a Steam release offline
 
@@ -680,19 +680,19 @@ The output directory must be new. It receives the app script, one script per dep
 
 ## Return through the aqueduct
 
-The [aqueduct route](proof_aqueduct.blood) uses held movement and separate jump and use presses. Pick up the boots to clear the gate, cross the chunk boundary and light the beacon. Without the pickup, the moving gate blocks the crossing. The [checkpoint tests](proof_aqueduct_tests.blood) reload the tile map and player at tick 800 and replay the final 400 ticks, including the return across the seam.
+The [aqueduct route](proof/aqueduct.blood) uses held movement and separate jump and use presses. Pick up the boots to clear the gate, cross the chunk boundary and light the beacon. Without the pickup, the moving gate blocks the crossing. The [checkpoint tests](proof/aqueduct_tests.blood) reload the tile map and player at tick 800 and replay the final 400 ticks, including the return across the seam.
 
-The [root bridge](showcase_play_walk.blood) keeps its two spans at the recorded walking height. The [thorn](showcase_play_briar.blood) follows both edges of the moving gate. The [exposure sampler](showcase_play_vault.blood) steps the physics between saved poses so the closing stroke lands at tick 125. Only the camera follow uses a smoothed path. The tracking shutter spans ticks 4.25 to 5.25 in each eight-tick frame. Its four sample centers are 4.375, 4.625, 4.875 and 5.125 ticks. The [traveler's wick](showcase_play_lantern.blood) moves with the hand while light from the flowers scatters through the grove.
+The [root bridge](showcase/play/vault/walk.blood) keeps its two spans at the recorded walking height. The [thorn](showcase/play/vault/briar.blood) follows both edges of the moving gate. The [exposure sampler](showcase/play/vault/scene.blood) steps the physics between saved poses so the closing stroke lands at tick 125. Only the camera follow uses a smoothed path. The tracking shutter spans ticks 4.25 to 5.25 in each eight-tick frame. Its four sample centers are 4.375, 4.625, 4.875 and 5.125 ticks. The [traveler's wick](showcase/play/vault/lantern.blood) moves with the hand while light from the flowers scatters through the grove.
 
-The [winter crossing](showcase_play_delta.blood) keeps 10,000 individual folded couriers on their recorded routes. The two sides use copper and blued metal. The exposed roofs take snow while the moving foils stay clear. On the island, the [furnace](showcase_play_delta_foundry.blood) sends a drifting plume through an open grate. Each bascule carries its own row of hooded signal lamps. A centred 22.5 degree survey shutter holds individual routes in focus across the industrial apron. A [fractured ice shelf](showcase_play_delta_winter.blood) leaves a clear channel between the banks.
+The [winter crossing](showcase/play/delta/scene.blood) keeps 10,000 individual folded couriers on their recorded routes. The two sides use copper and blued metal. The exposed roofs take snow while the moving foils stay clear. On the island, the [furnace](showcase/play/delta/foundry.blood) sends a drifting plume through an open grate. Each bascule carries its own row of hooded signal lamps. A centred 22.5 degree survey shutter holds individual routes in focus across the industrial apron. A [fractured ice shelf](showcase/play/delta/winter.blood) leaves a clear channel between the banks.
 
-The two [lock keepers](showcase_play_relay.blood) look through separate 1920 by 2160 sensors. Both confirmed views track the same [heron launch](showcase_play_launch.blood) from opposite banks. The paper lanterns and folded feathers use the engraving stock, with indigo crosshatching on warm paper. The gate rises only while both controls engage. The west keeper sees the wider gate and the east keeper has a closer view of the launch. The two shutters share the same four survey times.
+The two [lock keepers](showcase/play/relay/scene.blood) look through separate 1920 by 2160 sensors. Both confirmed views track the same [heron launch](showcase/play/relay/launch.blood) from opposite banks. The paper lanterns and folded feathers use the engraving stock, with indigo crosshatching on warm paper. The gate rises only while both controls engage. The west keeper sees the wider gate and the east keeper has a closer view of the launch. The two shutters share the same four survey times.
 
-The [flight camera](showcase_play_convoy_shutter.blood) also uses the 45 degree tracking shutter. Each sample follows the rigid bodies through the actual bank and rendezvous while the camera sweeps across the [forested bank](showcase_play_foothill.blood).
+The [flight camera](showcase/play/convoy/shutter.blood) also uses the 45 degree tracking shutter. Each sample follows the rigid bodies through the actual bank and rendezvous while the camera sweeps across the [forested bank](showcase/play/core/foothill.blood).
 
 ## Follow the harbor crossing
 
-The [rendezvous camera](showcase_play_convoy.blood) tracks the trainer from the runway to the escort. The [four exposure times](showcase_play_convoy_shutter.blood) resolve the decision, bank and rendezvous between the 30 Hz knots. The trainer uses recorded thrust to set propeller pitch, with a 2,110 rpm governor for shaft rotation. The [escort](showcase_play_convoy_escort.blood) runs on the same displaced water surface as its wake.
+The [rendezvous camera](showcase/play/convoy/scene.blood) tracks the trainer from the runway to the escort. The [four exposure times](showcase/play/convoy/shutter.blood) resolve the decision, bank and rendezvous between the 30 Hz knots. The trainer uses recorded thrust to set propeller pitch, with a 2,110 rpm governor for shaft rotation. The [escort](showcase/play/convoy/escort.blood) runs on the same displaced water surface as its wake.
 
 ## Stage multi-platform exports offline
 
@@ -704,13 +704,13 @@ The CLI never launches packaged executables. See [Steam offline packages and del
 
 ## Check the hull against a spectral sea
 
-The [ocean trials](torture_ocean.blood) couple a 128 m periodic FFT tile to a four-pontoon vessel at 240 Hz for five seconds. Each tick records the full elevation grid, six-axis hull state and eight samples on the displaced surface. The [checks](torture_ocean_metrics.blood) cover conjugate pairs, direct Fourier evaluation, displaced mass, heave, roll, restoring forces, continuity across the tile boundary and the time of each physical event.
+The [ocean trials](torture/ocean/trial.blood) couple a 128 m periodic FFT tile to a four-pontoon vessel at 240 Hz for five seconds. Each tick records the full elevation grid, six-axis hull state and eight samples on the displaced surface. The [checks](torture/ocean/metrics.blood) cover conjugate pairs, direct Fourier evaluation, displaced mass, heave, roll, restoring forces, continuity across the tile boundary and the time of each physical event.
 
 ## Run the wheel contact trials
 
-The [braking camera](showcase_physics_wheel.blood) tracks the contact on a dry test lane beside the [pit gallery](showcase_physics_track.blood). The [pressed arch](showcase_physics_mudguard.blood) follows chassis pitch. The [forged spokes](showcase_physics_spokes.blood) stop with the axle while the car can still slide. The tread and sidewall sample the unloaded rubber at matching angular stations, so the grain follows the compressed contact patch.
+The [braking camera](showcase/physics/wheel/assembly.blood) tracks the contact on a dry test lane beside the [pit gallery](showcase/physics/wheel/track.blood). The [pressed arch](showcase/physics/wheel/mudguard.blood) follows chassis pitch. The [forged spokes](showcase/physics/wheel/spokes.blood) stop with the axle while the car can still slide. The tread and sidewall sample the unloaded rubber at matching angular stations, so the grain follows the compressed contact patch.
 
-V01 to V08 put a sport sedan through launch, locked braking, reverse, coast, split friction, combined slip, banking and wheel lift. Each 240 Hz tick records six channels per wheel, horizontal travel and translational kinetic energy. The [four-wheel trials](../vehicle/README.md) describe the controls, event rules and packed feedback. The [recorder](torture_vehicle_record.blood) preserves the observations for replay.
+V01 to V08 put a sport sedan through launch, locked braking, reverse, coast, split friction, combined slip, banking and wheel lift. Each 240 Hz tick records six channels per wheel, horizontal travel and translational kinetic energy. The [four-wheel trials](../vehicle/README.md) describe the controls, event rules and packed feedback. The [recorder](torture/vehicle/record.blood) preserves the observations for replay.
 
 All 13 legacy module ceilings across [`pkg/graph`](../graph/README.md), [`pkg/netcode`](../netcode/README.md), [`pkg/rig`](../rig/README.md), [`pkg/terrain`](../terrain/README.md), [`pkg/vehicle`](../vehicle/README.md), and [`pkg/visibility`](../visibility/README.md) have been retired from [limits.blood](standards/limits.blood) after splitting into acyclic domain subfolders under the 800-line standard limit.
 
@@ -720,11 +720,11 @@ Run `./floki forge example beam` to print the calibration input and `./floki stu
 
 ## Reroute a district workforce
 
-In the [district simulation](proof_delta.blood), the player places a work district and then cuts or reinforces the direct crossing. Closing it redirects 10,000 workers through the [northern route](proof_delta_routes.blood). Keeping it open costs more up front and gives the district more staffed time. The [replay tests](proof_delta_tests.blood) restore tick 128, before the choice, then compare the remaining inputs, events, unit positions and final accounts. Both lockstep peers run locally.
+In the [district simulation](proof/delta.blood), the player places a work district and then cuts or reinforces the direct crossing. Closing it redirects 10,000 workers through the [northern route](proof/delta_routes.blood). Keeping it open costs more up front and gives the district more staffed time. The [replay tests](proof/delta_tests.blood) restore tick 128, before the choice, then compare the remaining inputs, events, unit positions and final accounts. Both lockstep peers run locally.
 
 ## Watch the district crossing
 
-The [district shot](showcase_play_delta.blood) follows a closing drawbridge, traffic diversion and construction. The [10,000 foil couriers](showcase_play_delta_couriers.blood) use the recorded positions on the harbor plan. Fixed flight levels separate couriers sharing a location. The vertical spacing belongs to the view and has no effect on travel time or staffing.
+The [district shot](showcase/play/delta/scene.blood) follows a closing drawbridge, traffic diversion and construction. The [10,000 foil couriers](showcase/play/delta/couriers.blood) use the recorded positions on the harbor plan. Fixed flight levels separate couriers sharing a location. The vertical spacing belongs to the view and has no effect on travel time or staffing.
 
 ## Inspect a forest take
 
@@ -732,31 +732,31 @@ Run `./floki rain-audit` for the [After Rain study](../../docs/after-rain.md). T
 
 ## Compare progressive tears
 
-The [C43 loom](showcase_physics_sail.blood) exposes the same 28 pairs of torn vertices as the cloth trial. The [madder pattern](showcase_physics_madder.blood) is woven into seven warp and weft bundles per solver cell. A rest chart fixes the fine canvas relief to the yarns as the sheet recoils. Short [frayed ends](showcase_physics_selvedge.blood) appear only at a measured opening. They add no mass or constraint to the solver.
+The [C43 loom](showcase/physics/press/sail.blood) exposes the same 28 pairs of torn vertices as the cloth trial. The [madder pattern](showcase/physics/press/madder.blood) is woven into seven warp and weft bundles per solver cell. A rest chart fixes the fine canvas relief to the yarns as the sheet recoils. Short [frayed ends](showcase/physics/press/selvedge.blood) appear only at a measured opening. They add no mass or constraint to the solver.
 
-Run `floki torture list C50` to inspect a [progressive seam case](torture_fracture.blood). The eight cases C44 through C51 pair a small-strain membrane with a stronger twin under identical motion. The [observations](torture_fracture_record.blood) distinguish the first broken edge from a fully separated panel. The cuff uses unrolled coordinates.
+Run `floki torture list C50` to inspect a [progressive seam case](torture/fracture/trial.blood). The eight cases C44 through C51 pair a small-strain membrane with a stronger twin under identical motion. The [observations](torture/fracture/record.blood) distinguish the first broken edge from a fully separated panel. The cuff uses unrolled coordinates.
 
 ## Compare a torn seam with an intact sheet
 
-The [C43 CPU trial](torture_tear.blood) pulls the grips of a 20 by 28 sheet apart by 35 mm. Two 1,200-tick solves share a 240 Hz drive. Only the seam strength changes, from 0.8 to 3.6 N/m. The [fracture checks](torture_tear_fracture.blood) compare forces on adjacent triangles and verify shared endpoints, mass, momentum and the rewired mesh. [Sweeps](torture_tear_sweeps.blood) cover both substeps. The [intact trace](torture_tear_controls.blood) has its own digest alongside the clear and crossing controls. Each [FTS1 record](torture_tear_record.blood) carries positions, velocities, mass, triangles, both sets of seam loads, tear events and coupling impulses.
+The [C43 CPU trial](torture/tear/trial.blood) pulls the grips of a 20 by 28 sheet apart by 35 mm. Two 1,200-tick solves share a 240 Hz drive. Only the seam strength changes, from 0.8 to 3.6 N/m. The [fracture checks](torture/tear/fracture.blood) compare forces on adjacent triangles and verify shared endpoints, mass, momentum and the rewired mesh. [Sweeps](torture/tear/sweeps.blood) cover both substeps. The [intact trace](torture/tear/controls.blood) has its own digest alongside the clear and crossing controls. Each [FTS1 record](torture/tear/record.blood) carries positions, velocities, mass, triangles, both sets of seam loads, tear events and coupling impulses.
 
-The [C43 regression](torture_tear_tests.blood) pins the torn sheet at tick 106 and checks which vertices carry the contact load as the seam opens. Nearly parallel edges can have almost identical gaps at opposite ends. The closest point determines how the solver distributes the force, so a change in contact weights can alter the recoil from tick 107 onward. Check both the raw torn trace and the peak strain series when reviewing the reference digest.
+The [C43 regression](torture/tear/trial_tests.blood) pins the torn sheet at tick 106 and checks which vertices carry the contact load as the seam opens. Nearly parallel edges can have almost identical gaps at opposite ends. The closest point determines how the solver distributes the force, so a change in contact weights can alter the recoil from tick 107 onward. Check both the raw torn trace and the peak strain series when reviewing the reference digest.
 
 ## Frame six measured contacts
 
-The [shutter](showcase_physics.blood) samples four odd ticks per 30 Hz frame. Each four-second view follows one simulated event. The [sail](showcase_physics_sail.blood) separates on the inspection bed and the [fender](showcase_physics_fender.blood) recoils under the platen. The [white studio](showcase_physics_studio.blood) shows the lower surface of the moving ram and the fixed anvil in one view. The clear rubber uses the measured tetrahedral boundary. Trapped air follows [the local deformation](showcase_physics_inclusions.blood) as optical detail without adding simulated mass or pressure. The [bow](showcase_physics_ocean.blood) rides a displaced spectral grid. Its [survey cabin](showcase_physics_catamaran.blood), winch and timber deck follow the same rigid transform. The camera holds a level horizon as the hull drops into a [limestone passage](showcase_physics_karst.blood) between [palm islands](showcase_physics_isle.blood). The [twin wakes](showcase_physics_catwake.blood) use velocity relative to each wet buoyancy cell. Surface ridges, foam and their slopes remain outside the one-metre contact bands. These features affect rays through the shallows without changing the wave samples used to compute hull motion. The karst cliffs share normals at the wraparound seam. Layered crowns grow from the ledges and catch coastal haze at their own depth. The [tire](showcase_physics_wheel.blood) takes its load and traction from the front suspension. The final two views follow the [cargo bonds](showcase_physics_cargo.blood) and [water drops](showcase_physics_spray.blood).
+The [shutter](showcase/physics/primitives/timing.blood) samples four odd ticks per 30 Hz frame. Each four-second view follows one simulated event. The [sail](showcase/physics/press/sail.blood) separates on the inspection bed and the [fender](showcase/physics/press/fender.blood) recoils under the platen. The [white studio](showcase/physics/primitives/studio.blood) shows the lower surface of the moving ram and the fixed anvil in one view. The clear rubber uses the measured tetrahedral boundary. Trapped air follows [the local deformation](showcase/physics/press/inclusions.blood) as optical detail without adding simulated mass or pressure. The [bow](showcase/physics/ocean/scene.blood) rides a displaced spectral grid. Its [survey cabin](showcase/physics/ocean/catamaran.blood), winch and timber deck follow the same rigid transform. The camera holds a level horizon as the hull drops into a [limestone passage](showcase/physics/ocean/karst.blood) between [palm islands](showcase/physics/ocean/isle.blood). The [twin wakes](showcase/physics/ocean/catwake.blood) use velocity relative to each wet buoyancy cell. Surface ridges, foam and their slopes remain outside the one-metre contact bands. These features affect rays through the shallows without changing the wave samples used to compute hull motion. The karst cliffs share normals at the wraparound seam. Layered crowns grow from the ledges and catch coastal haze at their own depth. The [tire](showcase/physics/wheel/assembly.blood) takes its load and traction from the front suspension. The final two views follow the [cargo bonds](showcase/physics/quarry/cargo.blood) and [water drops](showcase/physics/quarry/spray.blood).
 
-The [quarry rig](showcase_physics_masonry.blood) carries a [stone mosaic](showcase_physics_marquetry.blood) across the R07 span. Each slider owns its tiles. The camera records the first loss of a bond and the first floor impulse for each free tip, including contacts between exposures. The [chalk plume](showcase_physics_dust.blood) models the visible scatter from these impulses. Its expansion and settling never feed back into the pile. The [stone arcade](showcase_physics_arcade.blood) sits behind the full range of the guideways. The paving stops short of the contact slab. Behind the arcade, the [terraced quarry](showcase_physics_bench.blood) exposes dipped mineral bands and broken stone along each upper lip.
+The [quarry rig](showcase/physics/quarry/masonry.blood) carries a [stone mosaic](showcase/physics/quarry/marquetry.blood) across the R07 span. Each slider owns its tiles. The camera records the first loss of a bond and the first floor impulse for each free tip, including contacts between exposures. The [chalk plume](showcase/physics/quarry/dust.blood) models the visible scatter from these impulses. Its expansion and settling never feed back into the pile. The [stone arcade](showcase/physics/quarry/arcade.blood) sits behind the full range of the guideways. The paving stops short of the contact slab. Behind the arcade, the [terraced quarry](showcase/physics/quarry/bench.blood) exposes dipped mineral bands and broken stone along each upper lip.
 
-The [inlaid borders](showcase_physics_inlay.blood) stop at the edge of their stone. The [bronze ways](showcase_physics_moulding.blood) guide the four centre columns between the carved capitals. Broken keys and landings also launch [small chips](showcase_physics_spalls.blood) outside the span. These follow gravity through one damped rebound as a secondary effect.
+The [inlaid borders](showcase/physics/quarry/inlay.blood) stop at the edge of their stone. The [bronze ways](showcase/physics/quarry/moulding.blood) guide the four centre columns between the carved capitals. Broken keys and landings also launch [small chips](showcase/physics/quarry/spalls.blood) outside the span. These follow gravity through one damped rebound as a secondary effect.
 
 ## Check a two-camera fracture
 
-Run `./floki station-audit` for the [Kestrel orbital station](../../docs/station.md). The [CPU report](station_report.blood) compares a release, a held link and a drag control. It verifies the complete simulation clock, selected rays in both cameras and the full dry stereo track. The JSON contains numeric evidence and digests. The command writes no frames or audio files.
+Run `./floki station-audit` for the [Kestrel orbital station](../../docs/station.md). The [CPU report](station/report.blood) compares a release, a held link and a drag control. It verifies the complete simulation clock, selected rays in both cameras and the full dry stereo track. The JSON contains numeric evidence and digests. The command writes no frames or audio files.
 
 ## Check a fast crossing
 
-The [C35 through C42 trials](torture_impact.blood) drive thin obstacles through a tensioned sheet. [Independent sweeps](torture_impact_sweeps.blood) examine the passage between samples. Preserve the actual last row of each [device batch](torture_impact_device.blood) as the next input. Each batch covers up to 32 ticks.
+The [C35 through C42 trials](torture/impact/trial.blood) drive thin obstacles through a tensioned sheet. [Independent sweeps](torture/impact/sweeps.blood) examine the passage between samples. Preserve the actual last row of each [device batch](torture/impact/device.blood) as the next input. Each batch covers up to 32 ticks.
 
 ## Inspect a scene without a GPU
 
@@ -791,43 +791,43 @@ Run `blood --frozen test pkg/cli/light_plate_tests.blood` to project a small emi
 
 ## Measure a change of contact islands
 
-The [2D island trials](torture_islands.blood) simulate eight worlds for five seconds each at 240 Hz. [Independent checks](torture_islands_metrics.blood) traverse the contact and joint graphs, track feature IDs and check each color batch for conflicting writes. The worlds include two opposing orbits, a closing bridge, a cut link, collective sleep, a wake impulse, a rotating capsule, a 40 m/s projectile and a 32-spoke hub. Compare impact times with continuous relative travel or the root of the swept blade distance. [Replay data](torture_islands_record.blood) binds each tick to the drive, body states, topology and impulses. The [device input](torture_islands_device.blood) contains the drive and the unsolved world.
+The [2D island trials](torture/islands/trial.blood) simulate eight worlds for five seconds each at 240 Hz. [Independent checks](torture/islands/metrics.blood) traverse the contact and joint graphs, track feature IDs and check each color batch for conflicting writes. The worlds include two opposing orbits, a closing bridge, a cut link, collective sleep, a wake impulse, a rotating capsule, a 40 m/s projectile and a 32-spoke hub. Compare impact times with continuous relative travel or the root of the swept blade distance. [Replay data](torture/islands/record.blood) binds each tick to the drive, body states, topology and impulses. The [device input](torture/islands/device.blood) contains the drive and the unsolved world.
 
 ## Reproduce the Helio CPU regression
 
-Run `./floki helio out-helio` with a **new directory**. The [recipe](helio.blood) uses only generated inputs. It does not open a graphics device. A run produces 14 files and a final `manifest.json` with their byte counts and SHA-256 digests. The same JSON goes to standard output. Keep the manifest separate when checking a later run. A partial directory without a manifest is incomplete.
+Run `./floki helio out-helio` with a **new directory**. The [recipe](helio/demo.blood) uses only generated inputs. It does not open a graphics device. A run produces 14 files and a final `manifest.json` with their byte counts and SHA-256 digests. The same JSON goes to standard output. Keep the manifest separate when checking a later run. A partial directory without a manifest is incomplete.
 
 | File | What it records |
 | --- | --- |
-| `dial-{0,120,300}.glb` | [Six vanes and a hub](helio_geometry.blood) in metres, with a pose at each 240 Hz tick shown. Each GLB is a static snapshot. The [CPU rasterizer](helio_scene.blood) reads the exported triangles back before drawing. |
-| `helio.usda` and `helio.vdb` | A relative UsdVol field binding and one procedural fog grid. Keep the pair together. The sky uses an [orthographic density projection](helio_volume.blood). The GLB is a separate asset. |
-| `wide-{0,120,300}.exr` and `portrait-120.exr` | Scene-linear AP1 foreground plates with FLOAT red, HALF green, blue and coverage, plus a UINT object ID. The rasterizer averages four linear samples and keeps the nearest covered sample's ID. Independent projections share one [timed pose](helio_motion.blood) at the cut. |
-| Matching `.png` files | [Composited previews](helio_comp.blood) at 688 by 480 and 270 by 480. The recipe grades the hub by ID, merges the sky, adds glow and checks an interior crop before applying an artistic display curve. |
-| `release.wav` | [Procedural metal Foley](helio_foley.blood) from six release events. The 24-bit stereo file includes propagation delay after the source event at sample 24,000. |
+| `dial-{0,120,300}.glb` | [Six vanes and a hub](helio/geometry.blood) in metres, with a pose at each 240 Hz tick shown. Each GLB is a static snapshot. The [CPU rasterizer](helio/scene.blood) reads the exported triangles back before drawing. |
+| `helio.usda` and `helio.vdb` | A relative UsdVol field binding and one procedural fog grid. Keep the pair together. The sky uses an [orthographic density projection](helio/volume.blood). The GLB is a separate asset. |
+| `wide-{0,120,300}.exr` and `portrait-120.exr` | Scene-linear AP1 foreground plates with FLOAT red, HALF green, blue and coverage, plus a UINT object ID. The rasterizer averages four linear samples and keeps the nearest covered sample's ID. Independent projections share one [timed pose](helio/motion.blood) at the cut. |
+| Matching `.png` files | [Composited previews](helio/comp.blood) at 688 by 480 and 270 by 480. The recipe grades the hub by ID, merges the sky, adds glow and checks an interior crop before applying an artistic display curve. |
+| `release.wav` | [Procedural metal Foley](helio/foley.blood) from six release events. The 24-bit stereo file includes propagation delay after the source event at sample 24,000. |
 
 The specified tensile load reaches its threshold at tick 120 (0.5 seconds). Release adds no impulse. Tangential motion carries the pieces away. The images use faceted lighting and a static density field. They do not measure device performance, simulate gas transport or establish a calibrated viewing transform.
 
-Run `blood --frozen test pkg/cli/helio_tests.blood` for replay, motion, audio timing, both camera gates, malformed data and existing-directory rejection.
+Run `blood --frozen test pkg/cli/helio/demo_tests.blood` for replay, motion, audio timing, both camera gates, malformed data and existing-directory rejection.
 
 ## Operate the harbor gate together
 
-In the [two-player relay](proof_relay.blood), each operator walks to a winch. Both must hold it for the gate to open and the boat to pass. The [transport tests](proof_peers_tests.blood) run a real TCP listener and two clients on the loopback interface. Each client supplies 150 controls and checks the confirmed state at tick 1,200. A [separate simulation](proof_relay_link.blood) delays and reorders packets to test corrections and stale input rejection. Loopback does not measure internet latency.
+In the [two-player relay](proof/relay.blood), each operator walks to a winch. Both must hold it for the gate to open and the boat to pass. The [transport tests](proof/peers_tests.blood) run a real TCP listener and two clients on the loopback interface. Each client supplies 150 controls and checks the confirmed state at tick 1,200. A [separate simulation](proof/relay_link.blood) delays and reorders packets to test corrections and stale input rejection. Loopback does not measure internet latency.
 
 ## Place recorded sound at a contact
 
-The [game edit](showcase_sound_play.blood) reads each action in the seven saved takes. The [physics edit](showcase_sound_physics.blood) places the six impacts at the measured ticks of each shot. Each 240 Hz tick spans 200 stereo pairs at 48 kHz. Keep the four recorded stems with the mixed programme when checking the release frame.
+The [game edit](showcase/sound/play.blood) reads each action in the seven saved takes. The [physics edit](showcase/sound/physics.blood) places the six impacts at the measured ticks of each shot. Each 240 Hz tick spans 200 stereo pairs at 48 kHz. Keep the four recorded stems with the mixed programme when checking the release frame.
 
 ## Edit a scene or serve an agent
 
 Run `./floki session --api focal_mm` to discover fields. Try `./floki session builtin:calibration-studio --name lab --rev 0 --op-id lens --set /parts/0/shots/0/camera/focal_mm=50` for one in-memory edit. Add `--state lab.session` to keep a private journal across invocations. Keep the original world unchanged.
 
-Run `./floki daemon --stdio builtin:calibration-studio --name lab --read-only` for a warm, read-only MCP session. Standard output carries one JSON-RPC reply per request. See [agent sessions](../../docs/agent-session.md) for revisions, Psychoscript, recovery, CPU sampling and the package-private [planner helpers](planner.blood) inside `floki_cli`.
+Run `./floki daemon --stdio builtin:calibration-studio --name lab --read-only` for a warm, read-only MCP session. Standard output carries one JSON-RPC reply per request. See [agent sessions](../../docs/agent-session.md) for revisions, Psychoscript, recovery, CPU sampling and the package-private [planner helpers](planner/core.blood) inside `floki_cli`.
 
 Run `./floki daemon --preview WORLD.json|WORKSPACE_DIR --name lab --port 0 --web-only --read-only` (for example with `builtin:calibration-studio`, an explicit ABI 1 `WORLD.json`, or a Pure Blood workspace containing an evaluated `WORLD.json` or `out/world.json` artifact) for the [loopback inspector](../companion/README.md) and its versioned `/v1/s/{session}/control` and `/v1/s/{session}/events` routes. Unevaluated Pure Blood source directories fail closed with `invalid: workspace.unevaluated` and a `fix` hint rather than substituting a hardcoded calibration room; use `floki film serve` / `--serve` on a built film binary or export an evaluated `out/world.json` first. Its readiness line reports the selected port. Read-only mode blocks all stepping changes, pins, seeks and control requests. Pass `--state FILE` to share a verified journal and viewport references with the [local agent methods](../../docs/agent-session.md#viewport-methods).
 
-For a [live production still on Windows](../companion/README.md#review-a-production-still-on-windows), supply `--enable-hardware d3d12 --build-sha256 HEX` with `--web-only`, a persistent state and a new grant file. Use the reviewed executable from the repository root and reserve the adapter before starting. The [worker](session_cli.blood) shares the offline scene request, graphics submission, readback and verification path, and shares `floki_companion.CompanionClock` with the companion hub so draw issuance, revision acceptance and still publication check device freshness and timestamp retained stills on one monotonic clock. It leaves motion encoding and the native game loop disabled.
+For a [live production still on Windows](../companion/README.md#review-a-production-still-on-windows), supply `--enable-hardware d3d12 --build-sha256 HEX` with `--web-only`, a persistent state and a new grant file. Use the reviewed executable from the repository root and reserve the adapter before starting. The [worker](mcp/cli.blood) shares the offline scene request, graphics submission, readback and verification path, and shares `floki_companion.CompanionClock` with the companion hub so draw issuance, revision acceptance and still publication check device freshness and timestamp retained stills on one monotonic clock. It leaves motion encoding and the native game loop disabled.
 
-The optional TLS profile requires `--tls-chain PEM --tls-key PEM --grant-file NEW_FILE`. Choose a `--grant-role` of `viewer`, `reviewer` or `playtester` and a `--grant-profile` of `ed25519` or `hs256`. The [host adapter](session_cli.blood) opens separately requested `--control-port` and `--media-port` listeners for WebSocket and HTTP/2. All ports are loopback-only. Keep Blood's pre-alpha, unaudited cryptography private and experimental.
+The optional TLS profile requires `--tls-chain PEM --tls-key PEM --grant-file NEW_FILE`. Choose a `--grant-role` of `viewer`, `reviewer` or `playtester` and a `--grant-profile` of `ed25519` or `hs256`. The [host adapter](mcp/cli.blood) opens separately requested `--control-port` and `--media-port` listeners for WebSocket and HTTP/2. All ports are loopback-only. Keep Blood's pre-alpha, unaudited cryptography private and experimental.
 
 The [Live Companion](../companion/README.md#module-layout) package organizes its HTTP framing (`http/framing.blood`), control lease (`control/lease.blood`), session state (`state.blood`), WebSocket control stream (`websocket.blood`), and loopback listener (`server/loopback.blood`) in acyclic domain folders, retiring the `pkg/companion/server.blood` ceiling from [limits.blood](standards/limits.blood).
 
@@ -835,11 +835,11 @@ Use the package-private [two-camera sharding helpers](../../docs/shards.md) insi
 
 ## Stop the ferry winch
 
-At the [ferry winch](proof_warden.blood), duck under the counterweight, strike the brass pin and reach for the key. Stopping the drum lets the pilot offer a crossing. Raise the gate or hold the ferry in shelter. Delay only the strike by 144 ticks and the pin sweeps past the glove. The [interlock](proof_warden_story.blood) rejects the key script, leaving the gate locked and only the shelter choice available. Both routes restore the same mid-dodge save and reproduce every remaining scene and event.
+At the [ferry winch](proof/warden.blood), duck under the counterweight, strike the brass pin and reach for the key. Stopping the drum lets the pilot offer a crossing. Raise the gate or hold the ferry in shelter. Delay only the strike by 144 ticks and the pin sweeps past the glove. The [interlock](proof/warden_story.blood) rejects the key script, leaving the gate locked and only the shelter choice available. Both routes restore the same mid-dodge save and reproduce every remaining scene and event.
 
 ## Check spray, ribbons and decals
 
-[E03 through E08](torture_effects.blood) advance 1,200 ticks at 240 Hz. Four pools launch one droplet per site through a fan jet, stepped reversed depth, a sparse distance field and a turbulent wall. Each record retains position, velocity, age and contact impulses per unit mass. Two overlapping ribbons change draw order and composite color. A moving panel occludes a projected decal. The trace records emitted and retired counts, mass balance and the first measured impact, order change or occlusion.
+[E03 through E08](torture/effects.blood) advance 1,200 ticks at 240 Hz. Four pools launch one droplet per site through a fan jet, stepped reversed depth, a sparse distance field and a turbulent wall. Each record retains position, velocity, age and contact impulses per unit mass. Two overlapping ribbons change draw order and composite color. A moving panel occludes a projected decal. The trace records emitted and retired counts, mass balance and the first measured impact, order change or occlusion.
 
 ## Migrate a mouth pose
 
@@ -945,7 +945,7 @@ Generate each target in a fresh directory. Use a trusted compiler, retain its ve
 
 For the fixed [Vulkan kernel](../gpu/vulkan/README.md), use `floki shader-audit npr vulkan DIRECTORY`. The command reads `spirv.json`, `hlsl.json` (up to 1 MiB each), `floki_npr.spv` and `dxil.txt` (up to 4 MiB each). The JSON result contains `c_assertions`, `ray_query_init` and `ray_query_proceed`. The separate build program runs the compiler and validators. Missing or inconsistent artifacts fail before the CLI emits a result.
 
-The [ray query plan](ray_files.blood) reads the same source for all three targets. Run `floki shader-plan query TARGET` with `spirv`, `dxil` or `msl`, compile the result and run `floki shader-audit query TARGET DIRECTORY`. The latter accepts only the reviewed module for its target. See the [SPIR-V](../../docs/vulkan-query.md#emit-and-verify-offline), [DXIL](../../docs/dxr-query.md#cli-example) and [Metal](../../docs/metal-query.md#emit-and-verify-offline) examples.
+The [ray query plan](ray/files.blood) reads the same source for all three targets. Run `floki shader-plan query TARGET` with `spirv`, `dxil` or `msl`, compile the result and run `floki shader-audit query TARGET DIRECTORY`. The latter accepts only the reviewed module for its target. See the [SPIR-V](../../docs/vulkan-query.md#emit-and-verify-offline), [DXIL](../../docs/dxr-query.md#cli-example) and [Metal](../../docs/metal-query.md#emit-and-verify-offline) examples.
 
 ## Run a Windows compute diagnostic
 
@@ -957,11 +957,11 @@ The [Vulkan compute check](../../docs/vulkan-compute.md) uses the same 72-cell g
 
 ## Measure a guided cargo collapse
 
-[R01 to R08](torture_pile.blood) run for five seconds at 240 Hz. Guides constrain the rotation and depth of the 0.25 m cubes. The [measurements](torture_pile_metrics.blood) cover displacement, peak residual speed, missed supports, per-body impulse imbalance, failed shear limits and event ticks. The hopper uses 256 channels of 16 cubes. R07 changes link topology between existing blocks. R08 uses seeded debris to drive impact shoes. The [guided solver](../rigid/pile_kernels/scene.blood) handles these constraints separately from the six-degree-of-freedom rigid world.
+[R01 to R08](torture/pile/trial.blood) run for five seconds at 240 Hz. Guides constrain the rotation and depth of the 0.25 m cubes. The [measurements](torture/pile/metrics.blood) cover displacement, peak residual speed, missed supports, per-body impulse imbalance, failed shear limits and event ticks. The hopper uses 256 channels of 16 cubes. R07 changes link topology between existing blocks. R08 uses seeded debris to drive impact shoes. The [guided solver](../rigid/pile_kernels/scene.blood) handles these constraints separately from the six-degree-of-freedom rigid world.
 
 ## Inspect a Windows device
 
-The [device command](device_probe.blood) requires Windows x64, a named API, an explicit switch and a zero-based decimal adapter index. Running the command without the switch exits 2 before device discovery. Run each diagnostic in a fresh process. Index zero is an example. Check the identity in each result because Vulkan and DXGI can enumerate devices in different orders.
+The [device command](device/probe.blood) requires Windows x64, a named API, an explicit switch and a zero-based decimal adapter index. Running the command without the switch exits 2 before device discovery. Run each diagnostic in a fresh process. Index zero is an example. Check the identity in each result because Vulkan and DXGI can enumerate devices in different orders.
 
 ```powershell
 .\floki.exe device-probe vulkan --enable-hardware 0
@@ -971,23 +971,23 @@ The [device command](device_probe.blood) requires Windows x64, a named API, an e
 - [Vulkan](../../docs/vulkan-probe.md) requires a discrete Vulkan 1.4 adapter. Success includes queue, heap, allocation and fence observations.
 - [DXGI](../../docs/windows-probe.md) requires an NVIDIA adapter with an eligible encoder driver. Success includes the adapter LUID, the D3D12 raytracing tier and codec counts in two concurrent NVENC sessions.
 
-The [ray query diagnostic](ray_command.blood) accepts `floki device-query vulkan DIRECTORY --enable-hardware INDEX` or `floki device-query dxr DIRECTORY --enable-hardware INDEX`. Use a reviewed shader directory and an explicitly authorized adapter. Each command checks 44 ray results against the CPU reference. Inspect the [Vulkan build modes](../../docs/vulkan-query.md#explicit-device-dispatch) and [DXR limits](../../docs/dxr-query.md#cpu-checks-and-hardware-limits) before use. Exit the process on any error. The commands do not produce images or video.
+The [ray query diagnostic](ray/command.blood) accepts `floki device-query vulkan DIRECTORY --enable-hardware INDEX` or `floki device-query dxr DIRECTORY --enable-hardware INDEX`. Use a reviewed shader directory and an explicitly authorized adapter. Each command checks 44 ray results against the CPU reference. Inspect the [Vulkan build modes](../../docs/vulkan-query.md#explicit-device-dispatch) and [DXR limits](../../docs/dxr-query.md#cpu-checks-and-hardware-limits) before use. Exit the process on any error. The commands do not produce images or video.
 
-The [film device diagnostic](device_probe.blood) runs the pinned ray-query film path on an explicitly authorized adapter: `floki device-film dxr REFLECTION_JSON DXIL --enable-hardware INDEX` or `floki device-film vulkan REFLECTION_JSON SPIRV --enable-hardware INDEX`. Both check the artifact before opening a driver, render the fixed triangle proof in a fresh process and print the receipt or observation as JSON. The [denoise device diagnostic](device_probe.blood) runs the three pinned DXIL denoise stages with `floki device-denoise DXIL_DIR --enable-hardware INDEX`, decodes the readback, compares the color against the CPU reference and prints the maximum absolute difference and bit-exact pixel count. Both commands require explicit hardware consent and a zero-based adapter index, exit 2 with usage for invalid arguments, and exit 1 with diagnostics for missing files or device failures.
+The [film device diagnostic](device/probe.blood) runs the pinned ray-query film path on an explicitly authorized adapter: `floki device-film dxr REFLECTION_JSON DXIL --enable-hardware INDEX` or `floki device-film vulkan REFLECTION_JSON SPIRV --enable-hardware INDEX`. Both check the artifact before opening a driver, render the fixed triangle proof in a fresh process and print the receipt or observation as JSON. The [denoise device diagnostic](device/probe.blood) runs the three pinned DXIL denoise stages with `floki device-denoise DXIL_DIR --enable-hardware INDEX`, decodes the readback, compares the color against the CPU reference and prints the maximum absolute difference and bit-exact pixel count. Both commands require explicit hardware consent and a zero-based adapter index, exit 2 with usage for invalid arguments, and exit 1 with diagnostics for missing files or device failures.
 
-The [CLI manifest](package.blood) declares an empty list of native symbols. Blood 0.0.30 requires the executable entry to supply `std.Unsafe` for driver service calls. The [entry point](cli.blood) supplies it outside the driver services. The device probe, query, film and denoise commands request it. Ordinary scene commands retain their existing requirements. The GPU package owns the named system imports, dispatch tables and handle lifetimes.
+The [CLI manifest](package.blood) declares an empty list of native symbols. Blood 0.0.30 requires the executable entry to supply `std.Unsafe` for driver service calls. The [entry point](dispatch/entrypoint.blood) supplies it outside the driver services. The device probe, query, film and denoise commands request it. Ordinary scene commands retain their existing requirements. The GPU package owns the named system imports, dispatch tables and handle lifetimes.
 
 These Windows diagnostics produce no frames. Check for exit 0 and a matching device before using a JSON result. A failed probe or an unwritable report returns 1 and sends the diagnostic to standard error. The integrated executable still links the existing renderer. Each guide also explains how to check the loader independently.
 
 ## Light a rescue at sea
 
-In [The last signal](showcase_beacon.blood), the camera follows a braided hawser through a storm swell. At tick 2,160 the tug releases its hook and a searchlight finds the second vessel. Both camera heads use the [same recorded motion](showcase_beacon_motion.blood) at 240 Hz. The 26 mm and 32 mm lenses each open to f/4. Each frame averages four shutter samples in linear light. The sea combines the recorded swell with shorter wind waves, bow displacement and [spray](showcase_beacon_spray.blood) from earlier hull motion. One directly sampled spherical light transfers the key to a hooded lamp. The wheelhouse panes use the transmissive interface at an index of 1.515.
+In [The last signal](showcase/beacon/scene.blood), the camera follows a braided hawser through a storm swell. At tick 2,160 the tug releases its hook and a searchlight finds the second vessel. Both camera heads use the [same recorded motion](showcase/beacon/motion.blood) at 240 Hz. The 26 mm and 32 mm lenses each open to f/4. Each frame averages four shutter samples in linear light. The sea combines the recorded swell with shorter wind waves, bow displacement and [spray](showcase/beacon/spray.blood) from earlier hull motion. One directly sampled spherical light transfers the key to a hooded lamp. The wheelhouse panes use the transmissive interface at an index of 1.515.
 
 ## Follow the release from the wheelhouse
 
-The tug coxswain reaches for the hook release and turns to check the cutter. Its pilot shields their eyes when the searchlight arrives. [Both pilots](showcase_beacon_crew.blood) brace against the recorded deck motion, with two-bone arm solves for wheel and lever contact. A wind-driven [cloud bank](showcase_beacon_storm.blood) surrounds the strait. Short wind waves break up reflections, and the [bow crests](showcase_beacon_surf.blood) respond to the motion of each hull relative to the water. A chart light, emergency strip and storm lanterns light the cabins.
+The tug coxswain reaches for the hook release and turns to check the cutter. Its pilot shields their eyes when the searchlight arrives. [Both pilots](showcase/beacon/crew.blood) brace against the recorded deck motion, with two-bone arm solves for wheel and lever contact. A wind-driven [cloud bank](showcase/beacon/storm.blood) surrounds the strait. Short wind waves break up reflections, and the [bow crests](showcase/beacon/surf.blood) respond to the motion of each hull relative to the water. A chart light, emergency strip and storm lanterns light the cabins.
 
-The cinema cut runs under the basalt stacks and [coast light](showcase_beacon_headland.blood). The playable cut crosses an ironworks under a [suspended ore road](showcase_beacon_viaduct.blood). A silver print records the toothed skyline, arc lamps and [raked funnels](showcase_beacon_foundry.blood). Both use the same measured tow positions and hook event. [Material coordinates](showcase_beacon_fitting.blood) follow each hull, socket and line strand through the swell.
+The cinema cut runs under the basalt stacks and [coast light](showcase/beacon/headland.blood). The playable cut crosses an ironworks under a [suspended ore road](showcase/beacon/viaduct.blood). A silver print records the toothed skyline, arc lamps and [raked funnels](showcase/beacon/foundry.blood). Both use the same measured tow positions and hook event. [Material coordinates](showcase/beacon/fitting.blood) follow each hull, socket and line strand through the swell.
 
 ## Check sunlight through a flat interface
 
@@ -1001,33 +1001,33 @@ floki sun-check . --enable-hardware 0
 
 With a dark sky and the light sources off, an emissive ceiling illuminates a grey receiver. Its red, green and blue values must be 0.5, 0.25 and 0.125. A black sheet must remove that response. The `mesh_radiance` field reports the largest error across both controls.
 
-The [check](solar_check.blood) compares all 64 linear pixels in each control. Light travels through ten centimetres of tinted liquid at normal incidence. The expected red, green and blue ratios are 0.24, 0.48 and 0.96. A focused footprint triples the ratios. An opaque blocker above the water must still cast a shadow. Changing solar gain must leave illumination from the local source unchanged.
+The [check](solar/check.blood) compares all 64 linear pixels in each control. Light travels through ten centimetres of tinted liquid at normal incidence. The expected red, green and blue ratios are 0.24, 0.48 and 0.96. A focused footprint triples the ratios. An opaque blocker above the water must still cast a shadow. Changing solar gain must leave illumination from the local source unchanged.
 
 The report gives the largest absolute ratio error per control. Each must be at most 0.00002. The test rejects a dark reference and a change of adapter. It checks visibility and optical loss separately from the solver that produces the footprint.
 
-For `interface_rgb`, a [glass plane between two emitters](interface_check.blood) reflects red and transmits green. The return near normal incidence should be all green for matched media and four percent red for an index of 1.5. From below the plane, total internal reflection should show the green floor. Both emitters supply the same blue radiance. Check that the maximum channel error stays within 0.00002.
+For `interface_rgb`, a [glass plane between two emitters](solar/interface.blood) reflects red and transmits green. The return near normal incidence should be all green for matched media and four percent red for an index of 1.5. From below the plane, total internal reflection should show the green floor. Both emitters supply the same blue radiance. Check that the maximum channel error stays within 0.00002.
 
-For `conductor_gloss`, the same [control module](interface_check.blood) places a unit-reflectance rough conductor (`roughness = 0.295`) under a uniform white emitting ceiling, both directly visible and behind a matched crystal plane. Directly visible, the eight stratified Sobol glossy branches and the diffuse patina complement must return unit radiance; behind the crystal, where the hemisphere probe stops at the liquid boundary, the eight reflected branches alone must return `1 - 0.75 * roughness^2`, both within 0.00002.
+For `conductor_gloss`, the same [control module](solar/interface.blood) places a unit-reflectance rough conductor (`roughness = 0.295`) under a uniform white emitting ceiling, both directly visible and behind a matched crystal plane. Directly visible, the eight stratified Sobol glossy branches and the diffuse patina complement must return unit radiance; behind the crystal, where the hemisphere probe stops at the liquid boundary, the eight reflected branches alone must return `1 - 0.75 * roughness^2`, both within 0.00002.
 
-The [whitewater control](whitewater_check.blood) holds foam coverage at one, moves the air cells by 7 mm along X and 3 mm back along Z, and repeats the first exposure. The report gives the minimum and maximum green response, the mean absolute change under drift and the largest green replay error. The green response must span more than 0.01 and drift by more than 0.001 on average. All channels must replay exactly.
+The [whitewater control](solar/whitewater.blood) holds foam coverage at one, moves the air cells by 7 mm along X and 3 mm back along Z, and repeats the first exposure. The report gives the minimum and maximum green response, the mean absolute change under drift and the largest green replay error. The green response must span more than 0.01 and drift by more than 0.001 on average. All channels must replay exactly.
 
-For `mineral_reflection`, the [camera control](solar_check.blood) places black stone under a uniform emitting ceiling. A dry patch should return black. Covering the surface with water should reflect the normal-incidence fraction for an index of 1.333. The middle sample uses 512 of 1,023 levels. The report records the maximum absolute channel error across all three exposures, with the same limit.
+For `mineral_reflection`, the [camera control](solar/check.blood) places black stone under a uniform emitting ceiling. A dry patch should return black. Covering the surface with water should reflect the normal-incidence fraction for an index of 1.333. The middle sample uses 512 of 1,023 levels. The report records the maximum absolute channel error across all three exposures, with the same limit.
 
 The `finishes` section compares the mean linear response of dry enamel against contact water, wet weather, scorch, ink and soil. Two more controls isolate the softening of a shared edge and cavity grime. The latter changes only the dust parameter on the same occluded geometry. Resetting the contacts and the weather must reproduce the dry result exactly.
 
 ## Take off and meet the patrol boat
 
-The [trainer](proof_convoy.blood) accelerates on four wheels. Its gear transfers road impulses into the aircraft. Pull up at tick 221 and ease at tick 372. Hold the starboard aileron for 132 ticks at tick 504 or delay the turn until tick 792. At the first abeam crossing, the aircraft must be airborne and unstalled, at least 6 m high, within 4 m horizontally and within 12.5 m of the vessel. Seed 4197 reaches the corridor at tick 1,165. The late turn misses it.
+The [trainer](proof/convoy.blood) accelerates on four wheels. Its gear transfers road impulses into the aircraft. Pull up at tick 221 and ease at tick 372. Hold the starboard aileron for 132 ticks at tick 504 or delay the turn until tick 792. At the first abeam crossing, the aircraft must be airborne and unstalled, at least 6 m high, within 4 m horizontally and within 12.5 m of the vessel. Seed 4197 reaches the corridor at tick 1,165. The late turn misses it.
 
-Each [scene](proof_convoy_scene.blood) records the flight controls, wheel loads, camera and the displaced sea under the moving hull and propeller. Restore the ground roll, climb and approach from ticks 160, 480 and 960 to check each remaining input sequence against the full take.
+Each [scene](proof/convoy_scene.blood) records the flight controls, wheel loads, camera and the displaced sea under the moving hull and propeller. Restore the ground roll, climb and approach from ticks 160, 480 and 960 to check each remaining input sequence against the full take.
 
 ## Follow a tow release with two cameras
 
-[The last signal](proof_beacon.blood) follows two vessels and a six-element tow line for 18 seconds at 30 fps. A checkpoint at tick 1,920 precedes the choice to release the hook or hold the tow. A release at tick 2,160 powers the beacon and cuts from 26 mm to 32 mm at frame 270, stereo pair 432,000. The [timing tests](proof_beacon_tests.blood) reject a cut one frame late and a cue shifted by one stereo pair. The take records lens and cue positions for rendering and audio playback.
+[The last signal](proof/beacon.blood) follows two vessels and a six-element tow line for 18 seconds at 30 fps. A checkpoint at tick 1,920 precedes the choice to release the hook or hold the tow. A release at tick 2,160 powers the beacon and cuts from 26 mm to 32 mm at frame 270, stereo pair 432,000. The [timing tests](proof/beacon_tests.blood) reject a cut one frame late and a cue shifted by one stereo pair. The take records lens and cue positions for rendering and audio playback.
 
 ## Check contact after the release
 
-The [hawser solver](proof_beacon_contact.blood) sweeps the tension spans, fitted braid and free eye against both moving vessels at 240 Hz. Contact transfers linear and angular impulse. The [clearance tests](proof_beacon_contact_tests.blood) cover each tick and all four shutter samples of every frame on the release and hold routes.
+The [hawser solver](proof/beacon_contact.blood) sweeps the tension spans, fitted braid and free eye against both moving vessels at 240 Hz. Contact transfers linear and angular impulse. The [clearance tests](proof/beacon_contact_tests.blood) cover each tick and all four shutter samples of every frame on the release and hold routes.
 
 ## Reproduce a five-second film study
 
@@ -1049,19 +1049,19 @@ floki study NAME sequence SHADER_DIR FRAMES RECORDINGS PINS --pins-sha256 SHA256
 floki study NAME export SHADER_DIR FRAMES RECORDINGS PINS --pins-sha256 SHA256 OUT_DIR --manifest-sha256 SHA256 --enable-hardware INDEX
 ```
 
-Use `plan` alone for the recording manifest. Add a width and sample count for the [shutter schedule](study_schedule.blood). Each entry in `strata` gives the number of scene evaluations for that display frame. The total camera ray count stays fixed when the schedule assigns more times to a moving droplet.
+Use `plan` alone for the recording manifest. Add a width and sample count for the [shutter schedule](study/schedule.blood). Each entry in `strata` gives the number of scene evaluations for that display frame. The total camera ray count stays fixed when the schedule assigns more times to a moving droplet.
 
-Use [`study shaders`](study_display.blood) without a path to get the four display compiler recipes. Pass a directory to check their files offline. [`print-check`](study_print_check.blood) runs two light patterns and one replay through the selected GPU. A missing or mismatched module stops the study before exposure.
+Use [`study shaders`](study/display.blood) without a path to get the four display compiler recipes. Pass a directory to check their files offline. [`print-check`](study/print_check.blood) runs two light patterns and one replay through the selected GPU. A missing or mismatched module stops the study before exposure.
 
 The [capture loop](film_capture.blood) uses one DXR pipeline for all the exposure times in a frame. It checks each incoming sample interval against the schedule, accumulates the returned colour and moments in order, and records the lens and simulation time for that interval. A failed exposure stops the frame before the application creates the output directory.
 
 Only Patina accepts `--catalog`. Give the frame and mix separate new directories. Compare pixel digests with identical adapter, shader, shutter and material settings.
 
-The [frame verifier](study_verify.blood) checks the camera and four display programs against the supplied optics directory. It requires a complete, opaque RGBA8 image and a nonzero adapter identity. It derives the stereo interval from the display clock, including when Patina slows its simulation.
+The [frame verifier](study/verify.blood) checks the camera and four display programs against the supplied optics directory. It requires a complete, opaque RGBA8 image and a nonzero adapter identity. It derives the stereo interval from the display clock, including when Patina slows its simulation.
 
-Use [`sequence`](study_sequence.blood) for the [complete take](../../docs/film-studies.md#verify-the-complete-take). It verifies all 150 pictures in order and mixes the recorded takes again. Supply the pin file and its trusted SHA-256 separately. The command writes one JSON record to standard output, opens no device and creates no files.
+Use [`sequence`](study/sequence.blood) for the [complete take](../../docs/film-studies.md#verify-the-complete-take). It verifies all 150 pictures in order and mixes the recorded takes again. Supply the pin file and its trusted SHA-256 separately. The command writes one JSON record to standard output, opens no device and creates no files.
 
-Use [`export`](study_export.blood) on Windows x64 after approving the offline manifest. It re-verifies the pinned sequence, encodes the converted BT.709 images to H.264 and HEVC on the matching NVIDIA adapter via [`study_encode`](study_encode.blood), muxes both elementary streams with the exact unquantized 48 kHz CC0 stereo PCM master, and writes `h264.mov`, `hevc.mov`, and `receipt.json` atomically through [`study_delivery`](study_delivery.blood).
+Use [`export`](study/export.blood) on Windows x64 after approving the offline manifest. It re-verifies the pinned sequence, encodes the converted BT.709 images to H.264 and HEVC on the matching NVIDIA adapter via [`study_encode`](study/encode.blood), muxes both elementary streams with the exact unquantized 48 kHz CC0 stereo PCM master, and writes `h264.mov`, `hevc.mov`, and `receipt.json` atomically through [`study_delivery`](study/delivery.blood).
 
 ## Expose Rainlight on Windows
 
@@ -1076,7 +1076,7 @@ floki rainlight sound RECORDINGS NEW_DIRECTORY
 
 The render receipt includes the measured `sample` and PNG `write` span plus each exposure's `sampling` record. The application clock includes simulation, device work, readback, resolve and print. It excludes process startup and PNG storage.
 
-Use the [offline ABBA reader](abba.blood) with [independent Rainlight references and collected logs](../../docs/benchmark.md#rainlight-frame-comparison). The reader opens no device. An unreviewed trace prints a quarantined JSON report and exits 1. Keep the approved plan, trace pin, review and review file hash outside the run directory.
+Use the [offline ABBA reader](dispatch/abba.blood) with [independent Rainlight references and collected logs](../../docs/benchmark.md#rainlight-frame-comparison). The reader opens no device. An unreviewed trace prints a quarantined JSON report and exits 1. Keep the approved plan, trace pin, review and review file hash outside the run directory.
 
 ```text
 floki abba plan APPROVAL.json IMAGES
@@ -1086,21 +1086,21 @@ floki abba review PLAN.json LEGS REVIEW.json EVIDENCE.bin --plan-sha256 SHA256 -
 
 ## Photograph a replay
 
-The [trainer](showcase_play_convoy_trainer.blood) banks over a glacial reservoir under a moving cloud layer. The [cirque](showcase_play_alpine.blood) and [wooded shore](showcase_play_foothill.blood) share the world coordinates of the runway and the hull. The camera rises as the tracks converge. Its [blown hood](showcase_play_convoy_hood.blood) has separate air and glass interfaces. Two rows of [painted chevrons](showcase_play_convoy_service.blood) follow the curved wing skin ahead of the working ailerons.
+The [trainer](showcase/play/convoy/trainer.blood) banks over a glacial reservoir under a moving cloud layer. The [cirque](showcase/play/core/alpine.blood) and [wooded shore](showcase/play/core/foothill.blood) share the world coordinates of the runway and the hull. The camera rises as the tracks converge. Its [blown hood](showcase/play/convoy/hood.blood) has separate air and glass interfaces. Two rows of [painted chevrons](showcase/play/convoy/service.blood) follow the curved wing skin ahead of the working ailerons.
 
-The [delta](showcase_play_delta.blood) keeps east to the right as the focus moves from the muster, across the channel and into the yard. The copper and blue bows identify the two fleets. Twelve [net lofts](showcase_play_delta_loft.blood) stand along the dry margins of the recorded routes. The [broken shore](showcase_play_shore.blood) extends below the tide.
+The [delta](showcase/play/delta/scene.blood) keeps east to the right as the focus moves from the muster, across the channel and into the yard. The copper and blue bows identify the two fleets. Twelve [net lofts](showcase/play/delta/loft.blood) stand along the dry margins of the recorded routes. The [broken shore](showcase/play/core/shore.blood) extends below the tide.
 
-The [aqueduct](showcase_play_arcade.blood) places the player between a near fern bank and three ridges of firs. The camera tracks the recorded vault. [Lanterns](showcase_play_lantern.blood) swing from the ironwork and light the walking plane through [drifting mist](showcase_play_valley.blood).
+The [aqueduct](showcase/play/vault/arcade.blood) places the player between a near fern bank and three ridges of firs. The camera tracks the recorded vault. [Lanterns](showcase/play/vault/lantern.blood) swing from the ironwork and light the walking plane through [drifting mist](showcase/play/vault/valley.blood).
 
-The [spring ferry](showcase_play_court.blood) uses the recorded deck, water and lifting gate in an inked sandstone basin. The [courier’s mantle](showcase_play_mantle.blood) follows the spine through the dodge. The [gauntlet](showcase_play_mask.blood) places the tip of its striking plate on the collision sphere. The [brake pin and semaphore](showcase_play_winch.blood) follow the successful or missed contact through the same interval.
+The [spring ferry](showcase/play/warden/court.blood) uses the recorded deck, water and lifting gate in an inked sandstone basin. The [courier’s mantle](showcase/play/warden/mantle.blood) follows the spine through the dodge. The [gauntlet](showcase/play/warden/mask.blood) places the tip of its striking plate on the collision sphere. The [brake pin and semaphore](showcase/play/warden/winch.blood) follow the successful or missed contact through the same interval.
 
-The first-person take supplies the eye, aim, latch, pursuer and flood height for a [motel at night](showcase_play_house.blood). The [flashlight](showcase_play_watch.blood) follows the sight line. A [curved CRT](showcase_play_motel_tv.blood) loses sync above the register. The amber pilot and brass lever follow the release, and the glazed sash rises to the height of the moving collision plane. The camera looks through the blinds and the next room to the [flooded street](showcase_play_motel_street.blood).
+The first-person take supplies the eye, aim, latch, pursuer and flood height for a [motel at night](showcase/play/harbor/house.blood). The [flashlight](showcase/play/harbor/watch.blood) follows the sight line. A [curved CRT](showcase/play/harbor/motel_tv.blood) loses sync above the register. The amber pilot and brass lever follow the release, and the glazed sash rises to the height of the moving collision plane. The camera looks through the blinds and the next room to the [flooded street](showcase/play/harbor/motel_street.blood).
 
-The [edit](showcase_story.blood) selects a lighting model and print response for each cut. The game reel moves through tape, ink, gouache, winter, daylight, engraving and a silver print. Both co-op views use the same print with separate exposure and development buffers. The physical experiments use individual responses for textile, press, water, tire, impact and spray. The continuous cinema reel uses natural lighting and emulsion. The [frame verifier](showcase_review.blood) derives the expected stock from the edit and checks the development record before replaying the shutter.
+The [edit](showcase/story.blood) selects a lighting model and print response for each cut. The game reel moves through tape, ink, gouache, winter, daylight, engraving and a silver print. Both co-op views use the same print with separate exposure and development buffers. The physical experiments use individual responses for textile, press, water, tire, impact and spray. The continuous cinema reel uses natural lighting and emulsion. The [frame verifier](showcase/review.blood) derives the expected stock from the edit and checks the development record before replaying the shutter.
 
-The [scene digest](showcase_scene.blood) covers the lighting model, lens, lamps, cloud layer, mesh, material coordinates, finishes and medium at each shutter sample. Keep the original plan pin when changing the lighting. Generate new pictures and receipts for the revised scene.
+The [scene digest](showcase/scene.blood) covers the lighting model, lens, lamps, cloud layer, mesh, material coordinates, finishes and medium at each shutter sample. Keep the original plan pin when changing the lighting. Generate new pictures and receipts for the revised scene.
 
-The [showcase command](showcase_command.blood) takes one of three edits. The input and the SHA-256 printed for it belong together.
+The [showcase command](showcase/command.blood) takes one of three edits. The input and the SHA-256 printed for it belong together.
 
 | Edit | Input | Plan |
 | --- | --- | --- |
@@ -1108,11 +1108,11 @@ The [showcase command](showcase_command.blood) takes one of three edits. The inp
 | `physics` | A new file containing six measured histories | `floki showcase physics plan loads.json` |
 | `play` | The parent of seven proof directories named by genre | `floki showcase play plan routes` |
 
-For `play`, record all seven genres with the same seed. The [edit reader](showcase_story.blood) replays both routes for each genre. It photographs 150 frames per chapter, including the two co-op views at the same instant and frames 195 through 344 of the rescue. Develop each player's half separately before joining the two 1,920 × 2,160 pictures row by row.
+For `play`, record all seven genres with the same seed. The [edit reader](showcase/story.blood) replays both routes for each genre. It photographs 150 frames per chapter, including the two co-op views at the same instant and frames 195 through 344 of the rescue. Develop each player's half separately before joining the two 1,920 × 2,160 pictures row by row.
 
-The [physical camera](showcase_solver.blood) advances the solver at 240 Hz and checks every state against the [measured contacts](showcase_contacts.blood). The [scene adapters](showcase_adapters.blood) read the fender, swell, tire, cargo and spray from these trials. The first four chapters expose the odd ticks of each eight-tick frame. For the falling stone and spray a [high-speed shutter](showcase_physics_flash.blood) opens for 1/3840 s at the middle tick. Its four samples interpolate between adjacent verified positions. A release, landing, emission or retirement takes effect on its measured tick. Particle interpolation preserves slot identity across changes to the live count.
+The [physical camera](showcase/physics/solver.blood) advances the solver at 240 Hz and checks every state against the [measured contacts](showcase/physics/contacts.blood). The [scene adapters](showcase/physics/adapters.blood) read the fender, swell, tire, cargo and spray from these trials. The first four chapters expose the odd ticks of each eight-tick frame. For the falling stone and spray a [high-speed shutter](showcase/physics/quarry/flash.blood) opens for 1/3840 s at the middle tick. Its four samples interpolate between adjacent verified positions. A release, landing, emission or retirement takes effect on its measured tick. Particle interpolation preserves slot identity across changes to the live count.
 
-The [spray camera](showcase_physics_spray.blood) retreats inside the E03 jet. Every active slot becomes a water sphere with a five millimetre radius. The [catch bench](showcase_physics_spray_bed.blood) uses the solver’s collision plane. Aperture, focus and the true size of those spheres control passage between the two middle columns. Side diffusers and curved tubes in the [optical bay](showcase_physics_lab.blood) register in the reflected and refracted paths. Only moving droplets seed the unresolved mist. The camera accelerates as the jets reach their final rows, then shifts focus to the beads that settle on the plate. A [full trajectory check](showcase_physics_fan_tests.blood) measures pupil clearance, projected radius and blur at every exposure.
+The [spray camera](showcase/physics/quarry/spray.blood) retreats inside the E03 jet. Every active slot becomes a water sphere with a five millimetre radius. The [catch bench](showcase/physics/quarry/spray_bed.blood) uses the solver’s collision plane. Aperture, focus and the true size of those spheres control passage between the two middle columns. Side diffusers and curved tubes in the [optical bay](showcase/physics/quarry/lab.blood) register in the reflected and refracted paths. Only moving droplets seed the unresolved mist. The camera accelerates as the jets reach their final rows, then shifts focus to the beads that settle on the plate. A [full trajectory check](showcase/physics/quarry/fan_tests.blood) measures pupil clearance, projected radius and blur at every exposure.
 
 ### Capture a physics preview
 
@@ -1135,7 +1135,7 @@ Use the digest printed by `plan` and the receipt digest from the first output ro
 | 480 | R07. A loaded span loses its bonds. |
 | 600 | E03. Jets scatter against the catch plate. |
 
-The [sliding press](showcase_tile_press.blood) uses the S01 mesh topology with a narrower specimen and a free base in the horizontal plane. The reduced incompressible elastic model couples axial compression to lateral expansion. The platen closes from a clear gap to 50 mm, holds and retracts. The specimen rings down under its own restoring force. Its receipt hashes the new stroke history. The original bonded S01 trial and its audit remain independent. The brake shoe and hot chips visualize slip without applying a second force to the wheel.
+The [sliding press](showcase/physics/press/tile.blood) uses the S01 mesh topology with a narrower specimen and a free base in the horizontal plane. The reduced incompressible elastic model couples axial compression to lateral expansion. The platen closes from a clear gap to 50 mm, holds and retracts. The specimen rings down under its own restoring force. Its receipt hashes the new stroke history. The original bonded S01 trial and its audit remain independent. The brake shoe and hot chips visualize slip without applying a second force to the wheel.
 
 ### Capture a rescue frame
 
@@ -1147,16 +1147,16 @@ floki showcase cinema capture take --plan-sha256 PLAN optics frames 270 1 32 --e
 floki showcase cinema check take --plan-sha256 PLAN optics frames 270 --receipt-sha256 RECEIPT
 ```
 
-After the frame directory, [capture](showcase_capture.blood) expects the first frame, count and samples per pixel (16 or 32). Use disjoint ranges to resume. Each shutter phase submits four bands of 540 rows. Frame numbers, sample indices and lens coordinates stay global. Store the printed frame records outside `frames`. Every numbered directory must contain exactly `receipt.json` and `frame.rgba`. The [shutter check](showcase_review.blood) rebuilds the scene for each time, verifies the [scene digest](showcase_scene.blood), shader identities and transfer counts, and reads every opaque pixel.
+After the frame directory, [capture](showcase/capture.blood) expects the first frame, count and samples per pixel (16 or 32). Use disjoint ranges to resume. Each shutter phase submits four bands of 540 rows. Frame numbers, sample indices and lens coordinates stay global. Store the printed frame records outside `frames`. Every numbered directory must contain exactly `receipt.json` and `frame.rgba`. The [shutter check](showcase/review.blood) rebuilds the scene for each time, verifies the [scene digest](showcase/scene.blood), shader identities and transfer counts, and reads every opaque pixel.
 
-With the complete sequence, [conform](showcase_master.blood) checks the picture, edit and exact stereo mix and prints the digest of a new manifest. [Export](showcase_export.blood) checks the inputs again before encoding on the same adapter. Preserve `master/h264.mov` with its stereo PCM and receipt.
+With the complete sequence, [conform](showcase/master.blood) checks the picture, edit and exact stereo mix and prints the digest of a new manifest. [Export](showcase/export.blood) checks the inputs again before encoding on the same adapter. Preserve `master/h264.mov` with its stereo PCM and receipt.
 
 ```sh
 floki showcase cinema conform take --plan-sha256 PLAN optics frames sound --sound-sha256 SOUND manifest.json
 floki showcase cinema export manifest.json --manifest-sha256 MANIFEST frames sound master --enable-hardware 0
 ```
 
-To publish a continuous [excerpt](showcase_excerpt.blood), capture only its original frame numbers in a fresh directory at 32 samples per pixel. Pass the same `--excerpt FIRST COUNT` on both commands. Use at least 20 frames and a multiple of ten to fit the loudness meter and closed encoder groups. Omitting the selector requires the entire film.
+To publish a continuous [excerpt](showcase/delivery/excerpt.blood), capture only its original frame numbers in a fresh directory at 32 samples per pixel. Pass the same `--excerpt FIRST COUNT` on both commands. Use at least 20 frames and a multiple of ten to fit the loudness meter and closed encoder groups. Omitting the selector requires the entire film.
 
 For example, frames 230 through 309 include the release at frame 270. Conform checks the original simulation ticks, all four exposures and the full recording manifest. It selects stereo pairs 368,000 through 495,999, applies a 10 ms taper at each end and measures the excerpt at -14 LUFS. The movie starts at zero while the manifest keeps the original frame and sample numbers.
 
@@ -1167,17 +1167,17 @@ floki showcase cinema export excerpt.json --manifest-sha256 MANIFEST frames soun
 
 ## Photograph one continuous loop
 
-Each [cycle](showcase_loop.blood) lasts 80 frames at 30 fps. Four shutter samples per picture follow a 240 Hz clock. Frame 79 leads straight into the next period. The last exposure precedes the first by the same interval as every other pair.
+Each [cycle](showcase/loop_program.blood) lasts 80 frames at 30 fps. Four shutter samples per picture follow a 240 Hz clock. Frame 79 leads straight into the next period. The last exposure precedes the first by the same interval as every other pair.
 
 The shutter opens around the middle of each frame. It spans 5.625 degrees for fine ink outlines, 22.5 degrees for the press and 45 degrees for the night rescue. The ram and the rubber interpolate between the same two solver states. The tow uses velocities from the surrounding 240 Hz knots.
 
 | Film | Input | Motion |
 | --- | --- | --- |
-| `harbor-loop` | `action-rpg` proof directory | The [courier](showcase_loop_harbor.blood) ducks on both passes of a suspended block. The drum makes one turn while the pennants and water follow the wind. |
-| `press-loop` | `loads.json` from `showcase physics plan` | The [press](showcase_loop_press.blood) settles the S01 specimen through three strokes. The fourth stroke must return every vertex to the same position and velocity within 1 nm and 10 nm/s. |
-| `signal-loop` | `cinema` proof directory | The [moored boats](showcase_loop_tow.blood) pull on six segments of rope. The [searchlight](showcase_loop_signal.blood) sweeps through a full turn while spray travels across the join. The plan binds the orbit and lens to the tow at each tick. |
+| `harbor-loop` | `action-rpg` proof directory | The [courier](showcase/loop/harbor.blood) ducks on both passes of a suspended block. The drum makes one turn while the pennants and water follow the wind. |
+| `press-loop` | `loads.json` from `showcase physics plan` | The [press](showcase/loop/press.blood) settles the S01 specimen through three strokes. The fourth stroke must return every vertex to the same position and velocity within 1 nm and 10 nm/s. |
+| `signal-loop` | `cinema` proof directory | The [moored boats](showcase/loop/tow.blood) pull on six segments of rope. The [searchlight](showcase/loop/signal.blood) sweeps through a full turn while spray travels across the join. The plan binds the orbit and lens to the tow at each tick. |
 
-Choose a film and use its input for both `plan` and `sound`. The plan binds the source and all 640 states. Use the printed digest for `PLAN` below. The [sound edit](showcase_loop_sound.blood) overlaps the ends of the recorded ambience for half a second and limits the mix with a full period of history and lookahead. Each master holds 128,000 stereo pairs at 48 kHz.
+Choose a film and use its input for both `plan` and `sound`. The plan binds the source and all 640 states. Use the printed digest for `PLAN` below. The [sound edit](showcase/sound/loops.blood) overlaps the ends of the recorded ambience for half a second and limits the mix with a full period of history and lookahead. Each master holds 128,000 stereo pairs at 48 kHz.
 
 ```sh
 floki showcase harbor-loop plan action-rpg
@@ -1191,28 +1191,28 @@ Use the shader directory and empty frame directory described above. Substitute t
 
 ## Mix the recorded harbor cues
 
-The [sound mixer](showcase_sound.blood) places machinery, water, Foley and an [acoustic percussion score](showcase_sound_score.blood) on the same 48 kHz stereo clock. The score uses 31 attacks cut from recorded objects at their original speed and pitch. It falls silent around the hook and relay at frame 270, stereo pair 432,000. The [edit list](showcase_sound_edits.blood) uses the source offsets and takes in the [recording credits](../../docs/showcase/CREDITS.md). Keep the interleaved little-endian float32 master `mix.f32` for the movie and the 24-bit WAV stems and receipt for review. Check the level and listen to the finished video after encoding.
+The [sound mixer](showcase/sound/mix.blood) places machinery, water, Foley and an [acoustic percussion score](showcase/sound/score.blood) on the same 48 kHz stereo clock. The score uses 31 attacks cut from recorded objects at their original speed and pitch. It falls silent around the hook and relay at frame 270, stereo pair 432,000. The [edit list](showcase/sound/edits.blood) uses the source offsets and takes in the [recording credits](../../docs/showcase/CREDITS.md). Keep the interleaved little-endian float32 master `mix.f32` for the movie and the 24-bit WAV stems and receipt for review. Check the level and listen to the finished video after encoding.
 
 ## Encode a Windows test pair
 
-Run `.\floki.exe device-encode nvenc pair --enable-hardware 0` in a fresh process with a reserved NVIDIA adapter. Choose the DXGI index explicitly and a new output directory under an existing, trusted parent. A sibling lock coordinates simultaneous writers. The [diagnostic](device_encode.blood) writes two MOVs with different orientations, codecs, frame counters and stereo markers. It prints one JSON receipt after checking both stored movies. Compare the adapter LUID with the probe and follow the [independent decode checks](../../docs/nvenc.md#check-a-movie-pair).
+Run `.\floki.exe device-encode nvenc pair --enable-hardware 0` in a fresh process with a reserved NVIDIA adapter. Choose the DXGI index explicitly and a new output directory under an existing, trusted parent. A sibling lock coordinates simultaneous writers. The [diagnostic](device/encode.blood) writes two MOVs with different orientations, codecs, frame counters and stereo markers. It prints one JSON receipt after checking both stored movies. Compare the adapter LUID with the probe and follow the [independent decode checks](../../docs/nvenc.md#check-a-movie-pair).
 
 Invalid arguments return 2 before device selection. A hardware, write or verification failure returns 1. Treat any partial directory as diagnostic data. Keep it separate from a fresh retry. Exit 0 still requires independent decoding before judging the result.
 
 ## Assemble a 4K showcase master
 
-The [delivery path](showcase_delivery.blood) checks the [ordered frame list](showcase_delivery_input.blood), the adapter identity and the stereo PCM digest before encoding. The 18, 24 and 35 second cuts use 540, 720 and 1,050 frames at 3,840 × 2,160. Each frame accounts for 1,600 stereo pairs at 48 kHz. The [encoder](showcase_delivery_encode.blood) processes groups of ten frames and checks the H.264 packet order across groups. The [movie writer](showcase_delivery_movie.blood) rereads the QuickTime master and verifies the PCM bytes. Decode the distribution copy separately to check picture and sound together.
+The [delivery path](showcase/delivery/deliver.blood) checks the [ordered frame list](showcase/delivery/input.blood), the adapter identity and the stereo PCM digest before encoding. The 18, 24 and 35 second cuts use 540, 720 and 1,050 frames at 3,840 × 2,160. Each frame accounts for 1,600 stereo pairs at 48 kHz. The [encoder](showcase/delivery/encode.blood) processes groups of ten frames and checks the H.264 packet order across groups. The [movie writer](showcase/delivery/movie.blood) rereads the QuickTime master and verifies the PCM bytes. Decode the distribution copy separately to check picture and sound together.
 
 ## Follow a dam break and rising plume
 
-[E01 and E02](torture_continuum.blood) advance for 1,200 ticks at 240 Hz. E01 releases a 384 kg column under gravity and records the first crossing of 1.2 m. E02 heats the lower boundary of a gas volume and tracks the first hot soot at 0.4 m. The [transport checks](torture_continuum_metrics.blood) account for particle mass and grid transfers separately from fuel, smoke and venting. Keep the [resident state](../continuum/effects/kernels.blood) at each step for exact comparisons.
+[E01 and E02](torture/continuum/trial.blood) advance for 1,200 ticks at 240 Hz. E01 releases a 384 kg column under gravity and records the first crossing of 1.2 m. E02 heats the lower boundary of a gas volume and tracks the first hot soot at 0.4 m. The [transport checks](torture/continuum/metrics.blood) account for particle mass and grid transfers separately from fuel, smoke and venting. Keep the [resident state](../continuum/effects/kernels.blood) at each step for exact comparisons.
 
 ## Inspect an Apple device
 
 On an authorized arm64 Mac, run each check in a dedicated process on its main thread.
 
 1. `floki device-probe metal --enable-hardware default` uses the system default device. The [Apple diagnostic](../../docs/apple-probe.md) performs a Metal transfer and a hardware H.264 sample encode with an independent input. Keep the exact decimal `metal.registry_id` from the JSON report. Use a reader that preserves unsigned 64-bit integers.
-2. Run `floki device-query metal DIRECTORY --enable-hardware REGISTRY_ID` with that ID and the audited Metal files. The [query](ray_metal.blood) checks the selected registry ID, shader receipt, four calibration frames and 44 measurements. The ID is independent of the Windows adapter numbering.
+2. Run `floki device-query metal DIRECTORY --enable-hardware REGISTRY_ID` with that ID and the audited Metal files. The [query](ray/metal.blood) checks the selected registry ID, shader receipt, four calibration frames and 44 measurements. The ID is independent of the Windows adapter numbering.
 
 A missing selector, an invalid request or unproven completion fails the diagnostic. Exit after the command. Do not retry in a process with unresolved asynchronous work. The CPU tests and generated Metal source do not demonstrate device execution.
 
@@ -1238,7 +1238,7 @@ The JSON [frame receipt](production.blood) includes `rgba_sha256` for the decode
 
 ## Exit codes and structured error fix hints
 
-Successful one-shot reports use JSON and exit 0. The MCP daemon exchanges JSON-RPC messages for the life of a connection. Status 1 denotes invalid data, a failed check, unavailable hardware or an I/O failure. Status 2 denotes incorrect command syntax. See the [command parser](cli.blood) and [frame selection rules](jobs.blood) for exact arguments.
+Successful one-shot reports use JSON and exit 0. The MCP daemon exchanges JSON-RPC messages for the life of a connection. Status 1 denotes invalid data, a failed check, unavailable hardware or an I/O failure. Status 2 denotes incorrect command syntax. See the [command parser](dispatch/entrypoint.blood) and [frame selection rules](jobs.blood) for exact arguments.
 
 Structured JSON error responses include an additive, deterministic `"fix"` string with an actionable recovery step without changing existing field names:
 
@@ -1251,23 +1251,23 @@ Structured JSON error responses include an additive, deterministic `"fix"` strin
 
 ## Check elastic recovery
 
-[S01 through S59](torture_soft.blood) run for 1,200 ticks at 240 Hz. Moving tools, bending forces, torque, paired contact and thin strata load tetrahedral meshes of up to 41,000 nodes. The [measurements](torture_soft_metrics.blood) include signed volume in m³, minimum deformation determinant, elastic plus kinetic energy in joules, peak displacement so far and current maximum distance from rest in millimetres. Each [state record](torture_soft_record.blood) stores one 32-byte little-endian row per node. Seven binary32 values give XYZ displacement in metres, normal impulse in N·s and XYZ velocity in metres per second. A `u32` tick closes the row.
+[S01 through S59](torture/soft/trial.blood) run for 1,200 ticks at 240 Hz. Moving tools, bending forces, torque, paired contact and thin strata load tetrahedral meshes of up to 41,000 nodes. The [measurements](torture/soft/metrics.blood) include signed volume in m³, minimum deformation determinant, elastic plus kinetic energy in joules, peak displacement so far and current maximum distance from rest in millimetres. Each [state record](torture/soft/record.blood) stores one 32-byte little-endian row per node. Seven binary32 values give XYZ displacement in metres, normal impulse in N·s and XYZ velocity in metres per second. A `u32` tick closes the row.
 
-Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_soft_loads_tests.blood` after the frozen check to repeat the [full CPU sweep](torture_soft_loads_tests.blood). The tests check the state size at every tick and require one measured event per case. At tick 1,200 the farthest node must have recovered more than half of the largest displacement reached during the run.
+Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture/soft/loads_tests.blood` after the frozen check to repeat the [full CPU sweep](torture/soft/loads_tests.blood). The tests check the state size at every tick and require one measured event per case. At tick 1,200 the farthest node must have recovered more than half of the largest displacement reached during the run.
 
-Both [torture_soft_mesh.blood](torture_soft_mesh.blood) and [torture_soft_metrics.blood](torture_soft_metrics.blood) share `floki_math.Mat3` with `pkg/deformable` and `pkg/continuum`, and retiring the four legacy ceilings for `pkg/continuum` (`mpm_apic`, `pyro`, `shaders`) and `pkg/physics` (60 root files) decomposed those solvers into acyclic domain subfolders under the regular limits.
+Both [torture_soft_mesh.blood](torture/soft/mesh.blood) and [torture_soft_metrics.blood](torture/soft/metrics.blood) share `floki_math.Mat3` with `pkg/deformable` and `pkg/continuum`, and retiring the four legacy ceilings for `pkg/continuum` (`mpm_apic`, `pyro`, `shaders`) and `pkg/physics` (60 root files) decomposed those solvers into acyclic domain subfolders under the regular limits.
 
 ## Inspect an offline asset pack
 
 Try `./floki provenance builtin` on the [three built-in Pure Blood calibration recipes](../../docs/provenance.md), or run `./floki provenance DIRECTORY` on an external offline asset pack to validate its ledger, file coverage, raw bytes and declared origins. Both inspections exit 1 with `review.missing` until a separate review pin is supplied. After review, use `./floki provenance builtin --reviewed-sha256 "$APPROVED_LEDGER_SHA256"` or `./floki provenance DIRECTORY --reviewed-sha256 "$APPROVED_LEDGER_SHA256"`. A passing result requires matching bytes, an accepted distribution decision and a matching pin for the entire ledger. Keep the approved pin independent of the directory being tested.
 
-The [reader](provenance_files.blood) expects an immutable directory. It rejects links, ambiguous paths and changes observed during the walk. The [report](provenance.blood) uses one-based asset positions and omits local paths. File integrity alone cannot establish redistribution rights.
+The [reader](provenance/files.blood) expects an immutable directory. It rejects links, ambiguous paths and changes observed during the walk. The [report](provenance/audit.blood) uses one-based asset positions and omits local paths. File integrity alone cannot establish redistribution rights.
 
 ## Check an internal package
 
 Follow the [offline package guide](../../docs/candidate.md) to stage the executable, licenses, guides and lock (8 files total, while verifying the three built-in Pure Blood calibration recipes and `docs/provenance.md` directly in memory). Run `floki candidate-plan TREE REVISION STAGE --ledger-sha256 SHA256` for the deterministic inventory. Exit 0 means the CPU preflight passed. Check `status` and `holds` separately. Replay the independently pinned evidence with `floki audit-candidate TREE REVISION STAGE --ledger-sha256 SHA256 EVIDENCE REVIEW --reviewed-sha256 SHA256`. An audit on hold exits 1. Neither command authorizes publication.
 
-For a Pure Blood tree, leave the retired adapter digests out of the review index and the two adapter comparison files out of `EVIDENCE`. The [candidate tests](candidate_evidence_tests.blood) check each exclusion independently. All four recorded device proofs remain required.
+For a Pure Blood tree, leave the retired adapter digests out of the review index and the two adapter comparison files out of `EVIDENCE`. The [candidate tests](candidate/evidence_tests.blood) check each exclusion independently. All four recorded device proofs remain required.
 
 ## Audit source types and package grants
 
@@ -1303,7 +1303,7 @@ Decomposing `pkg/math`, `pkg/ai_nav`, and `pkg/engine2d` into focused domain sub
 
 ## Review a Windows v1 frame plan
 
-The [reference port](dx_frame_reference.blood) (`floki dx-frame reference ...`) and the [candidate](dx_frame_candidate.blood) (`floki dx-frame ...`) both submit the pinned v1 records through the Pure Blood D3D12 renderer (`GpuSession` and `DxFrameRenderer` respectively). The historical C D3D12 adapter has been retired, and the workspace compiles zero C or Objective-C sources.
+The [reference port](dx/reference.blood) (`floki dx-frame reference ...`) and the [candidate](dx/candidate.blood) (`floki dx-frame ...`) both submit the pinned v1 records through the Pure Blood D3D12 renderer (`GpuSession` and `DxFrameRenderer` respectively). The historical C D3D12 adapter has been retired, and the workspace compiles zero C or Objective-C sources.
 
 ### Prepare both plans without a device
 
@@ -1316,7 +1316,7 @@ blood --frozen --read-only-store build floki_cli.main --dev -o "$OUT/floki.exe"
 "$OUT/floki.exe" dx-frame plan "$OUT/new-plan" "$INDEX" "$LUID"
 ```
 
-Both commands record the [native input words](dx_frame_inputs.blood) and print the SHA-256 of `plan.json`. The candidate also records the requested adapter index and LUID, the generated HLSL, compiler flags and three reflected DXBC programs. It checks the LUID against the adapter and the opened device before allocating the frame targets. The [cases](dx_frame_cases.blood) construct the pinned Pure Blood `floki_graph.calibration_studio()` world in memory (verified against its canonical SHA-256), a 301 by 210 wide gate and a 153 by 272 portrait gate. Each gate covers an empty draw, all eleven default shapes submitted twice, an explicit scene, a lit scene read twice, glass with eight lights, the cut and an identical replay.
+Both commands record the [native input words](dx/inputs.blood) and print the SHA-256 of `plan.json`. The candidate also records the requested adapter index and LUID, the generated HLSL, compiler flags and three reflected DXBC programs. It checks the LUID against the adapter and the opened device before allocating the frame targets. The [cases](dx/cases.blood) construct the pinned Pure Blood `floki_graph.calibration_studio()` world in memory (verified against its canonical SHA-256), a 301 by 210 wide gate and a 153 by 272 portrait gate. Each gate covers an empty draw, all eleven default shapes submitted twice, an explicit scene, a lit scene read twice, glass with eight lights, the cut and an identical replay.
 
 ### Review before capture
 
@@ -1332,11 +1332,11 @@ Only with a device reservation, use separate supervised processes in this order.
 "$OUT/floki.exe" dx-frame compare "$OUT/ref" "$REF_CAPTURE" "$OUT/new" "$NEW_CAPTURE"
 ```
 
-The [CPU comparison](dx_frame_compare.blood) takes the independently recorded capture digests. It verifies the plan chain, expected inputs, adapter descriptions, program hashes, file order, sizes and completed serials. It reports every image difference, including alpha and replay failures, then exits nonzero on any mismatch. Keep every raw image and report. Never replace a failed pair with a retry. The hashes cannot prove who ran a command or which device ran it. This diagnostic covers part of the [D3D12 contract](../../docs/source-boundary.md). Video, full device parity, performance and release decisions remain separate.
+The [CPU comparison](dx/compare.blood) takes the independently recorded capture digests. It verifies the plan chain, expected inputs, adapter descriptions, program hashes, file order, sizes and completed serials. It reports every image difference, including alpha and replay failures, then exits nonzero on any mismatch. Keep every raw image and report. Never replace a failed pair with a retry. The hashes cannot prove who ran a command or which device ran it. This diagnostic covers part of the [D3D12 contract](../../docs/source-boundary.md). Video, full device parity, performance and release decisions remain separate.
 
 ### Review a Windows v1 video plan
 
-Use the [video subcommand](dx_frame_video.blood) for the eight-shot NVENC schedule (`views-start`, `views-next`, `views-key`, `single`, `pair-start`, `pair-short`, `pair-retry`, `pair-reopen`) across the 3870 by 2700 wide gate and 1080 by 1920 portrait gate. Generate and pin the plan offline before opening hardware, then audit the saved archive independently and decode the stored `.h264` and `.hevc` access units with an external software decoder.
+Use the [video subcommand](dx/video.blood) for the eight-shot NVENC schedule (`views-start`, `views-next`, `views-key`, `single`, `pair-start`, `pair-short`, `pair-retry`, `pair-reopen`) across the 3870 by 2700 wide gate and 1080 by 1920 portrait gate. Generate and pin the plan offline before opening hardware, then audit the saved archive independently and decode the stored `.h264` and `.hevc` access units with an external software decoder.
 
 ```sh
 "$OUT/floki.exe" dx-frame video plan "$OUT/video-plan" "$INDEX" "$LUID"
@@ -1344,13 +1344,13 @@ Use the [video subcommand](dx_frame_video.blood) for the eight-shot NVENC schedu
 "$OUT/floki.exe" dx-frame video audit "$OUT/video-run" "$VIDEO_SHA256"
 ```
 
-The [archive audit](dx_frame_video_audit.blood) verifies the plan chain, compiled render and NV12 shaders, adapter LUID, per-slot clocks, short-buffer partial drain, IDR recovery, untouched guard bytes and Annex B payloads without opening a device.
+The [archive audit](dx/video_audit.blood) verifies the plan chain, compiled render and NV12 shaders, adapter LUID, per-slot clocks, short-buffer partial drain, IDR recovery, untouched guard bytes and Annex B payloads without opening a device.
 
 ## Check contact between folded panels
 
-The [layer trials](torture_layer.blood) cover C13 through C34 and C52 through C61. Keep CPU advances and device readback in separate runs. Use [the batch layout](torture_layer_device.blood) for up to 32 ticks at once and verify each row against [the observed strain and clearance](torture_layer_metrics.blood) before advancing.
+The [layer trials](torture/layer/trial.blood) cover C13 through C34 and C52 through C61. Keep CPU advances and device readback in separate runs. Use [the batch layout](torture/layer/device.blood) for up to 32 ticks at once and verify each row against [the observed strain and clearance](torture/layer/metrics.blood) before advancing.
 
-Start the cuff at rest. Carry the last verified row into each new batch and let the measured reactions establish the first contact. The [continuity tests](torture_layer_tests.blood) reject an injected speed, a preset contact time and a changed row between the solve and the recording.
+Start the cuff at rest. Carry the last verified row into each new batch and let the measured reactions establish the first contact. The [continuity tests](torture/layer/trial_tests.blood) reject an injected speed, a preset contact time and a changed row between the solve and the recording.
 
 ## Compare adapter evidence
 
@@ -1396,3 +1396,12 @@ Use `floki vk-frame compare REF_DIR REF_SHA256 NEW_DIR NEW_SHA256` for two [pinn
 The [Linux workflow](../../.github/workflows/ci.yml) runs all three audit commands against the head commit. Its dependency check uses the Blood implementation directly.
 
 Pass a UTF-8 path list from `git diff --name-only --no-renames BASE HEAD` to `./floki check-docs CHANGED.txt`. Replace `BASE` with the base commit. CLI and Vulkan changes require their respective guides. Other packages require their own README or the root guide. Changes to examples, workspace configuration and audit tools require the root guide. This checks coverage and basic formatting. Reviewers verify factual accuracy, including changes to behavior, examples and supported platforms.
+
+## CLI package layout
+
+Production modules under `pkg/cli/` are organized into acyclic domain subfolders so every directory holds at most 25 non-test `.blood` modules and the legacy `pkg/cli 390` ceiling is retired from [limits.blood](standards/limits.blood):
+
+- [dispatch/entrypoint.blood](dispatch/entrypoint.blood) replaces `cli.blood` and hosts `pub fn main()`, command dispatch, and top-level shader routing ([dispatch/shader.blood](dispatch/shader.blood), [dispatch/abba.blood](dispatch/abba.blood)).
+- Shared CLI output, usage, hints, export, inspection, and mux helpers live in [io/](io/output.blood) alongside leaf domain folders ([device/](device/probe.blood), [shader/](shader/records.blood), [ray/](ray/command.blood), [direct/](direct/command.blood), [vk/](vk/frame_command.blood), [dx/](dx/candidate.blood), [provenance/](provenance/audit.blood), [planner/](planner/core.blood), [shard/](shard/core.blood), [station/](station/core.blood), [helio/](helio/demo.blood), [studio/](studio/bridge.blood), [solar/](solar/check.blood)).
+- Session, preview, and MCP transport form a one-way stack ([session/](session/core.blood) <- [preview/](preview/agent.blood) <- [mcp/](mcp/protocol.blood)), and [candidate/](candidate/command.blood), [rainlight/](rainlight/command.blood), [study/](study/command.blood), and [proof/](proof/command.blood) sit cleanly above the root audit and camera files.
+- Physics torture suites live under [torture/](torture/command.blood) (`cloth/`, `continuum/`, `drape/`, `fracture/`, `impact/`, `islands/`, `layer/`, `ocean/`, `pile/`, `soft/`, `tear/`, `vehicle/`), and showcase scenes live under [showcase/](showcase/command.blood) (`phase/`, `physics/`, `play/`, `beacon/`, `loop/`, `sound/`, `delivery/`).

@@ -1,6 +1,6 @@
 # Harbor and Foley recording credits
 
-The Floki showcase films use these CC0 location recordings and recorded Foley stems at their original pitch (`pkg/cli/showcase_sound.blood`). Keep the downloads and prepared cuts in separate directories outside the source tree. No media is bundled.
+The Floki showcase films use these CC0 location recordings and recorded Foley stems at their original pitch (`pkg/cli/showcase/sound/mix.blood`). Keep the downloads and prepared cuts in separate directories outside the source tree. No media is bundled.
 
 ## Sources
 
@@ -44,7 +44,7 @@ ffmpeg -nostdin -n -v error -xerror -threads 1 -filter_threads 1 -i 521590.mp3 -
 | `splash.f32` | 583348 | 0 | 144000 | `a28174a2214a865f9b7d63831edbaf2b8941d2f4c99a87edf89a7c6d1d8e7e50` |
 | `debris.f32` | 843339 | 0 | 408000 | `3d327001a9d398e4faa51cdf0dc802fc51cd62f3cd52072e4db06b9052578310` |
 
-The [showcase sound mixer](../pkg/cli/showcase_sound.blood) bounds each read to the expected file size and verifies the shape and SHA-256 of every headerless interleaved little-endian float32 L/R cut. A different decoder, resampler or preview revision can change the bytes. Investigate any mismatch before using a new pack.
+The [showcase sound mixer](../pkg/cli/showcase/sound/mix.blood) bounds each read to the expected file size and verifies the shape and SHA-256 of every headerless interleaved little-endian float32 L/R cut. A different decoder, resampler or preview revision can change the bytes. Investigate any mismatch before using a new pack.
 
 ## Review the prepared recordings
 

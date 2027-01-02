@@ -17,11 +17,11 @@ floki study patina plan
 floki study patina plan 1280 64
 ```
 
-The [plan](../pkg/cli/study.blood) without dimensions lists the take names, stereo pair counts and SHA-256 digests. A plan uses no graphics device or audio files. All frame and sample indices start at zero. At 30 Hz, each frame covers 1,600 stereo pairs at 48 kHz. A 180 degree shutter opens a quarter of a frame into that interval and closes three quarters of the way through it.
+The [plan](../pkg/cli/study/command.blood) without dimensions lists the take names, stereo pair counts and SHA-256 digests. A plan uses no graphics device or audio files. All frame and sample indices start at zero. At 30 Hz, each frame covers 1,600 stereo pairs at 48 kHz. A 180 degree shutter opens a quarter of a frame into that interval and closes three quarters of the way through it.
 
 Patina slows the physical action around the glass strike. Its camera continues moving at display speed. The principal event coincides on both clocks. Align the recorded sound to the display frame.
 
-With a width and sample count, the [schedule](../pkg/cli/study_schedule.blood) gives one time count per frame, the total number of submissions and the number of primary camera paths. Use it to divide a shot between devices. The counts describe work and do not predict wall time.
+With a width and sample count, the [schedule](../pkg/cli/study/schedule.blood) gives one time count per frame, the total number of submissions and the number of primary camera paths. Use it to divide a shot between devices. The counts describe work and do not predict wall time.
 
 ## Read the light
 
@@ -54,7 +54,7 @@ floki shader-audit film dxil optics
 floki study shaders optics
 ```
 
-Choose the device from the local inventory. The examples below use adapter 0. First run the [print check](../pkg/cli/study_print_check.blood). It places a single noisy glint at the centre, repeats the same negative and then lights the last pixel of an odd-sized sensor. Check that the diagonal and axial samples retain light, the two runs agree exactly and the corner glare stays on its side of the image.
+Choose the device from the local inventory. The examples below use adapter 0. First run the [print check](../pkg/cli/study/print_check.blood). It places a single noisy glint at the centre, repeats the same negative and then lights the last pixel of an odd-sized sensor. Check that the diagonal and axial samples retain light, the two runs agree exactly and the corner glare stays on its side of the image.
 
 ```sh
 floki study print-check optics --enable-hardware 0
@@ -73,7 +73,7 @@ Read `frame.png` alongside `receipt.json`. Check the study name, camera settings
 
 ## Verify a transferred frame
 
-Keep the SHA-256 of `receipt.json` in the originating job record. Give the receiver that pin separately. The [offline verifier](../pkg/cli/study_verify.blood) checks the selected shot, display and simulation clocks, sample intervals, shader files, transfer sizes, PNG dimensions and decoded RGBA digest. It also reconstructs the development schedule from the dimensions and checks the adapter, four module identities and completed fence. It rejects missing dispatches and incomplete readbacks.
+Keep the SHA-256 of `receipt.json` in the originating job record. Give the receiver that pin separately. The [offline verifier](../pkg/cli/study/verify.blood) checks the selected shot, display and simulation clocks, sample intervals, shader files, transfer sizes, PNG dimensions and decoded RGBA digest. It also reconstructs the development schedule from the dimensions and checks the adapter, four module identities and completed fence. It rejects missing dispatches and incomplete readbacks.
 
 ```text
 floki study patina verify optics brass-0075 --receipt-sha256 SHA256
@@ -100,13 +100,13 @@ floki study cinder sound takes fire-audio
 floki study patina sound takes brass-audio
 ```
 
-The [mixer](../pkg/cli/study_sound.blood) checks the source bytes and writes 24-bit stereo WAV files for ambience, Foley and the master. The stems precede programme mastering. Use `mix.wav` for the cut. The receipt records the principal event, stem and master hashes, the unquantized master digest and its programme measurements. Check the decoded delivery for timing, true peaks and clipping. Listen across the principal event and the head and tail of the shot.
+The [mixer](../pkg/cli/study/sound.blood) checks the source bytes and writes 24-bit stereo WAV files for ambience, Foley and the master. The stems precede programme mastering. Use `mix.wav` for the cut. The receipt records the principal event, stem and master hashes, the unquantized master digest and its programme measurements. Check the decoded delivery for timing, true peaks and clipping. Listen across the principal event and the head and tail of the shot.
 
 A rendered frame verifies only one instant. Inspect the complete motion, adjacent highlights, shadow continuity and synchronized sound before selecting a shot for publication.
 
 ## Verify the complete take
 
-Give each frame a four-digit directory name from `0000` through `0149` under one take directory. Each must contain exactly `frame.png` and `receipt.json`. The [input reader](../pkg/cli/study_inputs.blood) also accepts the camera's empty `.0000.lock` through `.0149.lock` files beside the directories. Keep reports, alternate versions and pin files outside this tree. Use ordinary local directories and singly linked files. Keep the inputs stable during the check.
+Give each frame a four-digit directory name from `0000` through `0149` under one take directory. Each must contain exactly `frame.png` and `receipt.json`. The [input reader](../pkg/cli/study/inputs.blood) also accepts the camera's empty `.0000.lock` through `.0149.lock` files beside the directories. Keep reports, alternate versions and pin files outside this tree. Use ordinary local directories and singly linked files. Keep the inputs stable during the check.
 
 From the originating job records, write the 150 lowercase SHA-256 digests of the original receipt files in display order. Use 64 ASCII characters followed by one LF for every entry, including the last. The result is 9,750 bytes with no names or byte order mark. Keep its SHA-256 separately. Generating new pins from a delivery would let a replacement file approve itself.
 
@@ -114,7 +114,7 @@ From the originating job records, write the 150 lowercase SHA-256 digests of the
 floki study cinder sequence optics fire takes fire.pins --pins-sha256 SHA256
 ```
 
-Replace `SHA256` with that separately held lowercase digest. Use the reviewed optics files and the original [field takes](field-recordings.md). The [sequence check](../pkg/cli/study_sequence.blood) reads each pinned receipt and PNG once. It requires a single study, raster, sampling budget, adapter and finish catalog throughout. Each index must own its scheduled shutter strata and its 1,600 stereo pairs. It rejects a repeated picture in either the original or converted sequence, even with a new receipt.
+Replace `SHA256` with that separately held lowercase digest. Use the reviewed optics files and the original [field takes](field-recordings.md). The [sequence check](../pkg/cli/study/sequence.blood) reads each pinned receipt and PNG once. It requires a single study, raster, sampling budget, adapter and finish catalog throughout. Each index must own its scheduled shutter strata and its 1,600 stereo pairs. It rejects a repeated picture in either the original or converted sequence, even with a new receipt.
 
 The command runs offline. It returns a compact JSON object with `manifest` and `manifest_sha256`. Hash the exact UTF-8 bytes of the compact manifest object in the displayed field order, without the wrapper or a trailing newline. Preserve the response and its trusted digest for comparison. An independent receiver can check each field.
 
@@ -130,13 +130,13 @@ The command runs offline. It returns a compact JSON object with `manifest` and `
 
 ### Transfer the display codes
 
-The [conversion](../pkg/cli/study_color.blood) preserves the camera's framing, RGB primaries and D65 white point. For each 8-bit RGB channel, divide by 255 and invert the [sRGB transfer](https://www.w3.org/TR/css-color-4/#predefined-sRGB). For a code `c` at or below 0.04045 use `L = c / 12.92`. Above that use `L = ((c + 0.055) / 1.055)^2.4`.
+The [conversion](../pkg/cli/study/color.blood) preserves the camera's framing, RGB primaries and D65 white point. For each 8-bit RGB channel, divide by 255 and invert the [sRGB transfer](https://www.w3.org/TR/css-color-4/#predefined-sRGB). For a code `c` at or below 0.04045 use `L = c / 12.92`. Above that use `L = ((c + 0.055) / 1.055)^2.4`.
 
 Apply the source transfer from [ITU-R BT.709-6, item 1.2](https://www.itu.int/rec/R-REC-BT.709-6-201506-I/en). Use `4.5 L` below 0.018 and `1.099 L^0.45 - 0.099` otherwise. Multiply by 255 and round to the nearest integer, with ties upward. The resulting full-range codes map 0, 128 and 255 to 0, 115 and 255. Alpha must already be 255. The encoder converts this RGB input to limited-range BT.709 NV12 exactly once. The PNG stays unchanged.
 
 ## Export the same picture to two codecs
 
-After reviewing the offline manifest, run the [Windows export](../pkg/cli/study_export.blood) in a new Windows x64 process on the approved NVIDIA adapter. Keep the two hashes separately. Use the original pin-file digest for `PINS_SHA256` and the approved `manifest_sha256` for `MANIFEST_SHA256`. The example selects adapter 0.
+After reviewing the offline manifest, run the [Windows export](../pkg/cli/study/export.blood) in a new Windows x64 process on the approved NVIDIA adapter. Keep the two hashes separately. Use the original pin-file digest for `PINS_SHA256` and the approved `manifest_sha256` for `MANIFEST_SHA256`. The example selects adapter 0.
 
 ```text
 floki study cinder export optics fire takes fire.pins --pins-sha256 PINS_SHA256 fire-movies --manifest-sha256 MANIFEST_SHA256 --enable-hardware 0
@@ -144,8 +144,8 @@ floki study cinder export optics fire takes fire.pins --pins-sha256 PINS_SHA256 
 
 The parent of `fire-movies` must exist. Choose a new directory outside the inputs. The command repeats the offline check before opening [NVENC](nvenc.md#call-the-encoder). The requested ordinal must match the camera. The encoder checks both halves of the camera LUID against the enumerated adapter and the actual D3D12 device. A changed device identity, including a new LUID after a restart, stops the job. Keep the original job and adapter evidence with the take. Never edit a receipt to change its device.
 
-The [source](../pkg/cli/study_encode.blood) supplies the same full-resolution image twice in display order, first for H.264 and then HEVC. It releases each image after the second callback. Both encoders use 30/1 fps, GOP 30 and QP 18. The maximum retained picture payload is 1,244,160,000 bytes for 150 frames at 1920 × 1080. The device allocation budget is 160 MiB, the combined elementary stream limit is 96 MiB and each complete movie is limited to 112 MiB. Allow additional space for the decoder, working buffers, vector capacity and driver internals. No scaling, frame holds, shared handles or codec retries are used.
+The [source](../pkg/cli/study/encode.blood) supplies the same full-resolution image twice in display order, first for H.264 and then HEVC. It releases each image after the second callback. Both encoders use 30/1 fps, GOP 30 and QP 18. The maximum retained picture payload is 1,244,160,000 bytes for 150 frames at 1920 × 1080. The device allocation budget is 160 MiB, the combined elementary stream limit is 96 MiB and each complete movie is limited to 112 MiB. Allow additional space for the decoder, working buffers, vector capacity and driver internals. No scaling, frame holds, shared handles or codec retries are used.
 
-Both streams must finish before the [paired mux](mux.md#consume-a-paired-encoder-report) receives two copies of the same unquantized stereo master. The [writer](../pkg/cli/study_delivery.blood) exclusively creates `h264.mov` and `hevc.mov`, verifies the complete files against a canonical replay, and hashes the actual PCM chunks from each file. It writes and rereads `receipt.json` last. Standard output gives the receipt digest, manifest digest and two movie records. Preserve an interrupted directory for diagnosis and use a new name for a retry.
+Both streams must finish before the [paired mux](mux.md#consume-a-paired-encoder-report) receives two copies of the same unquantized stereo master. The [writer](../pkg/cli/study/delivery.blood) exclusively creates `h264.mov` and `hevc.mov`, verifies the complete files against a canonical replay, and hashes the actual PCM chunks from each file. It writes and rereads `receipt.json` last. Standard output gives the receipt digest, manifest digest and two movie records. Preserve an interrupted directory for diagnosis and use a new name for a retry.
 
 For [independent acceptance](mux.md#require-independent-evidence), match the saved receipt to the separately captured digest and the approved manifest. Match both movie hashes, views and field master hashes. Compare packet timestamps, fence progression, IDRs and end of stream against the two stream records. Independently decode all 150 pictures and all 240,000 stereo pairs in each MOV. Check progressive limited-range BT.709, the head, principal event and tail, and listen for clipping and sync. Lossy decoded video needs its own reference. The converted RGBA8 digest describes encoder input only.

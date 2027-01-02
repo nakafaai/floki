@@ -8,7 +8,7 @@
 
 The device owns the evolving state of a scene. Upload rest data, boundary conditions and authored controls once. Advance the state on the same adapter that consumes it. A driver may split work across command buffers, but no tick can depend on a state that the host reconstructed, patched or sent back from a readback. A missing capability, bad input, exhausted budget or failed submission ends the run with an error. Replaying a smaller fixture or switching to a host solver would change the experiment.
 
-This extends [ADR 0002](0002-unified-game-cinema-companion.md). It sets the production contract. The [device matrix](../benchmarks.md) separately records which cases have passed. At [the decision revision](https://github.com/nakafaai/floki/tree/25bfc78295e96187e58df624df6c53125b48db1e), the matrix records C01, C43, I07 and O01 on both D3D12 and Metal. The [sliding press](../../pkg/cli/showcase_tile_press.blood) uses a reduced host model photographed with DXR. That footage establishes the intended range of motion. A device solve requires its own measurements.
+This extends [ADR 0002](0002-unified-game-cinema-companion.md). It sets the production contract. The [device matrix](../benchmarks.md) separately records which cases have passed. At [the decision revision](https://github.com/nakafaai/floki/tree/25bfc78295e96187e58df624df6c53125b48db1e), the matrix records C01, C43, I07 and O01 on both D3D12 and Metal. The [sliding press](../../pkg/cli/showcase/physics/press/tile.blood) uses a reduced host model photographed with DXR. That footage establishes the intended range of motion. A device solve requires its own measurements.
 
 ## Ownership and lifetime
 
