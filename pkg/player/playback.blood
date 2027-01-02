@@ -51,6 +51,11 @@ pub fn Playback.span<S>(session: Playback<S>) -> FrameSpan {
 pub fn Playback.recording<S>(session: Playback<S>) -> Vec<u8> { session.log.encode() }
 pub fn Playback.trace_bytes<S>(session: Playback<S>) -> Vec<u8> { session.trace.encode() }
 
+pub fn Playback.catalog_delta<S: Rules>(session: Playback<S>, since_rev: u64)
+    -> Option<WorldCatalogDelta> {
+    session.state.catalog_delta(since_rev)
+}
+
 priv fn step_recorded<S: Rules>(mut state: S, mut log: floki_title.ActionLog, mut trace: floki_title.SimulationTrace)
     fails { floki_core.FlokiError } {
     let tick = trace.ticks()
@@ -63,7 +68,7 @@ priv fn step_recorded<S: Rules>(mut state: S, mut log: floki_title.ActionLog, mu
 pub fn Playback.advance<S: Rules>(mut session: Playback<S>, ticks: u64, actions: [floki_title.ActionEvent])
     fails { floki_core.FlokiError } {
     if ticks == 0 || ticks > session.remaining() { fail .OutOfRange }
-    if actions.len > floki_title.MAX_ACTION_EVENTS - session.log.events().len { fail .OutOfRange }
+    if actions.len() > floki_title.MAX_ACTION_EVENTS - session.log.events().len() { fail .OutOfRange }
     let first = session.ticks()
     let end = first + ticks
     let previous_tick = first
@@ -96,41 +101,126 @@ pub fn Playback.frame<S: Rules>(session: Playback<S>)
 @derive(Copy, Eq)
 priv enum Delivery { Pending, Copied, Failed }
 
-/// A native host must copy each complete reply before advancing. Keep one
-/// bounded observation across size queries, retries, suspension and redraws.
+priv fn pairs_to_actions(tick: u64, pairs: [i64]) -> Vec<floki_title.ActionEvent> fails { floki_core.FlokiError } {
+    if pairs.len() % 2 != 0 || pairs.len() / 2 > MAX_STEP_ACTIONS {
+        fail .Invalid { field: "frame.input" }
+    }
+    let events = Vec.with_capacity<floki_title.ActionEvent>(pairs.len() / 2)
+    for i in 0..pairs.len() / 2 {
+        let id = pairs[i * 2]
+        let value = pairs[i * 2 + 1]
+        if id <= 0 || id > std.u32.MAX.to_i64() || value < std.i32.MIN.to_i64() || value > std.i32.MAX.to_i64() {
+            fail .Invalid { field: "frame.action" }
+        }
+        events.push(floki_title.ActionEvent { tick, action: id.to_u32(), value: value.to_i32() })
+    }
+    move events
+}
+
+/// Canonical native binary session backing the 6-export C-ABI bridge.
+/// Steps 1..=16 simulation ticks per display frame with ONE `present` call
+/// and streams zero-hex `FLKW` binary packets (`S3DC` catalog + `S3DF` frame).
 pub struct NativeSession<S> {
     priv playback: Playback<S>
-    priv bindings: str
-    priv reply: str
+    priv bindings_raw: Vec<u8>
+    priv frame_wire: Vec<u8>
     priv delivery: Delivery = .Pending
+    priv cached_since_rev: Option<u64> = .None
+    priv cached_catalog: Vec<u8> = []
+    priv last_look_dx: i32 = 0
+    priv last_look_dy: i32 = 0
+    priv present_calls: u64 = 0
 }
 
-/// Reject an invalid initial presentation before publishing a handle.
+/// Validate physical controls and initial binary presentation before publishing a handle.
 pub fn NativeSession.new<S: Rules>(move playback: Playback<S>) -> NativeSession<S>
     fails { floki_core.FlokiError } {
-    let bindings = encode_bindings(playback.state.bindings())?
-    bindings.push("\n")
-    let reply = playback.observation()?
-    NativeSession { playback: move playback, bindings: move bindings, reply: move reply }
+    let bindings_raw = encode_bindings_raw(playback.state.bindings())?
+    let frame_wire = wire_frame_packet(playback.state, playback.trace, playback.span())?
+    NativeSession {
+        playback: move playback,
+        bindings_raw: move bindings_raw,
+        frame_wire: move frame_wire,
+        present_calls: 1,
+    }
 }
 
-/// Copy the immutable protocol 2 bindings_hex value and LF. Reading controls
-/// never acknowledges a frame, and frame delivery never requires this call.
+pub fn NativeSession.ticks<S>(session: NativeSession<S>) -> u64 { session.playback.ticks() }
+pub fn NativeSession.remaining<S>(session: NativeSession<S>) -> u64 { session.playback.remaining() }
+pub fn NativeSession.span<S>(session: NativeSession<S>) -> FrameSpan { session.playback.span() }
+pub fn NativeSession.present_count<S>(session: NativeSession<S>) -> u64 { session.present_calls }
+pub fn NativeSession.last_look<S>(session: NativeSession<S>) -> (i32, i32) {
+    (session.last_look_dx, session.last_look_dy)
+}
+pub fn NativeSession.recording<S>(session: NativeSession<S>) -> Vec<u8> { session.playback.recording() }
+pub fn NativeSession.trace_bytes<S>(session: NativeSession<S>) -> Vec<u8> { session.playback.trace_bytes() }
+
+/// Copy raw 14-byte little-endian binary binding records. Empty controls return 0 bytes.
+/// Reading controls never acknowledges a frame or gates stepping.
 pub fn NativeSession.copy_bindings<S>(session: NativeSession<S>, mut output: [u8]) -> u64 {
     if session.delivery == .Failed { return 0 }
-    let size = session.bindings.len()
-    if output.len() >= size { let _ = std.slice.copy_bytes(mut output, session.bindings) }
+    let size = session.bindings_raw.len()
+    if output.len() >= size && size > 0 {
+        let _ = std.slice.copy_bytes(mut output, session.bindings_raw.view_of())
+    }
     size
 }
 
-/// True means one tick committed. A subsequent presentation failure must
-/// neither expose the previous tick nor invite a retry of the same input.
-pub fn NativeSession.advance<S: Rules>(mut session: NativeSession<S>, actions: [i64]) -> bool {
+/// Copy one `FLKW` `MSG_CATALOG_DELTA` envelope when resident assets changed since `since_rev`.
+/// Returns `0` immediately without modifying `output` when already up to date.
+pub fn NativeSession.copy_catalog<S: Rules>(
+    mut session: NativeSession<S>, since_rev: u64, mut output: [u8],
+) -> u64 {
+    if session.delivery == .Failed { return 0 }
+    if session.cached_since_rev != .Some(since_rev) {
+        let delta = session.playback.state.catalog_delta(since_rev)
+        let .Some(d) = move delta else {
+            session.cached_since_rev = .Some(since_rev)
+            session.cached_catalog.clear()
+            return 0
+        }
+        match try encode_wire_catalog_delta(.Some(move d)) {
+            .Ok(wire) => {
+                session.cached_since_rev = .Some(since_rev)
+                session.cached_catalog = move wire
+            },
+            .Err(_) => {
+                session.delivery = .Failed
+                return 0
+            },
+        }
+    }
+    let size = session.cached_catalog.len()
+    if size == 0 { return 0 }
+    if output.len() < size { return size }
+    let _ = std.slice.copy_bytes(mut output, session.cached_catalog.view_of())
+    size
+}
+
+/// Advance `1..=16` simulation ticks in one call and invoke `present` ONCE,
+/// covering all `ticks * 200` stereo audio frames without wasted intermediate scenes.
+pub fn NativeSession.step<S: Rules>(
+    mut session: NativeSession<S>,
+    ticks: u32,
+    actions: [i64],
+    look_dx: i32,
+    look_dy: i32,
+) -> bool {
     if session.delivery != .Copied { return false }
-    if (try session.playback.input(actions)).is_err() { return false }
-    match try session.playback.observation() {
-        .Ok(reply) => {
-            session.reply = move reply
+    if ticks == 0 || ticks > WIRE_MAX_BATCH_TICKS { return false }
+    let events = match try pairs_to_actions(session.playback.ticks(), actions) {
+        .Ok(evs) => move evs,
+        .Err(_) => return false,
+    }
+    if (try session.playback.advance(ticks.to_u64(), events.view_of())).is_err() { return false }
+    session.last_look_dx = look_dx
+    session.last_look_dy = look_dy
+    session.cached_since_rev = .None
+    session.cached_catalog.clear()
+    match try wire_frame_packet(session.playback.state, session.playback.trace, session.playback.span()) {
+        .Ok(wire) => {
+            session.frame_wire = move wire
+            session.present_calls += 1
             session.delivery = .Pending
         },
         .Err(_) => session.delivery = .Failed,
@@ -138,13 +228,13 @@ pub fn NativeSession.advance<S: Rules>(mut session: NativeSession<S>, actions: [
     true
 }
 
-/// Return the exact LF-terminated length. Short buffers stay untouched.
-/// A size query after a successful copy does not revoke that delivery.
+/// Copy ONE binary `FLKW` `MSG_FRAME` into caller's reusable buffer with zero heap allocations.
+/// Short buffers stay untouched and return the required byte count.
 pub fn NativeSession.copy_frame<S>(mut session: NativeSession<S>, mut output: [u8]) -> u64 {
     if session.delivery == .Failed { return 0 }
-    let size = session.reply.len()
+    let size = session.frame_wire.len()
     if output.len() < size { return size }
-    let _ = std.slice.copy_bytes(mut output, session.reply)
+    let _ = std.slice.copy_bytes(mut output, session.frame_wire.view_of())
     session.delivery = .Copied
     size
 }

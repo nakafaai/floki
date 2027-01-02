@@ -1,0 +1,210 @@
+/// Canonical binary `FLKW` transport client for zero-hex resident world streaming.
+namespace floki_cli
+
+priv const WIRE_REPLY_NS: u64 = 2_000_000_000
+
+/// Progress state for one canonical `FLKW` binary transport session.
+@derive(Copy, Eq)
+priv struct GameTransportProgress {
+    priv limit: u64
+    priv catalog_rev: u64 = 0
+    priv tick: u64 = 0
+    priv actions: u64 = 0
+    priv presented: bool = false
+}
+
+/// Active child-process binary `FLKW` transport with reusable receive buffer.
+priv struct GameTransport {
+    priv child: std.sys.IoChild
+    priv buffer: std.bytes.Bytes
+    priv progress: GameTransportProgress
+    priv bindings: Vec<floki_player.InputBinding>
+}
+
+priv fn game_transport_ready(
+    spec: floki_title.TitleSpec,
+    level_index: u64,
+    seed: u64,
+    ready: floki_player.WireReady,
+) -> (GameTransportProgress, Vec<floki_player.InputBinding>) fails { floki_core.FlokiError } {
+    if level_index >= spec.levels.len() { fail .Invalid { field: "game.transport.level" } }
+    let limit = std.num.min(spec.levels[level_index].ticks, floki_title.MAX_TRACE_TICKS)
+    if limit == 0 || ready.level_index != level_index || ready.seed != seed ||
+        ready.tick_limit != limit || ready.plan_sha256 != spec.plan_digest() {
+        fail .Invalid { field: "game.transport.ready" }
+    }
+    let bindings = floki_player.decode_bindings_raw(ready.bindings_raw.view_of())?
+    (GameTransportProgress { limit }, move bindings)
+}
+
+/// Apply one decoded resident catalog delta to transport progress.
+priv fn game_transport_apply_catalog(
+    mut progress: GameTransportProgress,
+    move delta: Option<floki_player.WorldCatalogDelta>,
+) -> Option<floki_player.WorldCatalogDelta> fails { floki_core.FlokiError } {
+    let .Some(d) = move delta else { return .None }
+    d.check()?
+    if d.base_rev != 0 && d.base_rev != progress.catalog_rev {
+        fail .Invalid { field: "game.transport.catalog_base" }
+    }
+    if d.next_rev <= progress.catalog_rev { fail .Invalid { field: "game.transport.catalog_rev" } }
+    progress.catalog_rev = d.next_rev
+    .Some(move d)
+}
+
+/// Build and validate a batched `CMD_STEP_AND_PRESENT` packet (`1..=16` sim ticks).
+priv fn game_transport_prepare_step(
+    progress: GameTransportProgress,
+    ticks: u32,
+    per_tick_actions: [floki_player.WireTickAction],
+    look_dx: i32,
+    look_dy: i32,
+    pad_axes: [i16; 6],
+) -> (GameTransportProgress, Vec<u8>) fails { floki_core.FlokiError } {
+    if ticks == 0 || ticks > floki_player.WIRE_MAX_BATCH_TICKS {
+        fail .Invalid { field: "game.transport.ticks" }
+    }
+    let t = ticks.to_u64()
+    if t > progress.limit - progress.tick { fail .OutOfRange }
+    if per_tick_actions.len() > floki_title.MAX_ACTION_EVENTS - progress.actions {
+        fail .OutOfRange
+    }
+    let actions = Vec.with_capacity<floki_player.WireTickAction>(per_tick_actions.len())
+    for ev in per_tick_actions { actions.push(ev) }
+    let wire = floki_player.encode_wire_step_and_present(floki_player.WireStepAndPresent {
+        ticks,
+        look_dx,
+        look_dy,
+        pad_axes,
+        per_tick_actions: move actions,
+    })?
+    let next = GameTransportProgress {
+        limit: progress.limit,
+        catalog_rev: progress.catalog_rev,
+        tick: progress.tick + t,
+        actions: progress.actions + per_tick_actions.len(),
+        presented: true,
+    }
+    (next, move wire)
+}
+
+/// Validate a decoded `MSG_FRAME` against candidate progress and expected audio span.
+priv fn game_transport_accept_frame(
+    progress: GameTransportProgress,
+    prev_tick: u64,
+    move frame: floki_player.WireFrame,
+) -> floki_player.WireFrame fails { floki_core.FlokiError } {
+    if frame.tick != progress.tick { fail .Invalid { field: "game.transport.tick" } }
+    let expected_first = prev_tick * floki_title.SAMPLES_PER_TICK
+    let expected_samples = (progress.tick - prev_tick) * floki_title.SAMPLES_PER_TICK
+    if frame.first_sample != expected_first || frame.samples != expected_samples {
+        fail .Invalid { field: "game.transport.samples" }
+    }
+    if !frame.pcm16le.is_empty() && frame.pcm16le.len() != expected_samples * 2 {
+        fail .Invalid { field: "game.transport.pcm" }
+    }
+    move frame
+}
+
+priv fn game_transport_read_envelope(mut child: std.sys.IoChild, mut buffer: std.bytes.Bytes)
+    -> Vec<u8> fails { std.sys.IoError, floki_core.FlokiError } {
+    buffer.clear()
+    let started = std.perf.now_ns()
+    let expected_total: Option<u64> = .None
+    loop {
+        if expected_total is .Some(total) && buffer.len() >= total {
+            let pkt = Vec.with_capacity<u8>(total)
+            pkt.push_bytes(buffer.view_of()[..total])
+            let _ = floki_player.verify_wire_envelope(pkt.view_of())?
+            return move pkt
+        }
+        let now = std.perf.now_ns()
+        if now < started || now - started >= WIRE_REPLY_NS {
+            fail std.sys.io(.TimedOut, "game.transport.reply")
+        }
+        let remaining = WIRE_REPLY_NS - (now - started)
+        if child.read_stdout_within(mut buffer, remaining)? == 0 {
+            fail .Invalid { field: "game.transport.eof" }
+        }
+        if expected_total.is_none() && buffer.len() >= floki_player.WIRE_HEADER_BYTES {
+            let .Some(header) = floki_player.decode_wire_header(buffer.view_of()) else {
+                fail .Invalid { field: "game.transport.header" }
+            }
+            expected_total = .Some(floki_player.WIRE_HEADER_BYTES + header.payload_len.to_u64())
+        }
+    }
+}
+
+/// Request resident catalog updates since the transport's current `catalog_rev`.
+priv fn game_transport_sync_catalog(mut transport: GameTransport)
+    -> Option<floki_player.WorldCatalogDelta> fails { std.sys.IoError, floki_core.FlokiError } {
+    let cmd = floki_player.encode_wire_catalog_sync(floki_player.WireCatalogSync {
+        since_rev: transport.progress.catalog_rev,
+    })?
+    transport.child.write_all(cmd.view_of())?
+    let raw = game_transport_read_envelope(mut transport.child, mut transport.buffer)?
+    let delta = floki_player.decode_wire_catalog_delta(raw.view_of())?
+    game_transport_apply_catalog(mut transport.progress, move delta)?
+}
+
+/// Request current display presentation without advancing simulation ticks.
+priv fn game_transport_present(mut transport: GameTransport) -> floki_player.WireFrame
+    fails { std.sys.IoError, floki_core.FlokiError } {
+    let cmd = floki_player.encode_wire_present()?
+    transport.child.write_all(cmd.view_of())?
+    let raw = game_transport_read_envelope(mut transport.child, mut transport.buffer)?
+    let frame = floki_player.decode_wire_frame(raw.view_of())?
+    let prev = transport.progress.tick
+    transport.progress.presented = true
+    game_transport_accept_frame(transport.progress, prev, move frame)?
+}
+
+/// Advance `1..=16` simulation ticks in one round-trip and receive ONE display frame.
+priv fn game_transport_step_and_present(
+    mut transport: GameTransport,
+    ticks: u32,
+    per_tick_actions: [floki_player.WireTickAction],
+    look_dx: i32,
+    look_dy: i32,
+    pad_axes: [i16; 6],
+) -> floki_player.WireFrame fails { std.sys.IoError, floki_core.FlokiError } {
+    let prev_tick = transport.progress.tick
+    let (next, cmd) = game_transport_prepare_step(
+        transport.progress, ticks, per_tick_actions, look_dx, look_dy, pad_axes,
+    )?
+    transport.child.write_all(cmd.view_of())?
+    let raw = game_transport_read_envelope(mut transport.child, mut transport.buffer)?
+    let frame = floki_player.decode_wire_frame(raw.view_of())?
+    let accepted = game_transport_accept_frame(next, prev_tick, move frame)?
+    transport.progress = next
+    move accepted
+}
+
+priv fn game_transport_await_exit(move transport: GameTransport) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError, floki_core.FlokiError } {
+    let GameTransport { child, buffer, progress, .. } = move transport
+    errdefer std.sys.IoChild.abort(move child)
+    if progress.tick < progress.limit {
+        let quit = floki_player.encode_wire_quit()?
+        child.write_all(quit.view_of())?
+    }
+    let raw = game_transport_read_envelope(mut child, mut buffer)?
+    let done = floki_player.decode_wire_done(raw.view_of())?
+    if done.ticks != progress.tick || done.actions != progress.actions {
+        fail .Invalid { field: "game.transport.done" }
+    }
+    child.close_stdin()
+    if child.wait_within(WIRE_REPLY_NS)?.is_none() {
+        fail std.sys.io(.TimedOut, "game.transport.exit")
+    }
+    move child
+}
+
+priv fn game_transport_finish(move transport: GameTransport) needs { std.sys.Process }
+    fails { std.sys.IoError, floki_core.FlokiError } {
+    let child = game_transport_await_exit(move transport)?
+    match std.sys.IoChild.close_exit(move child)? {
+        .Code { code: 0 } => (),
+        _ => fail .Invalid { field: "game.transport.exit" },
+    }
+}
