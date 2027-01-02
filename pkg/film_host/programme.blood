@@ -1,0 +1,130 @@
+namespace floki_film_host
+
+priv const PROGRAMME_GATE: floki_verify.AudioGate = floki_verify.AudioGate {
+    target_lufs: -18.0, tolerance_lu: 6.0, max_true_peak_db: -1.0,
+}
+
+/// Accumulate energy across picture and PCM block boundaries. A complete
+/// 10 ms window contains 480 samples per channel, including at 30000/1001 fps.
+priv struct Programme {
+    priv meter: floki_audio.ProgrammeMeter
+    priv frames: u64 = 0
+    priv energy: f64 = 0.0
+    priv pending: u64 = 0
+    priv envelope: Vec<f64> = []
+}
+
+priv fn Programme.push(mut mix: Programme, pcm: floki_audio.Pcm) fails { floki_core.FlokiError } {
+    let channels = pcm.channels.to_u64()
+    let window = (floki_audio.SAMPLE_RATE / 100).to_u64() * channels
+    mix.meter.push(mix.frames, pcm.samples)?
+    mix.frames += pcm.samples.len() / channels
+    for sample in pcm.samples {
+        let v = sample.to_f64()
+        mix.energy += v * v
+        mix.pending += 1
+        if mix.pending == window {
+            let power = mix.energy / window.to_f64()
+            mix.envelope.push(10.0 * std.f64.log10(std.f64.max(1e-12, power)))
+            mix.pending = 0
+            mix.energy = 0.0
+        }
+    }
+}
+
+priv fn FilmLintReport.sound(mut report: FilmLintReport, code: str, frame: u64,
+    metric: f64, threshold: f64, fix: str) {
+    add_lint_issue(mut report, FilmLintIssue {
+        source: "audio", code: code.clone(), frame, metric, threshold, fix: fix.clone(),
+    })
+}
+
+priv fn assess_levels(measured: floki_audio.MeterReport, mut report: FilmLintReport) {
+    let gate = PROGRAMME_GATE
+    if measured.integrated_lufs is .Some(lufs) {
+        if measured.true_peak_db is .Some(peak) {
+            if gate.accepts(lufs, peak, measured.clipped) { return }
+        }
+        let low = gate.target_lufs - gate.tolerance_lu
+        let high = gate.target_lufs + gate.tolerance_lu
+        if lufs < low || lufs > high {
+            report.sound("Loudness", 0, lufs, if lufs < low { low } else { high },
+                "Rebalance the master into the -24 to -12 LUFS range.")
+        }
+    } else {
+        report.sound("LoudnessUnavailable", 0, measured.gated_blocks.to_f64(), 1.0,
+            "Supply at least one audible 400 ms block above the loudness gate.")
+    }
+    if measured.true_peak_db is .Some(peak) {
+        if peak > gate.max_true_peak_db {
+            report.sound("TruePeak", 0, peak, gate.max_true_peak_db,
+                "Lower the master gain or limit true peaks to -1 dBTP.")
+        }
+    } else {
+        report.sound("PeakUnavailable", 0, 0.0, 1.0,
+            "Supply a non-silent programme for true-peak measurement.")
+    }
+    if measured.clipped > 0 {
+        report.sound("Clipped", 0, measured.clipped.to_f64(), 0.0,
+            "Repair overloaded samples before mastering.")
+    }
+}
+
+// The break detector returns seconds on a 10 ms grid. Recover that integer
+// bin before looking up its exact owner in the rational frame partition.
+priv fn event_frame(rate: floki_core.RationalRate, seconds: f64) -> u64 fails { floki_core.FlokiError } {
+    let bin = std.f64.round(seconds * 100.0).to_u64()
+    rate.index_at(bin * 480, floki_core.TickRate.Audio48000.rational())?
+}
+
+priv fn assess_breaks(rate: floki_core.RationalRate, envelope: [f64], mut report: FilmLintReport)
+    fails { floki_core.FlokiError } {
+    // FilmShow supplies a mixed programme. Stem-specific voice and score
+    // tests require separate inputs and cannot be inferred from this bus.
+    for cut in floki_audio.detect_stem_cuts(envelope) {
+        report.sound("AudioCut", event_frame(rate, cut.t_sec)?, cut.from_db - cut.to_db,
+            floki_audio.BREAK_CHOP_DB, "Crossfade the hard edit and preserve the outgoing tail.")
+    }
+    let (falls, alone) = floki_audio.detect_sudden_falls(envelope, 0.0, 0.0)
+    for events in [move falls, move alone] {
+        for drop in events {
+            report.sound("AudioFall", event_frame(rate, drop.t_sec)?, drop.fall_db,
+                floki_audio.BREAK_FALL_DB, "Smooth the 50 ms gain drop and check backing continuity.")
+        }
+    }
+    for hole in floki_audio.detect_quiet_stretches(envelope, 0.0, 0.0) {
+        report.sound("SilenceHole", event_frame(rate, hole.t_sec)?, hole.dur_sec,
+            floki_audio.BREAK_QUIET_MIN_SEC, "Restore the missing programme or recorded room tone.")
+    }
+}
+
+priv fn audit_programme(host: floki_film_show.FilmPlan, mut frame: u64, mut report: FilmLintReport)
+    needs { floki_film_show.FilmShow } fails { floki_core.FlokiError } {
+    let spec = host.spec()
+    let clock = host.clock()
+    let labels: Vec<floki_audio.Speaker> = if spec.delivery.audio_channels == 1 { [.Center] } else { [.Left, .Right] }
+    let mix = Programme {
+        meter: floki_audio.ProgrammeMeter.new(.Bs1770Rev4, floki_audio.SAMPLE_RATE, labels)?,
+    }
+    for i in 0..host.total_frames() {
+        frame = i
+        let span = clock.frame_samples(i)?
+        visit_audio_blocks(spec, span) { pcm => mix.push(pcm)? }?
+    }
+    let measured = mix.meter.report()
+    assess_levels(measured, mut report)
+    report.audio = .Some(move measured)
+    assess_breaks(clock.rate()?, mix.envelope, mut report)?
+}
+
+priv fn lint_audio(host: floki_film_show.FilmPlan, mut report: FilmLintReport)
+    needs { floki_film_show.FilmShow } {
+    let frame: u64 = 0
+    audit_programme(host, mut frame, mut report) catch { error => {
+        let detail = floki_film_show.film_error_field(error)
+        add_lint_issue(mut report, FilmLintIssue {
+            source: "audio", code: if detail == "pcm.sample" { "NonFinite" } else { "show.audio" },
+            detail, frame, fix: "Return finite PCM in the declared channel order for the exact sample span.",
+        })
+    } }
+}
