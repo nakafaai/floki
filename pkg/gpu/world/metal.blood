@@ -4,23 +4,33 @@
 namespace floki_gpu
 
 pub const GPU_WORLD_METAL_ENTRY_SHADOW_VS: str = "vs_shadow_atlas"
+pub const GPU_WORLD_METAL_ENTRY_SHADOW_RT_CS: str = "cs_shadow_atlas_rt"
 pub const GPU_WORLD_METAL_ENTRY_VISBUF_VS: str = "vs_visbuf"
 pub const GPU_WORLD_METAL_ENTRY_VISBUF_FS: str = "fs_visbuf"
 pub const GPU_WORLD_METAL_ENTRY_VISBUF_ALPHA_FS: str = "fs_visbuf_alpha_mask"
+pub const GPU_WORLD_METAL_ENTRY_VISBUF_RT_CS: str = "cs_visbuf_rt"
 pub const GPU_WORLD_METAL_ENTRY_RESOLVE_CS: str = "cs_visbuf_resolve"
+pub const GPU_WORLD_METAL_ENTRY_RESOLVE_DIRECT_CS: str = "cs_visbuf_resolve_direct"
 pub const GPU_WORLD_METAL_ENTRY_TBDR_RESOLVE_FS: str = "fs_tbdr_visbuf_resolve"
 pub const GPU_WORLD_METAL_ENTRY_XEGTAO_CS: str = "cs_xegtao"
 pub const GPU_WORLD_METAL_ENTRY_BLOOM_DOWN_CS: str = "cs_bloom_down"
 pub const GPU_WORLD_METAL_ENTRY_BLOOM_UP_CS: str = "cs_bloom_up"
 pub const GPU_WORLD_METAL_ENTRY_FULLSCREEN_VS: str = "vs_fullscreen"
 pub const GPU_WORLD_METAL_ENTRY_POST_FS: str = "fs_post_present"
+pub const GPU_WORLD_METAL_ENTRY_POST_CS: str = "cs_post_present"
 pub const GPU_WORLD_METAL_ENTRY_HUD_VS: str = "vs_hud"
 pub const GPU_WORLD_METAL_ENTRY_HUD_FS: str = "fs_hud"
 
 priv fn metal_common_structs() -> str {
     """
 #include <metal_stdlib>
+#include <metal_raytracing>
 using namespace metal;
+using namespace metal::raytracing;
+
+constexpr sampler kLinearWrap(coord::normalized, address::repeat, filter::linear, mip_filter::linear);
+constexpr sampler kLinearClamp(coord::normalized, address::clamp_to_edge, filter::linear);
+constexpr sampler kPointClamp(coord::normalized, address::clamp_to_edge, filter::nearest);
 
 constant float PI_F = 3.14159265358979323846f;
 constant uint GPU_TEX_NONE = 0xffffffffu;
@@ -163,6 +173,8 @@ static_assert(sizeof(GpuHudVertex) == 32, "GpuHudVertex must be 32 bytes");
 static_assert(sizeof(GpuDrawData) == 144, "GpuDrawData must be 144 bytes");
 static_assert(sizeof(GpuLightData) == 80, "GpuLightData must be 80 bytes");
 static_assert(sizeof(GpuShadowSlotData) == 96, "GpuShadowSlotData must be 96 bytes");
+static_assert(sizeof(GpuFrameUniforms) == 496, "GpuFrameUniforms must be 496 bytes");
+static_assert(sizeof(DrawPushConstants) == 16, "DrawPushConstants must be 16 bytes");
 
 inline float4 sample_bindless_grad(
     constant BindlessTextures &tbl, sampler s, uint tex_idx,
@@ -178,6 +190,22 @@ inline float4 sample_bindless_lod(
 ) {
     if (tex_idx >= 4096u) return fallback;
     return tbl.textures[tex_idx].sample(s, uv, level(lod));
+}
+
+inline float4 sample_direct_grad(
+    thread const array<texture2d<float, access::sample>, 8> &tbl, uint tex_idx,
+    float2 uv, float2 ddx_uv, float2 ddy_uv, float4 fallback
+) {
+    if (tex_idx >= 8u) return fallback;
+    return tbl[tex_idx].sample(kLinearWrap, uv, gradient2d(ddx_uv, ddy_uv));
+}
+
+inline float4 sample_direct_lod(
+    thread const array<texture2d<float, access::sample>, 8> &tbl, uint tex_idx,
+    float2 uv, float lod, float4 fallback
+) {
+    if (tex_idx >= 8u) return fallback;
+    return tbl[tex_idx].sample(kLinearClamp, uv, level(lod));
 }
 
 inline float2 unpack_f16x2(uint packed) {
@@ -340,6 +368,104 @@ inline BarycentricDeriv CalcFullBary(float4 pt0, float4 pt1, float4 pt2, float2 
     ret.ddx = interpW_ddx * (ret.lambda * interpInvW + ret.ddx) - ret.lambda;
     ret.ddy = interpW_ddy * (ret.lambda * interpInvW + ret.ddy) - ret.lambda;
     return ret;
+}
+
+inline float3 unproject_revz(float4x4 inv_vp, float2 ndc, float z_ndc) {
+    float4 p = inv_vp * float4(ndc, z_ndc, 1.0f);
+    float inv_w = (1.0f / max(abs(p.w), 1e-6f)) * (p.w < 0.0f ? -1.0f : 1.0f);
+    return p.xyz * inv_w;
+}
+
+// Hardware BVH RT Reverse-Z Shadow Atlas matching vs_shadow_atlas clip-space depth.
+kernel void cs_shadow_atlas_rt(
+    instance_acceleration_structure tlas [[buffer(0)]],
+    device const GpuShadowSlotData *shadow_slots [[buffer(1)]],
+    device const float4x4 *shadow_inv_vp [[buffer(2)]],
+    constant DrawPushConstants &push [[buffer(3)]],
+    texture2d<float, access::write> shadow_atlas_out [[texture(0)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    GpuShadowSlotData slot = shadow_slots[push.shadow_slot_index];
+    uint atlas_w = shadow_atlas_out.get_width();
+    uint atlas_h = shadow_atlas_out.get_height();
+    uint tile_x = uint(rint(slot.atlas_rect.x * float(atlas_w)));
+    uint tile_y = uint(rint(slot.atlas_rect.y * float(atlas_h)));
+    uint tile_w = max(uint(rint(slot.atlas_rect.z * float(atlas_w))), 1u);
+    uint tile_h = max(uint(rint(slot.atlas_rect.w * float(atlas_h))), 1u);
+    if (tid.x >= tile_w || tid.y >= tile_h) return;
+
+    float2 tile_uv = (float2(tid) + 0.5f) / float2(float(tile_w), float(tile_h));
+    float2 ndc = float2(tile_uv.x * 2.0f - 1.0f, 1.0f - tile_uv.y * 2.0f);
+    float4x4 inv_vp = shadow_inv_vp[push.shadow_slot_index];
+    float3 ro = unproject_revz(inv_vp, ndc, 1.0f);
+    float3 rf = unproject_revz(inv_vp, ndc, 0.0f);
+    float3 diff = rf - ro;
+    float max_dist = length(diff);
+    float3 rd = diff / max(max_dist, 1e-6f);
+
+    ray r;
+    r.origin = ro;
+    r.direction = rd;
+    r.min_distance = 1e-4f;
+    r.max_distance = max(max_dist, 1e-3f);
+    intersector<triangle_data, instancing> inter;
+    inter.assume_geometry_type(geometry_type::triangle);
+    inter.force_opacity(forced_opacity::opaque);
+    auto res = inter.intersect(r, tlas);
+
+    float rev_z = 0.0f;
+    if (res.type == intersection_type::triangle) {
+        float3 hit_p = ro + rd * res.distance;
+        float4 clip = slot.light_view_proj * float4(hit_p, 1.0f);
+        rev_z = (clip.w > 1e-6f) ? saturate(clip.z / clip.w) : 0.0f;
+    }
+    shadow_atlas_out.write(float4(rev_z, 0.0f, 0.0f, 1.0f), uint2(tile_x + tid.x, tile_y + tid.y));
+}
+
+// Hardware BVH RT Visibility Buffer emitting canonical 25+7 VisPixel + Reverse-Z depth.
+kernel void cs_visbuf_rt(
+    instance_acceleration_structure tlas [[buffer(0)]],
+    constant GpuFrameUniforms &frame [[buffer(1)]],
+    device const uint *blas_prim_vis_pixel [[buffer(2)]],
+    device uint *visbuf_out [[buffer(3)]],
+    texture2d<float, access::write> depth_out [[texture(0)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    uint width = uint(frame.viewport_frame.x);
+    uint height = uint(frame.viewport_frame.y);
+    if (tid.x >= width || tid.y >= height) return;
+    uint idx = tid.y * width + tid.x;
+    float2 win_size = float2(float(width), float(height));
+    float2 ndc = float2(
+        ((float(tid.x) + 0.5f) / win_size.x) * 2.0f - 1.0f,
+        1.0f - ((float(tid.y) + 0.5f) / win_size.y) * 2.0f
+    );
+    float3 ro = unproject_revz(frame.inv_view_proj, ndc, 1.0f);
+    float3 rf = unproject_revz(frame.inv_view_proj, ndc, 0.0f);
+    float3 diff = rf - ro;
+    float max_dist = length(diff);
+    float3 rd = diff / max(max_dist, 1e-6f);
+
+    ray r;
+    r.origin = ro;
+    r.direction = rd;
+    r.min_distance = 0.0f;
+    r.max_distance = max(max_dist, 1e-3f);
+    intersector<triangle_data, instancing> inter;
+    inter.assume_geometry_type(geometry_type::triangle);
+    inter.force_opacity(forced_opacity::opaque);
+    auto res = inter.intersect(r, tlas);
+
+    if (res.type != intersection_type::triangle) {
+        visbuf_out[idx] = 0u;
+        depth_out.write(float4(0.0f, 0.0f, 0.0f, 1.0f), tid);
+        return;
+    }
+    visbuf_out[idx] = blas_prim_vis_pixel[res.primitive_id];
+    float3 hit_p = ro + rd * res.distance;
+    float4 clip = frame.view_proj * float4(hit_p, 1.0f);
+    float rev_z = (clip.w > 1e-6f) ? saturate(clip.z / clip.w) : 0.0f;
+    depth_out.write(float4(rev_z, 0.0f, 0.0f, 1.0f), tid);
 }
 """
 }
