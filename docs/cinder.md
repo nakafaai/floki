@@ -19,7 +19,7 @@ assert strip.pixel_count()? == 122880
 assert scene.medium.voxels.len() == 4153344
 ```
 
-The scene owns its triangles and volume. A render host can pass both `scene` and `strip` to the [Windows film interface](../pkg/gpu/film_windows.blood) with its device request, validated reflection and shader module. Reuse the same scene for the remaining rows of this exposure. The final strip has 56 rows at this resolution.
+The scene owns its triangles and volume. A render host can pass both `scene` and `strip` to the [Windows film interface](../pkg/gpu/film/host/windows.blood) with its device request, validated reflection and shader module. Reuse the same scene for the remaining rows of this exposure. The final strip has 56 rows at this resolution.
 
 ## Expose the take
 
@@ -63,13 +63,13 @@ Each [fallen coal](../pkg/render/studies/cinder/clinker.blood) has a lobed body 
 
 The [film grid](../pkg/film/scene.blood) holds 192 × 208 × 104 cubic cells at 1.875 mm spacing, ordered with X varying fastest. RGB contains emitted and scattered light per metre. The fourth channel is extinction per metre. All six boundaries taper to vacuum. The renderer integrates the grid on camera and reflected paths. One finite light at the radiated-power centroid approximates illumination of nearby solids.
 
-The [film program](../pkg/gpu/film_program.blood) displaces the lookup with a [curl field](../pkg/gpu/film_vorticity.blood) and evaluates [fine structure](../pkg/gpu/cinder_medium.blood) after grid interpolation on primary and reflected paths. The scene sets `combustion_s` to the shutter time. The density correction follows a continuous draft in world space. A three-band Wien correction adjusts hot soot and a short local attenuation term shades cooler smoke. Use the [film study](film-studies.md) to compare the first flash at frame 66 with the later flakes at frame 68.
+The [film program](../pkg/gpu/film/program/camera.blood) displaces the lookup with a [curl field](../pkg/gpu/film/shaders/vorticity.blood) and evaluates [fine structure](../pkg/gpu/film/shaders/cinder_medium.blood) after grid interpolation on primary and reflected paths. The scene sets `combustion_s` to the shutter time. The density correction follows a continuous draft in world space. A three-band Wien correction adjusts hot soot and a short local attenuation term shades cooler smoke. Use the [film study](film-studies.md) to compare the first flash at frame 66 with the later flakes at frame 68.
 
 ## Check the model and measure setup
 
 ```sh
 blood --frozen test pkg/physics/studies/cinder/vent_tests.blood pkg/physics/studies/cinder/spark_tests.blood --engine native
-blood --frozen test pkg/gpu/cinder_medium_tests.blood pkg/render/studies/cinder/scene_tests.blood pkg/render/studies/cinder/motion_tests.blood --engine native
+blood --frozen test pkg/gpu/film/shaders/cinder_medium_tests.blood pkg/render/studies/cinder/scene_tests.blood pkg/render/studies/cinder/motion_tests.blood --engine native
 blood --frozen test pkg/render/studies/cinder/wood_tests.blood pkg/render/studies/cinder/volume_tests.blood --engine native
 ```
 

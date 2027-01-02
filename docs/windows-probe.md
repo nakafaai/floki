@@ -13,7 +13,7 @@ Use the locked workspace and the same [argument parser](../pkg/cli/device/probe.
 ```sh
 blood pkg fetch
 blood --frozen check
-blood --frozen --read-only-store test pkg/gpu/dx_probe_tests.blood pkg/gpu/dx_probe_callback_tests.blood pkg/gpu/dx_probe_fixture_tests.blood pkg/cli/device/probe_tests.blood --engine native --dev
+blood --frozen --read-only-store test pkg/gpu/dx/probe/probe_tests.blood pkg/gpu/dx/probe/callback_tests.blood pkg/gpu/dx/probe/fixture_tests.blood pkg/cli/device/probe_tests.blood --engine native --dev
 ```
 
 The portable tests pass Blood `@c_fn` addresses through `@c_symbol` and the same typed `@indirect` calls used for hardware. The test objects have independent vtables and counters. They exercise equal and distinct IUnknown pointers, failure after acquisition, missing slots, version failures, nonzero NVENC status, partial opens, duplicate handles, close twice and cleanup errors. The boundary test injects a fault into every word of two adjacent 32-byte records. Windows adds the disabled entry test and a loader test using only `kernel32.dll`, `GetCurrentProcessId` and a deliberately absent export. Check the executed count and failures, skips and refusals.
@@ -77,7 +77,7 @@ The layout review used Windows SDK 10.0.22621.0 `Unknwn.h`, `guiddef.h`, `dxgi.h
 
 ## Opt-in verification on hardware
 
-Use the [integrated CLI](../pkg/cli/README.md#inspect-a-windows-device) in a fresh process. It supplies the services declared by the [GPU package](../pkg/gpu/dx_probe_windows.blood). The disabled control below must exit 2 before adapter selection. It does not request hardware.
+Use the [integrated CLI](../pkg/cli/README.md#inspect-a-windows-device) in a fresh process. It supplies the services declared by the [GPU package](../pkg/gpu/dx/probe/windows.blood). The disabled control below must exit 2 before adapter selection. It does not request hardware.
 
 ```powershell
 .\floki.exe device-probe dxgi

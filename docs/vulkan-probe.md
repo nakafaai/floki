@@ -81,14 +81,14 @@ From the repository root, select only these files. Other GPU tests in the packag
 $env:BLOOD_NO_VERDICT_CACHE = "1"
 blood pkg fetch
 blood --frozen check
-blood --frozen --read-only-store test pkg/gpu/vk_probe_tests.blood pkg/gpu/vk_probe_native_tests.blood pkg/cli/device/probe_tests.blood --engine native --dev
+blood --frozen --read-only-store test pkg/gpu/vk/core/probe_tests.blood pkg/gpu/vk/core/probe_native_tests.blood pkg/cli/device/probe_tests.blood --engine native --dev
 ```
 
 Require every selected Windows test to execute with no skips, refusals or failures. Check and lint the same six probe files. Revalidate the layouts after a compiler, header or target change.
 
 ## Hardware verification
 
-The [CLI](../pkg/cli/README.md#inspect-a-windows-device) supplies the system services to the [Vulkan routine](../pkg/gpu/vk_probe.blood). The [parser](../pkg/cli/device/probe.blood) rejects incomplete arguments before loader dispatch. Check that behavior in a fresh process.
+The [CLI](../pkg/cli/README.md#inspect-a-windows-device) supplies the system services to the [Vulkan routine](../pkg/gpu/vk/core/probe.blood). The [parser](../pkg/cli/device/probe.blood) rejects incomplete arguments before loader dispatch. Check that behavior in a fresh process.
 
 ```powershell
 .\floki.exe device-probe vulkan

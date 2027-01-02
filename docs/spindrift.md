@@ -20,7 +20,7 @@ For one exposure use `floki_render.spindrift_exposure(seconds)?`. The convenienc
 
 ## Bind the daylight
 
-Use the supplied lens, sun direction, sunlight, sky and horizon. The local emitter has zero intensity. Each sample has an independent focus distance and aperture radius. Preserve the same world coordinates across shutter samples and accumulate the linear samples and raw moments with matching weights. The [Windows exposure interface](../pkg/gpu/film_windows.blood) takes a film scene and a strip of sensor rows. The [film guide](../pkg/gpu/README.md#expose-a-linear-film-strip-on-windows) describes the device inputs.
+Use the supplied lens, sun direction, sunlight, sky and horizon. The local emitter has zero intensity. Each sample has an independent focus distance and aperture radius. Preserve the same world coordinates across shutter samples and accumulate the linear samples and raw moments with matching weights. The [Windows exposure interface](../pkg/gpu/film/host/windows.blood) takes a film scene and a strip of sensor rows. The [film guide](../pkg/gpu/README.md#expose-a-linear-film-strip-on-windows) describes the device inputs.
 
 The [lens path](../pkg/render/studies/spindrift/study.blood) combines a lateral track with an approach to the leading jet and a retreat over the shallow bed. The vertical half-angle tangent stays at 0.247. Sampled at 240 Hz, the eye travels 1.19 m and reaches 0.483 m/s. At 2.00 s the eye is near (0.274, 0.644, 0.519) metres. The nominal diameter of the leading drop projects to 13.5 pixels on a 540-row sensor before blur. Focus moves back through the water during the return flow.
 
@@ -32,11 +32,11 @@ The [scene builder](../pkg/render/studies/spindrift/study.blood) transfers each 
 
 ### Select mineral surfaces
 
-The pool, breaking sheet and spray use a cell spacing of about 4.2 mm. Their [light response](../pkg/gpu/film_whitewater.blood) follows the transported foam displacement. Moving that pattern changes how the froth scatters light, while its coverage still controls how much light reaches the bed.
+The pool, breaking sheet and spray use a cell spacing of about 4.2 mm. Their [light response](../pkg/gpu/film/shaders/whitewater.blood) follows the transported foam displacement. Moving that pattern changes how the froth scatters light, while its coverage still controls how much light reaches the bed.
 
 The half-open interval `rock_start..rock_start + rock_count` contains the outcrops and gravel. The breaking sheet changes length, so read both fields from each exposure. Use a world-space mineral response only within this interval. Stone grain ranges from 430 to 950 per metre. The bed uses 314 per metre and the shell colonies use at least 1,100 per metre. Neither belongs to the stone interval.
 
-The scene already binds [mineral shading](../pkg/gpu/film_mineral.blood) over this range. Check the packed liquid fraction in `contact.liquid` just above the waterline. Wet patches should pick up a reflection of the opposite wall. Compare the dry ridges against the same stone after the wash. Their fine grain stays anchored in metres.
+The scene already binds [mineral shading](../pkg/gpu/film/shaders/mineral.blood) over this range. Check the packed liquid fraction in `contact.liquid` just above the waterline. Wet patches should pick up a reflection of the opposite wall. Compare the dry ridges against the same stone after the wash. Their fine grain stays anchored in metres.
 
 ### Bind surface foam
 

@@ -13,7 +13,7 @@ Floki's [workspace](../workspace.blood) pins Blood 0.0.30. The [lock](../package
 | `math` | [Math](../pkg/math/package.blood), [Ink](../pkg/ink/package.blood), [Engine2D](../pkg/engine2d/package.blood), [Graph](../pkg/graph/package.blood), [Rig](../pkg/rig/package.blood), [Deformable](../pkg/deformable/package.blood) and [Audio](../pkg/audio/package.blood) | Evaluate camera transforms, vector geometry, glyph curves and signal processing. |
 | `timeline` | [Core](../pkg/core/clock.blood) | Convert between frame boundaries and nanoseconds with checked arithmetic. Preserve direct frame-to-sample conversions to avoid rounding twice. |
 | `color` | [Core](../pkg/core/package.blood), [Ink](../pkg/ink/package.blood) and [Renderer](../pkg/render/npr_pipeline.blood) | Decode sRGB samples to linear light while matching the shader breakpoint for floating-point inputs. |
-| `verify` | [Clock tests](../pkg/verify/package.blood) and [GPU tests](../pkg/gpu/dx_compute_properties_tests.blood) | Exercise clock arithmetic, FLIP group indexing, and rounded buffer budgets across arbitrary epoch offsets. Only test targets depend on this package. |
+| `verify` | [Clock tests](../pkg/verify/package.blood) and [GPU tests](../pkg/gpu/dx/compute/properties_tests.blood) | Exercise clock arithmetic, FLIP group indexing, and rounded buffer budgets across arbitrary epoch offsets. Only test targets depend on this package. |
 | `html`, `crypto`, `jwt`, `ratelimit`, `image` | [Companion](../pkg/companion/package.blood) | Sealed markup, grants, budgets and pixel validation. Empty package grants. `jwt` depends on `crypto`; its signing and verification functions need the `crypto.Crypto` capability, and the Companion grant issuer supplies the `crypto.Unaudited` layer. |
 | `jsonrpc`, `mcp` | [CLI](../pkg/cli/package.blood) | Agent messages and catalog. Empty grants. The stdio MCP surface serves only the modern 2026-07-28 profile. |
 | `http`, `http.tls` | Companion | Clock, Fs, Net, Process, Random and Scheduler match the tagged manifests. TLS entry points also name the `tls.Tls` capability. CLI passes these capabilities plus Env and Stdio to Companion. The daemon runs no subprocesses. |
@@ -56,7 +56,7 @@ The [renderer](../pkg/render/package.blood) imports GPU record types. Blood chec
 
 ### Physical film model
 
-The [film package](../pkg/film/package.blood) depends only on `floki_core` with `caps: []`. It owns the [scene, lens, volume and lighting](../pkg/film/scene.blood) and [material definitions](../pkg/film/material.blood). The [renderer](../pkg/render/package.blood) and [GPU package](../pkg/gpu/package.blood) both import it directly. These edges grant no FFI or host capabilities. The GPU package owns [strip and transfer planning](../pkg/gpu/film.blood) and [buffer packing](../pkg/gpu/film_rows.blood).
+The [film package](../pkg/film/package.blood) depends only on `floki_core` with `caps: []`. It owns the [scene, lens, volume and lighting](../pkg/film/scene.blood) and [material definitions](../pkg/film/material.blood). The [renderer](../pkg/render/package.blood) and [GPU package](../pkg/gpu/package.blood) both import it directly. These edges grant no FFI or host capabilities. The GPU package owns [strip and transfer planning](../pkg/gpu/film/host/camera.blood) and [buffer packing](../pkg/gpu/film/host/rows.blood).
 
 ### Film GPU library
 
@@ -90,11 +90,11 @@ On macOS, the same audio host uses AudioToolbox AudioQueue output through [apple
 
 ### Vulkan compute calls
 
-The [Vulkan compute executor](../pkg/gpu/vk_compute.blood) reuses the query device and its checked budgets. [Transfer commands](../pkg/gpu/vk_compute_commands.blood) use the existing indirect-call capability. The [reviewed identities](../pkg/gpu/vk_compute_artifact.blood) cover the Slang source, reflection bytes and complete SPIR-V module. Rebuild and compare all three whenever a generator or compiler changes. The device check and its comparison limits are in the [compute guide](vulkan-compute.md).
+The [Vulkan compute executor](../pkg/gpu/vk/compute/execute.blood) reuses the query device and its checked budgets. [Transfer commands](../pkg/gpu/vk/compute/commands.blood) use the existing indirect-call capability. The [reviewed identities](../pkg/gpu/vk/compute/artifact.blood) cover the Slang source, reflection bytes and complete SPIR-V module. Rebuild and compare all three whenever a generator or compiler changes. The device check and its comparison limits are in the [compute guide](vulkan-compute.md).
 
 ### Windows compute calls
 
-The [DirectCompute queue](direct-compute.md) uses Blood COM bindings, the existing loader and the existing indirect-call grant. The [device module](../pkg/gpu/dx_compute_device.blood) adds typed calls for pipeline binding, root constants and predication. The [shader pins](../pkg/gpu/dx_compute_pins.blood) cover the emitted source, Slang reflection and DXIL. Validate offline and inspect final readbacks separately before adopting a changed program.
+The [DirectCompute queue](direct-compute.md) uses Blood COM bindings, the existing loader and the existing indirect-call grant. The [device module](../pkg/gpu/dx/compute/device.blood) adds typed calls for pipeline binding, root constants and predication. The [shader pins](../pkg/gpu/dx/compute/pins.blood) cover the emitted source, Slang reflection and DXIL. Validate offline and inspect final readbacks separately before adopting a changed program.
 
 ### Apple host calls
 
@@ -102,7 +102,7 @@ The [GPU manifest](../pkg/gpu/package.blood) names the Metal shared-event signal
 
 Check [counter support](https://developer.apple.com/documentation/metal/confirming-which-counters-and-counter-sets-a-gpu-supports) on the selected device. A command buffer completing successfully does not establish that timestamp counters were available.
 
-The [Apple diagnostic](apple-probe.md), [Metal queries](metal-query.md) and [Apple renderer](../pkg/gpu/apple_render.blood) use typed Objective-C messages (including `MTLDevice.name` and `NSString.UTF8String` for bounded 255-byte adapter-name copies), Core Foundation ownership, dispatch groups and VideoToolbox callbacks. The [GPU](../pkg/gpu/package.blood) and [shared device](../pkg/internal/mtl/package.blood) manifests split the selector and symbol permissions by owner. The official `objc` package offers general object lifetimes, blocks and main-queue helpers. These services need typed Metal sends, selectors checked against the selected device, aggregate returns and C callbacks. Command completion uses a retained command and a dispatch group. The implementation uses no Objective-C blocks or runtime class registration.
+The [Apple diagnostic](apple-probe.md), [Metal queries](metal-query.md) and [Apple renderer](../pkg/gpu/apple/render/renderer.blood) use typed Objective-C messages (including `MTLDevice.name` and `NSString.UTF8String` for bounded 255-byte adapter-name copies), Core Foundation ownership, dispatch groups and VideoToolbox callbacks. The [GPU](../pkg/gpu/package.blood) and [shared device](../pkg/internal/mtl/package.blood) manifests split the selector and symbol permissions by owner. The official `objc` package offers general object lifetimes, blocks and main-queue helpers. These services need typed Metal sends, selectors checked against the selected device, aggregate returns and C callbacks. Command completion uses a retained command and a dispatch group. The implementation uses no Objective-C blocks or runtime class registration.
 
 Check the emitted arm64 signatures, SDK linkage and real device behavior separately.
 
@@ -117,9 +117,9 @@ Run the [source inventory](../pkg/cli/README.md#audit-source-types-and-package-g
 | Owner | Active Pure Blood implementation | Retired native files |
 | --- | --- | --- |
 | Core | [Scalar declarations](../pkg/core/ffi.blood) and [v2 codec](../pkg/core/frame_v2.blood) | None (always Pure Blood) |
-| Windows GPU | [DxFrameRenderer](../pkg/gpu/dx_frame.blood), [DxFrameEncoder](../pkg/gpu/dx_frame_encoder.blood), [DxCompute](../pkg/gpu/dx_compute.blood), [in-memory HLSL](../pkg/gpu/dx_frame_shader.blood) | `floki_d3d12.c`, `floki_nvenc_abi.h`, `floki_shaders.hlsl` |
-| Apple GPU | [apple_probe.Renderer](../pkg/gpu/apple_render.blood), [apple_probe.FrameEncoder](../pkg/gpu/apple_stream.blood), [in-memory MSL](../pkg/gpu/apple_render_program.blood) | `floki_metal.h`, `floki_metal.m` |
-| Vulkan GPU | [VkFrameRenderer](../pkg/gpu/vk_frame_renderer.blood), [VkChain](../pkg/gpu/vk_compute.blood), [Vulkan shader generator](../pkg/gpu/vk_frame_shader.blood), [Blood build program](../scripts/compile_slang.blood) | `floki_vk_rt.c`, `floki_vk_rt.h`, `floki_vk_abi.h`, `vk_device.h`, `vk_geometry.h`, `vk_rt_selftest.c`, `floki_npr.slang` |
+| Windows GPU | [DxFrameRenderer](../pkg/gpu/dx/frame/renderer.blood), [DxFrameEncoder](../pkg/gpu/dx/video/encoder.blood), [DxCompute](../pkg/gpu/dx/compute/batch.blood), [in-memory HLSL](../pkg/gpu/dx/frame/shader.blood) | `floki_d3d12.c`, `floki_nvenc_abi.h`, `floki_shaders.hlsl` |
+| Apple GPU | [apple_probe.Renderer](../pkg/gpu/apple/render/renderer.blood), [apple_probe.FrameEncoder](../pkg/gpu/apple/stream/encoder.blood), [in-memory MSL](../pkg/gpu/apple/render/program.blood) | `floki_metal.h`, `floki_metal.m` |
+| Vulkan GPU | [VkFrameRenderer](../pkg/gpu/vk/render/renderer.blood), [VkChain](../pkg/gpu/vk/compute/execute.blood), [Vulkan shader generator](../pkg/gpu/vk/render/shader.blood), [Blood build program](../scripts/compile_slang.blood) | `floki_vk_rt.c`, `floki_vk_rt.h`, `floki_vk_abi.h`, `vk_device.h`, `vk_geometry.h`, `vk_rt_selftest.c`, `floki_npr.slang` |
 
 The [Helio run record](helio.md) identifies four CLI-generated PNGs and their SHA-256 digests. The source inventory checks each exact path and Git blob as documentation. Changes require new render evidence and a review of the corresponding pin.
 
@@ -129,7 +129,7 @@ The three film study stills ([Spindrift](assets/spindrift.png), [Cinder](assets/
 
 The [rescue](assets/floki-signal.webp) and [harbor](assets/floki-warden.webp) previews show the 80 frames of each [continuous loop](showcase.md#continuous-loops) at 15 fps. The original [press](assets/floki-press.webp) remains a reference for the bonded specimen. The six [physics studies](showcase.md#physics-studies) each have 60 forward frames. Every WebP has its own path and Git blob pin. Check the motion and the restart before updating a pin. The full-speed MP4s and their checksums live in [Releases](https://github.com/nakafaai/floki/releases/tag/v0.2.0).
 
-The [paired VideoToolbox encoder](videotoolbox.md) uses Core Video, Core Media and VideoToolbox. Metal writes one shared BGRA IOSurface from a renderer-owned GPU image for paired encoding. The independent camera path uploads NV12 planes. The [typed service](../pkg/gpu/apple_encode_abi.blood) uses the GPU manifest for video operations and the shared device manifest for texture operations. The existing callback grant covers the completion entry. Verify framework linkage, callback retention, color and full decoding on an authorized Apple silicon device.
+The [paired VideoToolbox encoder](videotoolbox.md) uses Core Video, Core Media and VideoToolbox. Metal writes one shared BGRA IOSurface from a renderer-owned GPU image for paired encoding. The independent camera path uploads NV12 planes. The [typed service](../pkg/gpu/apple/encode/abi.blood) uses the GPU manifest for video operations and the shared device manifest for texture operations. The existing callback grant covers the completion entry. Verify framework linkage, callback retention, color and full decoding on an authorized Apple silicon device.
 
 ## Pure Blood v1 driver boundary
 
