@@ -1,0 +1,522 @@
+/// Live Apple Silicon Metal 3.1 execution of all 4 `G7-6a` world graphics
+/// subsystems directly from `pkg/gpu/world/{ddgi,froxel,transparent,hiz_cull}/shaders.blood`:
+///   1. Two-Pass Reversed-Z Hi-Z mip pyramid downsample + Pass 1 / Pass 2 cull
+///   2. DDGI octahedral irradiance (8x8+1) + Chebyshev visibility (16x16+1) + borders + relocate + apply
+///   3. Frostbite 160x90x64 real 3D `MTLTextureType3D` Froxel inject + raymarch + apply
+///   4. Forward+ Snell RGB chromatic refractive glass & Fresnel-rimmed holograms
+namespace floki_gpu
+
+priv fn fx_pack_ddgi_volume(v: DdgiVolumeDesc) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(DDGI_VOLUME_DESC_BYTES)
+    push_vec4_le(mut out, v.origin[0], v.origin[1], v.origin[2], v.hysteresis)
+    push_vec4_le(mut out, v.probe_spacing[0], v.probe_spacing[1], v.probe_spacing[2], v.normal_bias)
+    out.push_u32_le(v.probe_counts[0])
+    out.push_u32_le(v.probe_counts[1])
+    out.push_u32_le(v.probe_counts[2])
+    push_f32_le(mut out, v.view_bias)
+    out.push_u32_le(v.scroll_offset[0].to_u32())
+    out.push_u32_le(v.scroll_offset[1].to_u32())
+    out.push_u32_le(v.scroll_offset[2].to_u32())
+    out.push_u32_le(v.rays_flags_packed)
+    out
+}
+
+priv fn fx_pack_ddgi_params(p: DdgiPassParams) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(DDGI_PASS_PARAMS_BYTES)
+    push_vec4_le(mut out, p.inv_spacing[0], p.inv_spacing[1], p.inv_spacing[2], p.irradiance_gamma)
+    push_f32_le(mut out, p.max_relocation_offset)
+    push_f32_le(mut out, p.backface_threshold)
+    push_f32_le(mut out, p.min_frontface_dist)
+    out.push_u32_le(p.frame_index)
+    out
+}
+
+priv fn fx_pack_ddgi_apply(
+    scene_extent: floki_core.Extent,
+    params: MetalWorldFrameParams,
+    strength: f32,
+) -> Vec<u8> {
+    let aspect = (scene_extent.width.to_f64() / std.f64.max(scene_extent.height.to_f64(), 1.0)).to_f32()
+    let c = params.camera
+    let vp = metal_revz_perspective(c.pos, c.forward, c.up, c.tan_half_fov, aspect, c.near_plane, c.far_plane)
+    let inv_vp = metal_mat4_inverse(vp)
+    let out = Vec.with_capacity<u8>(96u64)
+    push_mat4_le(mut out, inv_vp)
+    push_vec4_le(mut out, c.pos[0], c.pos[1], c.pos[2], strength)
+    out.push_u32_le(scene_extent.width)
+    out.push_u32_le(scene_extent.height)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out
+}
+
+priv fn fx_ensure_ddgi_atlases(
+    device: floki_mtl.Object,
+    mut fx: AppleFxState,
+    layout: DdgiAtlasLayout,
+) needs { ApplePresentHost } fails { floki_pass.MetalError } {
+    if fx.ddgi_irrad_w == layout.irradiance_width &&
+        fx.ddgi_irrad_h == layout.irradiance_height &&
+        fx.ddgi_vis_w == layout.visibility_width &&
+        fx.ddgi_vis_h == layout.visibility_height {
+        return
+    }
+    let next_i = present_alloc_mtl_tex2d(
+        device, MTL_FMT_RGBA16_FLOAT,
+        layout.irradiance_width.to_u64(), layout.irradiance_height.to_u64(),
+        MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RW,
+    )?
+    errdefer floki_mtl.Runtime.release(next_i)
+    let next_v = present_alloc_mtl_tex2d(
+        device, MTL_FMT_RG16_FLOAT,
+        layout.visibility_width.to_u64(), layout.visibility_height.to_u64(),
+        MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RW,
+    )?
+    let old_i = fx.ddgi_irrad_tex
+    let old_v = fx.ddgi_vis_tex
+    fx.ddgi_irrad_tex = next_i
+    fx.ddgi_vis_tex = next_v
+    fx.ddgi_irrad_w = layout.irradiance_width
+    fx.ddgi_irrad_h = layout.irradiance_height
+    fx.ddgi_vis_w = layout.visibility_width
+    fx.ddgi_vis_h = layout.visibility_height
+    if std.os.target() is .MacOs {
+        floki_mtl.Runtime.release(old_i)
+        floki_mtl.Runtime.release(old_v)
+    }
+}
+
+/// Execute live DDGI octahedral irradiance + Chebyshev visibility + 1px border
+/// copy + backface probe relocation + `sample_ddgi_irradiance` HDR apply (`Pass 3`).
+priv fn fx_encode_ddgi(
+    session: AppleWorldPresenter,
+    mut fx: AppleFxState,
+    command: floki_mtl.Object,
+    mut cursor: FxUploadCursor,
+    ddgi: view AppleDdgiFrameInput,
+    params: MetalWorldFrameParams,
+    hdr_tex: floki_mtl.Object,
+    mut active_counter_mask: u32,
+) needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    let total_probes = ddgi.volume.probe_count().to_u64()
+    let rays_per_probe = ddgi.volume.rays_per_probe().to_u64()
+    if total_probes == 0u64 || ddgi.states.len() < total_probes ||
+        ddgi.rays.len() < total_probes * rays_per_probe {
+        fail .Invalid { at: .Buffer }
+    }
+    let layout = DdgiAtlasLayout.from_volume(ddgi.volume)
+    fx_ensure_ddgi_atlases(session.memory.device, mut fx, layout)?
+
+    let vol_off = fx_cursor_write_bytes(mut cursor, fx_pack_ddgi_volume(ddgi.volume).view_of())?
+    let prm_off = fx_cursor_write_bytes(mut cursor, fx_pack_ddgi_params(ddgi.params).view_of())?
+    let ray_off = fx_cursor_write_slice(mut cursor, ddgi.rays.view_of(), DDGI_RAY_SAMPLE_BYTES)?
+    let st_off = fx_cursor_write_slice(mut cursor, ddgi.states.view_of(), DDGI_PROBE_STATE_RECORD_BYTES)?
+    let ap_off = fx_cursor_write_bytes(mut cursor, fx_pack_ddgi_apply(session.scene_extent, params, ddgi.apply_strength).view_of())?
+    let ub = fx.upload_buf.object
+    let cols = layout.probes_per_row.to_u64()
+    let rows = layout.probe_rows.to_u64()
+
+    let enc = present_begin_timed_compute(command, session.counter_sampler, 3)?
+    defer present_end_timed_compute(enc, session.counter_sampler, 3)
+    active_counter_mask = active_counter_mask | (1u32 << 3u32)
+
+    // 1. Update 8x8 octahedral irradiance atlas.
+    floki_mtl.RayMetal.bind_pipeline(enc, fx.pipes.ddgi_irrad)
+    floki_mtl.RayMetal.bind_buffer(enc, ub, vol_off, 0)
+    floki_mtl.RayMetal.bind_buffer(enc, ub, prm_off, 1)
+    floki_mtl.RayMetal.bind_buffer(enc, ub, ray_off, 2)
+    floki_mtl.RayMetal.bind_buffer(enc, ub, st_off, 3)
+    floki_mtl.Textures.bind_texture(enc, fx.ddgi_irrad_tex, 0)
+    floki_mtl.RayMetal.dispatch(
+        enc, floki_mtl.Size { width: cols, height: rows, depth: 1 },
+        floki_mtl.Size { width: 8, height: 8, depth: 1 },
+    )
+
+    // 2. Update 16x16 Chebyshev depth-moment visibility atlas.
+    floki_mtl.RayMetal.bind_pipeline(enc, fx.pipes.ddgi_vis)
+    floki_mtl.Textures.bind_texture(enc, fx.ddgi_vis_tex, 0)
+    floki_mtl.RayMetal.dispatch(
+        enc, floki_mtl.Size { width: cols, height: rows, depth: 1 },
+        floki_mtl.Size { width: 16, height: 16, depth: 1 },
+    )
+
+    // 3. Copy 1px octahedral wrap borders for both atlases.
+    floki_mtl.RayMetal.bind_pipeline(enc, fx.pipes.ddgi_borders)
+    floki_mtl.RayMetal.bind_buffer(enc, ub, vol_off, 0)
+    floki_mtl.Textures.bind_texture(enc, fx.ddgi_irrad_tex, 0)
+    floki_mtl.Textures.bind_texture(enc, fx.ddgi_vis_tex, 1)
+    floki_mtl.RayMetal.dispatch(
+        enc, floki_mtl.Size { width: cols, height: rows, depth: 1 },
+        floki_mtl.Size { width: 8, height: 8, depth: 1 },
+    )
+
+    // 4. Relocate probes away from geometry backfaces.
+    floki_mtl.RayMetal.bind_pipeline(enc, fx.pipes.ddgi_relocate)
+    floki_mtl.RayMetal.bind_buffer(enc, ub, vol_off, 0)
+    floki_mtl.RayMetal.bind_buffer(enc, ub, prm_off, 1)
+    floki_mtl.RayMetal.bind_buffer(enc, ub, ray_off, 2)
+    floki_mtl.RayMetal.bind_buffer(enc, ub, st_off, 3)
+    floki_mtl.RayMetal.dispatch(
+        enc, floki_mtl.Size { width: (total_probes + 63u64) / 64u64, height: 1, depth: 1 },
+        floki_mtl.Size { width: 64, height: 1, depth: 1 },
+    )
+
+    // 5. Evaluate `sample_ddgi_irradiance` onto resolved HDR pixels.
+    if ddgi.apply_strength > 0.0f32 {
+        floki_mtl.RayMetal.bind_pipeline(enc, fx.pipes.ddgi_apply)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, vol_off, 0)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, prm_off, 1)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, st_off, 2)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, ap_off, 3)
+        floki_mtl.Textures.bind_texture(enc, fx.ddgi_irrad_tex, 0)
+        floki_mtl.Textures.bind_texture(enc, fx.ddgi_vis_tex, 1)
+        floki_mtl.Textures.bind_texture(enc, fx.scene_depth_r32f, 2)
+        floki_mtl.Textures.bind_texture(enc, fx.scene_normal_rgba8, 3)
+        floki_mtl.Textures.bind_texture(enc, hdr_tex, 4)
+        present_dispatch_2d(enc, session.scene_extent.width.to_u64(), session.scene_extent.height.to_u64())
+    }
+}
+
+priv fn fx_pack_froxel_grid(u: FroxelGridUniforms) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(FROXEL_GRID_UNIFORMS_BYTES)
+    out.push_u32_le(u.grid_dims[0])
+    out.push_u32_le(u.grid_dims[1])
+    out.push_u32_le(u.grid_dims[2])
+    out.push_u32_le(u.local_volume_count)
+    push_vec4_le(mut out, u.inv_grid_dims[0], u.inv_grid_dims[1], u.inv_grid_dims[2], u.near_plane)
+    push_vec4_le(mut out, u.far_plane, u.log_far_over_near, u.inv_log_far_over_near, u.temporal_blend)
+    push_f32_le(mut out, u.halton_jitter[0])
+    push_f32_le(mut out, u.halton_jitter[1])
+    push_f32_le(mut out, u.halton_jitter[2])
+    out.push_u32_le(u.light_flags_packed)
+    out
+}
+
+priv fn fx_pack_froxel_cam(
+    scene_extent: floki_core.Extent,
+    params: MetalWorldFrameParams,
+    fr: view AppleFroxelFrameInput,
+) -> Vec<u8> {
+    let aspect = (scene_extent.width.to_f64() / std.f64.max(scene_extent.height.to_f64(), 1.0)).to_f32()
+    let c = params.camera
+    let vp = metal_revz_perspective(c.pos, c.forward, c.up, c.tan_half_fov, aspect, c.near_plane, c.far_plane)
+    let inv_vp = metal_mat4_inverse(vp)
+    let out = Vec.with_capacity<u8>(160u64)
+    push_mat4_le(mut out, inv_vp)
+    push_mat4_le(mut out, vp)
+    push_vec4_le(mut out, c.pos[0], c.pos[1], c.pos[2], fr.base_extinction)
+    push_vec4_le(mut out, fr.ambient_scatter[0], fr.ambient_scatter[1], fr.ambient_scatter[2], fr.height_fog_falloff)
+    out
+}
+
+/// Execute live Frostbite 160x90x64 3D Froxel Volumetrics (`cs_froxel_inject`,
+/// `cs_froxel_raymarch`, and `cs_froxel_apply` on real `MTLTextureType3D`, `Pass 4`).
+priv fn fx_encode_froxel(
+    session: AppleWorldPresenter,
+    mut fx: AppleFxState,
+    command: floki_mtl.Object,
+    mut cursor: FxUploadCursor,
+    fr: view AppleFroxelFrameInput,
+    params: MetalWorldFrameParams,
+    hdr_tex: floki_mtl.Object,
+    mut active_counter_mask: u32,
+) needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    // Clamp grid dims to our canonical 160x90x64 3D textures.
+    let u = fr.batch.uniforms
+    let gx = std.num.min(u.grid_dims[0], FROXEL_CANONICAL_WIDTH)
+    let gy = std.num.min(u.grid_dims[1], FROXEL_CANONICAL_HEIGHT)
+    let gz = std.num.min(u.grid_dims[2], FROXEL_CANONICAL_DEPTH)
+    u.grid_dims = [gx, gy, gz]
+    u.inv_grid_dims = [1.0f32 / gx.to_f32(), 1.0f32 / gy.to_f32(), 1.0f32 / gz.to_f32()]
+
+    let u_off = fx_cursor_write_bytes(mut cursor, fx_pack_froxel_grid(u).view_of())?
+    let cam_off = fx_cursor_write_bytes(mut cursor, fx_pack_froxel_cam(session.scene_extent, params, fr).view_of())?
+    let vol_off = fx_cursor_write_slice(mut cursor, fr.batch.volumes.view_of(), FROXEL_LOCAL_VOLUME_BYTES)?
+    let lgt_off = fx_cursor_write_slice(mut cursor, fr.batch.lights.view_of(), FROXEL_LIGHT_INPUT_BYTES)?
+    let ap_bytes = Vec.with_capacity<u8>(16u64)
+    ap_bytes.push_u32_le(session.scene_extent.width)
+    ap_bytes.push_u32_le(session.scene_extent.height)
+    push_f32_le(mut ap_bytes, u.near_plane)
+    push_f32_le(mut ap_bytes, u.far_plane)
+    let ap_off = fx_cursor_write_bytes(mut cursor, ap_bytes.view_of())?
+
+    let hist_tex = if fx.froxel_ping { fx.froxel_tex_a } else { fx.froxel_tex_b }
+    let curr_tex = if fx.froxel_ping { fx.froxel_tex_b } else { fx.froxel_tex_a }
+    fx.froxel_ping = !fx.froxel_ping
+    let ub = fx.upload_buf.object
+
+    let enc = present_begin_timed_compute(command, session.counter_sampler, 4)?
+    defer present_end_timed_compute(enc, session.counter_sampler, 4)
+    active_counter_mask = active_counter_mask | (1u32 << 4u32)
+
+    // 1. 3D froxel light + local volume + temporal reprojection inject (8x8x4 threadgroups).
+    floki_mtl.RayMetal.bind_pipeline(enc, fx.pipes.froxel_inject)
+    floki_mtl.RayMetal.bind_buffer(enc, ub, u_off, 0)
+    floki_mtl.RayMetal.bind_buffer(enc, ub, cam_off, 1)
+    floki_mtl.RayMetal.bind_buffer(enc, ub, vol_off, 2)
+    floki_mtl.RayMetal.bind_buffer(enc, ub, lgt_off, 3)
+    floki_mtl.Textures.bind_texture(enc, hist_tex, 0)
+    floki_mtl.Textures.bind_texture(enc, curr_tex, 1)
+    floki_mtl.RayMetal.dispatch(
+        enc,
+        floki_mtl.Size {
+            width: (gx.to_u64() + 7u64) / 8u64,
+            height: (gy.to_u64() + 7u64) / 8u64,
+            depth: (gz.to_u64() + 3u64) / 4u64,
+        },
+        floki_mtl.Size { width: 8, height: 8, depth: 4 },
+    )
+
+    // 2. Front-to-back analytical transmittance raymarch across all 64 Z slices.
+    floki_mtl.RayMetal.bind_pipeline(enc, fx.pipes.froxel_raymarch)
+    floki_mtl.RayMetal.bind_buffer(enc, ub, u_off, 0)
+    floki_mtl.Textures.bind_texture(enc, curr_tex, 0)
+    floki_mtl.Textures.bind_texture(enc, fx.froxel_integrated, 1)
+    present_dispatch_2d(enc, gx.to_u64(), gy.to_u64())
+
+    // 3. Apply trilinear 3D froxel scattering & transmittance onto HDR scene.
+    if fr.apply_to_hdr {
+        floki_mtl.RayMetal.bind_pipeline(enc, fx.pipes.froxel_apply)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, u_off, 0)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, ap_off, 1)
+        floki_mtl.Textures.bind_texture(enc, fx.froxel_integrated, 0)
+        floki_mtl.Textures.bind_texture(enc, fx.scene_depth_r32f, 1)
+        floki_mtl.Textures.bind_texture(enc, hdr_tex, 2)
+        present_dispatch_2d(enc, session.scene_extent.width.to_u64(), session.scene_extent.height.to_u64())
+    }
+}
+
+priv fn fx_encode_transparent_draws(
+    session: AppleWorldPresenter,
+    fx: view AppleFxState,
+    enc: floki_mtl.Object,
+    mut cursor: FxUploadCursor,
+    params: MetalWorldFrameParams,
+    tr: view AppleTransparentFrameInput,
+    opaque_hdr: floki_mtl.Object,
+) needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    if tr.batch.sorted_draws.is_empty() || tr.vertices.is_empty() || tr.indices.len() < 3u64 {
+        return
+    }
+    let aspect = (session.scene_extent.width.to_f64() / std.f64.max(session.scene_extent.height.to_f64(), 1.0)).to_f32()
+    let c = params.camera
+    let view_m = metal_view_matrix(c.pos, c.forward, c.up)
+    let vp = metal_revz_perspective(c.pos, c.forward, c.up, c.tan_half_fov, aspect, c.near_plane, c.far_plane)
+
+    let tu = tr.batch.uniforms
+    let u_bytes = Vec.with_capacity<u8>(TRANSPARENT_PASS_UNIFORMS_BYTES)
+    push_vec4_le(mut u_bytes, c.pos[0], c.pos[1], c.pos[2], c.near_plane)
+    push_vec4_le(mut u_bytes, c.forward[0], c.forward[1], c.forward[2], tu.time_s)
+    push_f32_le(mut u_bytes, 1.0f32 / std.f32.max(session.scene_extent.width.to_f32(), 1.0f32))
+    push_f32_le(mut u_bytes, 1.0f32 / std.f32.max(session.scene_extent.height.to_f32(), 1.0f32))
+    push_f32_le(mut u_bytes, 0.0f32)
+    push_f32_le(mut u_bytes, tu.refraction_uv_clamp)
+    u_bytes.push_u32_le(tr.batch.sorted_draws.len().to_u32())
+    u_bytes.push_u32_le(tu.refractive_count)
+    u_bytes.push_u32_le(tu.hologram_count)
+    u_bytes.push_u32_le(tu.flags)
+
+    let vc_bytes = Vec.with_capacity<u8>(160u64)
+    push_mat4_le(mut vc_bytes, vp)
+    push_mat4_le(mut vc_bytes, view_m)
+    push_vec4_le(mut vc_bytes, 0.14f32, 0.22f32, 0.36f32, 1.15f32)
+    push_vec4_le(mut vc_bytes, 0.32f32, 0.38f32, 0.48f32, 0.0f32)
+
+    let u_off = fx_cursor_write_bytes(mut cursor, u_bytes.view_of())?
+    let vc_off = fx_cursor_write_bytes(mut cursor, vc_bytes.view_of())?
+    let draw_off = fx_cursor_write_slice(mut cursor, tr.batch.sorted_draws.view_of(), TRANSPARENT_DRAW_INSTANCE_BYTES)?
+    let vert_off = fx_cursor_write_slice(mut cursor, tr.vertices.view_of(), 32u64)?
+    let idx_off = fx_cursor_write_slice(mut cursor, tr.indices.view_of(), 4u64)?
+    let ub = fx.upload_buf.object
+
+    // Render back-to-front sorted glass and hologram draws.
+    for di in 0u64..tr.batch.sorted_draws.len() {
+        let inst = tr.batch.sorted_draws[di]
+        let inst_off = draw_off + di * TRANSPARENT_DRAW_INSTANCE_BYTES
+        match inst.surface_mode() {
+            .RefractiveGlass => {
+                ApplePresentCalls.enc_set_pipeline(enc, fx.pipes.trans_glass)
+                ApplePresentCalls.enc_set_vertex_buf(enc, ub, vert_off, 0)
+                ApplePresentCalls.enc_set_vertex_buf(enc, ub, vc_off, 1)
+                ApplePresentCalls.enc_set_fragment_buf(enc, ub, u_off, 0)
+                ApplePresentCalls.enc_set_fragment_buf(enc, ub, vc_off, 1)
+                ApplePresentCalls.enc_set_fragment_buf(enc, ub, inst_off, 2)
+                ApplePresentCalls.enc_set_fragment_tex(enc, opaque_hdr, 0)
+                ApplePresentCalls.enc_set_fragment_tex(enc, fx.scene_depth_d32f, 1)
+                ApplePresentCalls.enc_set_fragment_tex(enc, fx.white_tex, 2)
+                ApplePresentCalls.enc_draw_indexed(
+                    enc, MTL_PRIMITIVE_TRIANGLE, tr.indices.len(), MTL_INDEX_UINT32, ub, idx_off, 1,
+                )
+            },
+            .AlphaBlended | .AdditiveHologram => {
+                ApplePresentCalls.enc_set_pipeline(enc, fx.pipes.trans_hologram)
+                ApplePresentCalls.enc_set_vertex_buf(enc, ub, vert_off, 0)
+                ApplePresentCalls.enc_set_vertex_buf(enc, ub, vc_off, 1)
+                ApplePresentCalls.enc_set_fragment_buf(enc, ub, u_off, 0)
+                ApplePresentCalls.enc_set_fragment_buf(enc, ub, inst_off, 2)
+                ApplePresentCalls.enc_draw_indexed(
+                    enc, MTL_PRIMITIVE_TRIANGLE, tr.indices.len(), MTL_INDEX_UINT32, ub, idx_off, 1,
+                )
+            },
+        }
+    }
+}
+
+priv fn fx_pack_hiz_uniforms(
+    plan: HiZPyramidPlan,
+    cam: HiZCullCamera,
+    meshlet_count: u32,
+    flags: u32,
+    frame_index: u32,
+) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(HIZ_CULL_UNIFORMS_BYTES)
+    push_vec4_le(mut out, cam.position[0], cam.position[1], cam.position[2], cam.near_plane)
+    push_f32_le(mut out, cam.proj_x)
+    push_f32_le(mut out, cam.proj_y)
+    out.push_u32_le(plan.base_width)
+    out.push_u32_le(plan.base_height)
+    out.push_u32_le(plan.mip_count)
+    out.push_u32_le(meshlet_count)
+    push_f32_le(mut out, 1.0f32)
+    push_f32_le(mut out, 1.0e-5f32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(flags)
+    out.push_u32_le(std.num.max(meshlet_count, 1u32))
+    out.push_u32_le(frame_index)
+    out
+}
+
+priv fn fx_pack_hiz_camera(cam: HiZCullCamera) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(144u64)
+    for i in 0u64..6u64 {
+        let pl = cam.frustum_planes[i]
+        push_vec4_le(mut out, pl[0], pl[1], pl[2], pl[3])
+    }
+    push_vec4_le(mut out, cam.right[0], cam.right[1], cam.right[2], 0.0f32)
+    push_vec4_le(mut out, cam.up[0], cam.up[1], cam.up[2], 0.0f32)
+    push_vec4_le(mut out, cam.forward[0], cam.forward[1], cam.forward[2], 0.0f32)
+    out
+}
+
+/// Build the full Reversed-Z min-depth Hi-Z mip pyramid on GPU (`cs_hiz_downsample_reversed_z`)
+/// and execute `cs_hiz_cull_pass1` + `cs_hiz_cull_pass2` (`Pass 2`).
+priv fn fx_encode_hiz_two_pass(
+    session: AppleWorldPresenter,
+    fx: view AppleFxState,
+    command: floki_mtl.Object,
+    mut cursor: FxUploadCursor,
+    hiz: view AppleHiZFrameInput,
+    frame_index: u32,
+    mut active_counter_mask: u32,
+) needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    if hiz.meshlets.is_empty() { return }
+    let plan = fx.hiz_plan
+    let ub = fx.upload_buf.object
+    let n = hiz.meshlets.len()
+
+    // Zero shared atomic draw/candidate counters before GPU dispatch.
+    let ctr_ptr = present_shared_ptr(fx.hiz_counters_buf.object, 1024u64)?
+    let ctr_u32 = std.ffi.MutPtr.from_raw<u32>(ctr_ptr.raw())
+    ctr_u32.write_at(0u64, 0u32)
+    ctr_u32.write_at(64u64, 0u32)
+    ctr_u32.write_at(128u64, 0u32)
+
+    // 1. Reduce Reversed-Z depth mip chain on GPU (`m = 1..mip_count-1`).
+    {
+        let enc = present_begin_timed_compute(command, session.counter_sampler, 2)?
+        defer present_end_timed_compute(enc, session.counter_sampler, 2)
+        active_counter_mask = active_counter_mask | (1u32 << 2u32)
+        floki_mtl.RayMetal.bind_pipeline(enc, fx.pipes.hiz_downsample)
+        for m in 1u32..plan.mip_count {
+            let md = plan.mips[m.to_u64()]
+            let db = Vec.with_capacity<u8>(32u64)
+            db.push_u32_le(md.src_width)
+            db.push_u32_le(md.src_height)
+            db.push_u32_le(md.dst_width)
+            db.push_u32_le(md.dst_height)
+            db.push_u32_le(md.odd_edge_mask)
+            db.push_u32_le(0u32)
+            db.push_u32_le(0u32)
+            db.push_u32_le(0u32)
+            let d_off = fx_cursor_write_bytes(mut cursor, db.view_of())?
+            let src_tex = if m == 1u32 { fx.scene_depth_r32f } else { fx.hiz_mip_scratch[(m - 1u32).to_u64()] }
+            let dst_tex = fx.hiz_mip_scratch[m.to_u64()]
+            floki_mtl.RayMetal.bind_buffer(enc, ub, d_off, 0)
+            floki_mtl.Textures.bind_texture(enc, src_tex, 0)
+            floki_mtl.Textures.bind_texture(enc, dst_tex, 1)
+            present_dispatch_2d(enc, md.dst_width.to_u64(), md.dst_height.to_u64())
+        }
+    }
+
+    // 2. Populate every mip level of `hiz_pyramid_tex` (`mipmapped: true`) in one blit encoder.
+    {
+        let .Some(benc) = floki_mtl.Metal.encoder(command) else { fail .Missing { at: .Encoder } }
+        defer floki_mtl.Metal.end(benc)
+        for m in 0u32..plan.mip_count {
+            let md = plan.mips[m.to_u64()]
+            let mw = md.dst_width.to_u64()
+            let mh = md.dst_height.to_u64()
+            let row_b = present_align_256(mw * 4u64)
+            let img_b = row_b * mh
+            let src_t = if m == 0u32 { fx.scene_depth_r32f } else { fx.hiz_mip_scratch[m.to_u64()] }
+            ApplePresentCalls.blit_tex_to_buf(
+                benc, src_t, 0, 0, MtlOrigin {}, floki_mtl.Size { width: mw, height: mh, depth: 1 },
+                fx.hiz_staging_buf.object, 0, row_b, img_b,
+            )
+            floki_mtl.Textures.copy_plane(
+                benc, fx.hiz_staging_buf.object, 0, row_b, img_b,
+                floki_mtl.Size { width: mw, height: mh, depth: 1 },
+                fx.hiz_pyramid_tex, 0, m.to_u64(), floki_mtl.Size { width: 0, height: 0, depth: 0 },
+            )
+        }
+    }
+
+    // 3. Execute Pass 1 & Pass 2 GPU-driven occlusion culling against `hiz_pyramid_tex`.
+    let u_off = fx_cursor_write_bytes(mut cursor, fx_pack_hiz_uniforms(plan, hiz.camera, n.to_u32(), hiz.flags, frame_index).view_of())?
+    let cam_off = fx_cursor_write_bytes(mut cursor, fx_pack_hiz_camera(hiz.camera).view_of())?
+    let m_off = fx_cursor_write_slice(mut cursor, hiz.meshlets.view_of(), HIZ_MESHLET_BOUNDS_BYTES)?
+    let draws_off = fx_cursor_reserve_zero(mut cursor, n * HIZ_INDIRECT_DRAW_CMD_BYTES)?
+    let cands_off = fx_cursor_reserve_zero(mut cursor, n * 4u64)?
+    let groups_x = (n + 63u64) / 64u64
+
+    {
+        let .Some(enc) = floki_mtl.RayMetal.compute_encoder(command) else {
+            fail .Missing { at: .Encoder }
+        }
+        defer floki_mtl.Metal.end(enc)
+        floki_mtl.RayMetal.bind_pipeline(enc, fx.pipes.hiz_cull_pass1)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, u_off, 0)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, cam_off, 1)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, m_off, 2)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, draws_off, 3)
+        floki_mtl.RayMetal.bind_buffer(enc, fx.hiz_counters_buf.object, 0, 4)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, cands_off, 5)
+        floki_mtl.RayMetal.bind_buffer(enc, fx.hiz_counters_buf.object, 256, 6)
+        floki_mtl.Textures.bind_texture(enc, fx.hiz_pyramid_tex, 0)
+        floki_mtl.RayMetal.dispatch(
+            enc, floki_mtl.Size { width: groups_x, height: 1, depth: 1 },
+            floki_mtl.Size { width: 64, height: 1, depth: 1 },
+        )
+
+        floki_mtl.RayMetal.bind_pipeline(enc, fx.pipes.hiz_cull_pass2)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, u_off, 0)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, cam_off, 1)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, m_off, 2)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, cands_off, 3)
+        floki_mtl.RayMetal.bind_buffer(enc, fx.hiz_counters_buf.object, 256, 4)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, draws_off, 5)
+        floki_mtl.RayMetal.bind_buffer(enc, fx.hiz_counters_buf.object, 512, 6)
+        floki_mtl.Textures.bind_texture(enc, fx.hiz_pyramid_tex, 0)
+        floki_mtl.RayMetal.dispatch(
+            enc, floki_mtl.Size { width: groups_x, height: 1, depth: 1 },
+            floki_mtl.Size { width: 64, height: 1, depth: 1 },
+        )
+    }
+}
+
+priv fn fx_read_hiz_counters(fx: view AppleFxState) -> (u32, u32)
+    needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    let ptr = present_shared_ptr(fx.hiz_counters_buf.object, 1024u64)?
+    let src = std.ffi.Ptr.from_raw<u32>(ptr.raw())
+    (src.read_at(0u64), src.read_at(128u64))
+}

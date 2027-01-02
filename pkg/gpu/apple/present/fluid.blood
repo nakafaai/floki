@@ -1,0 +1,271 @@
+/// Live Apple Silicon Metal 3.1 Screen-Space Fluid Rendering (SSFR) execution:
+/// Yu & Turk (2010) anisotropic ellipsoid splat (`R32Float` front depth +
+/// `R16Float` additive thickness using 0 B DRAM memoryless depth), Truong &
+/// Yuksel (2018) 2-pass separable Narrow-Range H + V depth smoothing, and
+/// Snell HDR refraction + Beer-Lambert RGB extinction + density self-shadow
+/// composite executing directly from `pkg/gpu/world/fluid/metal_shaders.blood`.
+namespace floki_gpu
+
+/// Linear 256-byte aligned cursor writing dynamic FX payloads into UMA shared memory.
+@derive(Copy)
+priv struct FxUploadCursor {
+    raw_base: u64
+    cap: u64
+    cursor: u64
+}
+
+priv fn fx_cursor_new(buffer: floki_mtl.Object, cap: u64) -> FxUploadCursor
+    needs { ApplePresentHost } fails { floki_pass.MetalError } {
+    let ptr = present_shared_ptr(buffer, cap)?
+    let raw = ptr.raw()
+    if raw > std.u64.MAX - cap { fail .Invalid { at: .Contents } }
+    FxUploadCursor { raw_base: raw, cap, cursor: 0u64 }
+}
+
+priv fn fx_cursor_write_bytes(mut c: FxUploadCursor, data: [u8]) -> u64
+    needs { std.Unsafe } fails { floki_pass.MetalError } {
+    let off = present_align_256(c.cursor)
+    let len = std.num.max(data.len(), 16u64)
+    if off > c.cap || len > c.cap - off { fail .Invalid { at: .Buffer } }
+    if !data.is_empty() {
+        if !present_raw_write_bytes(c.raw_base + off, c.cap - off, data) {
+            fail .Invalid { at: .Contents }
+        }
+    }
+    c.cursor = off + len
+    off
+}
+
+priv fn fx_cursor_write_slice<T: Copy>(mut c: FxUploadCursor, items: [T], elem_bytes: u64) -> u64
+    needs { std.Unsafe } fails { floki_pass.MetalError } {
+    let off = present_align_256(c.cursor)
+    let bytes = items.len() * elem_bytes
+    let span = std.num.max(bytes, 64u64)
+    if off > c.cap || span > c.cap - off { fail .Invalid { at: .Buffer } }
+    if !items.is_empty() {
+        let out = std.ffi.MutPtr.from_raw<T>(c.raw_base + off)
+        for i in 0u64..items.len() { out.write_at(i, items[i]) }
+    } else {
+        let zeros: [u8; 64] = [0u8; 64]
+        if !present_raw_write_bytes(c.raw_base + off, c.cap - off, zeros) {
+            fail .Invalid { at: .Contents }
+        }
+    }
+    c.cursor = off + span
+    off
+}
+
+priv fn fx_cursor_reserve_zero(mut c: FxUploadCursor, bytes: u64) -> u64
+    needs { std.Unsafe } fails { floki_pass.MetalError } {
+    let off = present_align_256(c.cursor)
+    let span = present_align_256(std.num.max(bytes, 64u64))
+    if off > c.cap || span > c.cap - off { fail .Invalid { at: .Buffer } }
+    let z64: [u8; 64] = [0u8; 64]
+    let pos = 0u64
+    while pos < span {
+        let chunk = std.num.min(64u64, span - pos)
+        if !present_raw_write_bytes(c.raw_base + off + pos, c.cap - off - pos, z64[0..chunk]) {
+            fail .Invalid { at: .Contents }
+        }
+        pos += chunk
+    }
+    c.cursor = off + span
+    off
+}
+
+priv fn fx_pack_fluid_uniforms(u: FluidPassUniforms) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(FLUID_PASS_UNIFORMS_BYTES)
+    push_f32_le(mut out, u.viewport_size[0])
+    push_f32_le(mut out, u.viewport_size[1])
+    push_f32_le(mut out, u.inv_viewport[0])
+    push_f32_le(mut out, u.inv_viewport[1])
+    push_f32_le(mut out, u.focal_px)
+    push_f32_le(mut out, u.near_plane)
+    push_f32_le(mut out, u.far_plane)
+    push_f32_le(mut out, u.narrow_range_eps)
+    push_f32_le(mut out, u.filter_radius_world)
+    out.push_u32_le(u.max_kernel_px)
+    out.push_u32_le(u.particle_count)
+    out.push_u32_le(u.preset_id)
+    push_f32_le(mut out, u.light_dir[0])
+    push_f32_le(mut out, u.light_dir[1])
+    push_f32_le(mut out, u.light_dir[2])
+    push_f32_le(mut out, u.thickness_scale)
+    out
+}
+
+priv fn fx_pack_fluid_preset(p: FluidOpticalPreset) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(FLUID_OPTICAL_PRESET_BYTES)
+    push_f32_le(mut out, p.sigma_a[0])
+    push_f32_le(mut out, p.sigma_a[1])
+    push_f32_le(mut out, p.sigma_a[2])
+    push_f32_le(mut out, p.ior)
+    push_f32_le(mut out, p.roughness)
+    push_f32_le(mut out, p.f0)
+    push_f32_le(mut out, p.scatter_color[0])
+    push_f32_le(mut out, p.scatter_color[1])
+    push_f32_le(mut out, p.scatter_color[2])
+    push_f32_le(mut out, p.scatter_strength)
+    push_f32_le(mut out, p.density_shadow_scale)
+    push_f32_le(mut out, p.refraction_strength)
+    out
+}
+
+priv fn fx_pack_fluid_camera(
+    scene_extent: floki_core.Extent,
+    params: MetalWorldFrameParams,
+) -> Vec<u8> {
+    let aspect = (scene_extent.width.to_f64() / std.f64.max(scene_extent.height.to_f64(), 1.0)).to_f32()
+    let c = params.camera
+    let l: view MetalWorldLighting = params.lighting
+    let view_m = metal_view_matrix(c.pos, c.forward, c.up)
+    let proj_m = metal_revz_proj_rh(c.tan_half_fov, aspect, c.near_plane, c.far_plane)
+    let inv_proj = metal_mat4_inverse(proj_m)
+    let out = Vec.with_capacity<u8>(208u64)
+    push_mat4_le(mut out, view_m)
+    push_mat4_le(mut out, proj_m)
+    push_mat4_le(mut out, inv_proj)
+    push_vec4_le(
+        mut out,
+        l.dir_color[0] * l.dir_intensity,
+        l.dir_color[1] * l.dir_intensity,
+        l.dir_color[2] * l.dir_intensity,
+        std.f32.max(l.ibl_intensity * 0.45f32, 0.12f32),
+    )
+    out
+}
+
+/// Encode all 4 live Metal 3.1 SSFR stages (Pass 5 Anisotropic Splat -> Pass 6 fused
+/// serial compute Narrow-Range H -> Narrow-Range V -> Optical Composite) between TBDR
+/// VisBuf Resolve and Bloom. Returns `dst_hdr` and sets counter bits `5..=6`.
+priv fn fx_encode_fluid_ssfr(
+    session: AppleWorldPresenter,
+    fx: view AppleFxState,
+    command: floki_mtl.Object,
+    mut cursor: FxUploadCursor,
+    batch: view FluidSplatBatch,
+    params: MetalWorldFrameParams,
+    src_hdr: floki_mtl.Object,
+    dst_hdr: floki_mtl.Object,
+    mut active_counter_mask: u32,
+) -> floki_mtl.Object needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    if batch.splats.is_empty() { return src_hdr }
+    let w = session.scene_extent.width.to_u64()
+    let h = session.scene_extent.height.to_u64()
+
+    // Ensure viewport and focal length match exact scene_extent.
+    let u = batch.uniforms
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    u.viewport_size = [wf, hf]
+    u.inv_viewport = [1.0f32 / wf, 1.0f32 / hf]
+    u.focal_px = (0.5f32 * hf) / std.f32.max(params.camera.tan_half_fov, 1e-4f32)
+    u.near_plane = params.camera.near_plane
+    u.far_plane = params.camera.far_plane
+    u.particle_count = batch.splats.len().to_u32()
+
+    let u_off = fx_cursor_write_bytes(mut cursor, fx_pack_fluid_uniforms(u).view_of())?
+    let p_off = fx_cursor_write_bytes(mut cursor, fx_pack_fluid_preset(batch.preset).view_of())?
+    let cam_off = fx_cursor_write_bytes(mut cursor, fx_pack_fluid_camera(session.scene_extent, params).view_of())?
+    let splat_off = fx_cursor_write_slice(mut cursor, batch.splats.view_of(), FLUID_SPLAT_PARTICLE_BYTES)?
+    let ub = fx.upload_buf.object
+
+    // Pass 5: Single-encoder Yu & Turk anisotropic ellipsoid splat (front depth + additive thickness).
+    {
+        let .Some(rp) = ApplePresentCalls.new_render_pass_desc(ApplePresentCalls.render_pass_class()) else {
+            fail .Missing { at: .Encoder }
+        }
+        let .Some(cats) = ApplePresentCalls.color_attachments(rp) else { fail .Missing { at: .Encoder } }
+        let .Some(ca0) = floki_mtl.Collection.item(cats, 0) else { fail .Missing { at: .Encoder } }
+        let .Some(ca1) = floki_mtl.Collection.item(cats, 1) else { fail .Missing { at: .Encoder } }
+        let .Some(da) = ApplePresentCalls.rp_depth_attachment(rp) else { fail .Missing { at: .Encoder } }
+
+        let zero_c = MtlClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 }
+        ApplePresentCalls.att_set_texture(ca0, fx.fluid_depth_a)
+        ApplePresentCalls.att_set_load(ca0, MTL_LOAD_CLEAR)
+        ApplePresentCalls.att_set_store(ca0, MTL_STORE_STORE)
+        ApplePresentCalls.att_set_clear_color(ca0, move zero_c)
+
+        let zero_t = MtlClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 }
+        ApplePresentCalls.att_set_texture(ca1, fx.fluid_thickness)
+        ApplePresentCalls.att_set_load(ca1, MTL_LOAD_CLEAR)
+        ApplePresentCalls.att_set_store(ca1, MTL_STORE_STORE)
+        ApplePresentCalls.att_set_clear_color(ca1, move zero_t)
+
+        // Reuse 0 B DRAM memoryless depth attachment for front-most splat Z-test.
+        ApplePresentCalls.att_set_texture(da, session.targets.depth_memless)
+        ApplePresentCalls.att_set_load(da, MTL_LOAD_CLEAR)
+        ApplePresentCalls.att_set_store(da, MTL_STORE_DONT_CARE)
+        ApplePresentCalls.att_set_clear_depth(da, 0.0)
+        present_attach_render_counters(rp, session.counter_sampler, 5, false)
+        active_counter_mask = active_counter_mask | (1u32 << 5u32)
+
+        let .Some(enc) = ApplePresentCalls.render_encoder(command, rp) else {
+            fail .Missing { at: .Encoder }
+        }
+        defer floki_mtl.Metal.end(enc)
+        let vp = MtlViewport {
+            origin_x: 0.0, origin_y: 0.0, width: w.to_f64(), height: h.to_f64(), znear: 0.0, zfar: 1.0,
+        }
+        let sc = MtlScissorRect { x: 0, y: 0, width: w, height: h }
+        ApplePresentCalls.enc_set_viewport(enc, move vp)
+        ApplePresentCalls.enc_set_scissor(enc, move sc)
+        ApplePresentCalls.enc_set_cull(enc, MTL_CULL_NONE)
+        ApplePresentCalls.enc_set_vertex_buf(enc, ub, u_off, 0)
+        ApplePresentCalls.enc_set_vertex_buf(enc, ub, cam_off, 1)
+        ApplePresentCalls.enc_set_vertex_buf(enc, ub, splat_off, 2)
+        ApplePresentCalls.enc_set_fragment_buf(enc, ub, u_off, 0)
+        ApplePresentCalls.enc_set_fragment_tex(enc, fx.scene_depth_r32f, 0)
+
+        // Subpass 5A: Front-most linear eye depth (`R32Float`) with Reverse-Z depth write.
+        ApplePresentCalls.enc_set_pipeline(enc, fx.pipes.fluid_splat_depth)
+        ApplePresentCalls.enc_set_depth(enc, session.pipelines.depth_revz_write)
+        ApplePresentCalls.enc_draw_indexed(
+            enc, MTL_PRIMITIVE_TRIANGLE, 6, MTL_INDEX_UINT32,
+            fx.quad_indices.object, 0, batch.splats.len(),
+        )
+
+        // Subpass 5B: Additive optical thickness (`R16Float`) across all overlapping splats.
+        ApplePresentCalls.enc_set_pipeline(enc, fx.pipes.fluid_splat_thick)
+        ApplePresentCalls.enc_set_depth(enc, session.pipelines.depth_always_nowrite)
+        ApplePresentCalls.enc_draw_indexed(
+            enc, MTL_PRIMITIVE_TRIANGLE, 6, MTL_INDEX_UINT32,
+            fx.quad_indices.object, 0, batch.splats.len(),
+        )
+    }
+
+    // Pass 6: Single serial Metal 3.1 compute encoder fusing Truong & Yuksel (2018)
+    // Narrow-Range H -> Narrow-Range V -> Snell + Beer-Lambert + GGX Optical Composite.
+    // Serial dispatch guarantees texture hazards between dispatches without encoder flush cost.
+    {
+        let enc = present_begin_timed_compute(command, session.counter_sampler, 6)?
+        defer present_end_timed_compute(enc, session.counter_sampler, 6)
+        active_counter_mask = active_counter_mask | (1u32 << 6u32)
+
+        // 6A: Narrow-Range Horizontal (`fluid_depth_a` -> `fluid_depth_b`).
+        floki_mtl.RayMetal.bind_pipeline(enc, fx.pipes.fluid_nr_h)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, u_off, 0)
+        floki_mtl.Textures.bind_texture(enc, fx.fluid_depth_a, 0)
+        floki_mtl.Textures.bind_texture(enc, fx.fluid_depth_b, 1)
+        present_dispatch_2d(enc, w, h)
+
+        // 6B: Narrow-Range Vertical (`fluid_depth_b` -> `fluid_depth_a`).
+        floki_mtl.RayMetal.bind_pipeline(enc, fx.pipes.fluid_nr_v)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, u_off, 0)
+        floki_mtl.Textures.bind_texture(enc, fx.fluid_depth_b, 0)
+        floki_mtl.Textures.bind_texture(enc, fx.fluid_depth_a, 1)
+        present_dispatch_2d(enc, w, h)
+
+        // 6C: Optical Composite (Snell refraction + Beer-Lambert RGB + GGX + density self-shadow).
+        floki_mtl.RayMetal.bind_pipeline(enc, fx.pipes.fluid_composite)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, u_off, 0)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, p_off, 1)
+        floki_mtl.RayMetal.bind_buffer(enc, ub, cam_off, 2)
+        floki_mtl.Textures.bind_texture(enc, fx.fluid_depth_a, 0)
+        floki_mtl.Textures.bind_texture(enc, fx.fluid_thickness, 1)
+        floki_mtl.Textures.bind_texture(enc, src_hdr, 2)
+        floki_mtl.Textures.bind_texture(enc, dst_hdr, 3)
+        present_dispatch_2d(enc, w, h)
+    }
+    dst_hdr
+}

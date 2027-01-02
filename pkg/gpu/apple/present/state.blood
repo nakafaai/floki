@@ -1,0 +1,554 @@
+/// Persistent Metal 3.1 pipeline state objects (PSOs), private GPU textures
+/// (`R32Float` fluid ping-pong, `R16Float` thickness, DDGI octahedral atlases,
+/// real `160x90x64` `MTLTextureType3D` Froxel textures, Reversed-Z mipmapped
+/// Hi-Z pyramid, scene depth/normal scratch), cached MSDF atlas, static quad/cube
+/// index buffers, and reusable UMA shared FX scratch buffers for `AppleWorldPresenter`.
+namespace floki_gpu
+
+priv const FX_UPLOAD_MIN_BYTES: u64 = 1048576u64
+
+priv struct AppleFxPipelines {
+    // Scene depth/normal + MSDF HUD + DebugGizmo
+    scene_depth_norm: floki_mtl.Object
+    msdf_hud: floki_mtl.Object
+    debug_gizmo: floki_mtl.Object
+    hdr_copy: floki_mtl.Object
+    // Fluid SSFR (Yu & Turk splat + Truong & Yuksel Narrow-Range H/V + composite)
+    fluid_splat_depth: floki_mtl.Object
+    fluid_splat_thick: floki_mtl.Object
+    fluid_nr_h: floki_mtl.Object
+    fluid_nr_v: floki_mtl.Object
+    fluid_composite: floki_mtl.Object
+    // GPU VFX (particles alpha/additive, ribbons, oriented-box decals)
+    vfx_particle_alpha: floki_mtl.Object
+    vfx_particle_add: floki_mtl.Object
+    vfx_ribbon: floki_mtl.Object
+    vfx_decal: floki_mtl.Object
+    // 2D Sprite / Tilemap / Light2D Radiance Cascades
+    sprite2d: floki_mtl.Object
+    tilemap2d: floki_mtl.Object
+    light2d_radiance: floki_mtl.Object
+    // G7-6a: DDGI, 3D Froxel, Forward+ Refractive Glass/Hologram, Two-Pass Hi-Z
+    ddgi_irrad: floki_mtl.Object
+    ddgi_vis: floki_mtl.Object
+    ddgi_borders: floki_mtl.Object
+    ddgi_relocate: floki_mtl.Object
+    ddgi_apply: floki_mtl.Object
+    froxel_inject: floki_mtl.Object
+    froxel_raymarch: floki_mtl.Object
+    froxel_apply: floki_mtl.Object
+    trans_glass: floki_mtl.Object
+    trans_hologram: floki_mtl.Object
+    hiz_downsample: floki_mtl.Object
+    hiz_cull_pass1: floki_mtl.Object
+    hiz_cull_pass2: floki_mtl.Object
+}
+
+priv struct AppleFxState {
+    pipes: AppleFxPipelines
+    // Optional scene depth/normal extraction (primary TBDR remains 0 B memoryless)
+    scene_depth_d32f: floki_mtl.Object
+    scene_depth_r32f: floki_mtl.Object
+    scene_normal_rgba8: floki_mtl.Object
+    // Fluid SSFR targets at scene_extent
+    fluid_depth_a: floki_mtl.Object
+    fluid_depth_b: floki_mtl.Object
+    fluid_thickness: floki_mtl.Object
+    // Real 3D 160x90x64 Froxel Volumetrics textures (history ping-pong + integrated)
+    froxel_tex_a: floki_mtl.Object
+    froxel_tex_b: floki_mtl.Object
+    froxel_integrated: floki_mtl.Object
+    froxel_3d_depth: u32
+    froxel_ping: bool
+    // DDGI octahedral irradiance (RGBA16F) + visibility (RG16F) atlases
+    ddgi_irrad_tex: floki_mtl.Object
+    ddgi_vis_tex: floki_mtl.Object
+    ddgi_irrad_w: u32
+    ddgi_irrad_h: u32
+    ddgi_vis_w: u32
+    ddgi_vis_h: u32
+    // Reversed-Z mipmapped Hi-Z pyramid + per-mip scratch textures + copy buffer
+    hiz_plan: HiZPyramidPlan
+    hiz_pyramid_tex: floki_mtl.Object
+    hiz_mip_count: u32
+    hiz_mip_scratch: Vec<floki_mtl.Object>
+    hiz_staging_buf: floki_mtl.Buffer
+    // 2D Radiance Cascades target + 1x1 white fallback texture + cached MSDF atlas
+    sprite2d_rad_tex: floki_mtl.Object
+    white_tex: floki_mtl.Object
+    msdf_tex: Option<floki_mtl.Object>
+    msdf_atlas_rev: u64
+    msdf_atlas_ref: GpuMsdfAtlasRef
+    // Static quad (6 u32) & cube (36 u32) index buffers + UMA shared FX scratch
+    quad_indices: floki_mtl.Buffer
+    cube_indices: floki_mtl.Buffer
+    upload_buf: floki_mtl.Buffer
+    upload_cap: u64
+    hiz_counters_buf: floki_mtl.Buffer
+}
+
+priv fn fx_upload_rgba8_tex2d(
+    memory: floki_mtl.MetalMemory,
+    queue: floki_mtl.Object,
+    mut cost: floki_mtl.Reservation,
+    width: u64,
+    height: u64,
+    rgba8: [u8],
+) -> floki_mtl.Object needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    if !(std.os.target() is .MacOs) { fail .UnsupportedHost }
+    if width == 0u64 || height == 0u64 || rgba8.len() < width * height * 4u64 {
+        fail .Invalid { at: .Surface }
+    }
+    let src_row = width * 4u64
+    let dst_row = present_align_256(src_row)
+    let total = dst_row * height
+    let staging = floki_mtl.metal_buffer(memory, mut cost, total, floki_mtl.SHARED, .Surface)?
+    defer {
+        floki_mtl.Runtime.release(staging.object)
+        if cost.owned >= staging.allocation { cost.owned -= staging.allocation } else { cost.owned = 0 }
+    }
+    let dst_ptr = present_shared_ptr(staging.object, total)?
+    let dst_raw = dst_ptr.raw()
+    if dst_raw > std.u64.MAX - total { fail .Invalid { at: .Surface } }
+    for y in 0u64..height {
+        if !present_raw_write_bytes(dst_raw + y * dst_row, dst_row, rgba8[(y * src_row)..((y + 1u64) * src_row)]) {
+            fail .Invalid { at: .Surface }
+        }
+    }
+    let tex = present_alloc_mtl_tex2d(
+        memory.device, MTL_FMT_RGBA8_UNORM, width, height, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_READ,
+    )?
+    errdefer floki_mtl.Runtime.release(tex)
+    let cmd = floki_mtl.owned_command(queue)?
+    defer floki_mtl.Runtime.release(cmd)
+    {
+        let .Some(enc) = floki_mtl.Metal.encoder(cmd) else { fail .Missing { at: .Encoder } }
+        defer floki_mtl.Metal.end(enc)
+        let sz = floki_mtl.Size { width, height, depth: 1 }
+        let orig = floki_mtl.Size { width: 0, height: 0, depth: 0 }
+        floki_mtl.Textures.copy_plane(
+            enc, staging.object, 0, dst_row, total, move sz, tex, 0, 0, move orig,
+        )
+    }
+    floki_mtl.Metal.commit(cmd)
+    floki_mtl.render_wait(cmd)?
+    tex
+}
+
+priv fn fx_compile_pipelines(device: floki_mtl.Object) -> AppleFxPipelines
+    needs { ApplePresentHost } fails { floki_pass.MetalError } {
+    // 1. Presenter overlay library (scene depth/norm + MSDF + DebugGizmo)
+    let ov_lib = floki_mtl.metal_library(device, apple_fx_overlay_metal_source(), false)?
+    defer floki_mtl.Runtime.release(ov_lib)
+    let scene_depth_norm = present_build_render_pso_blend(
+        device, ov_lib, APPLE_FX_ENTRY_DEPTH_NORM_VS, .Some(APPLE_FX_ENTRY_DEPTH_NORM_FS),
+        MTL_FMT_R32_FLOAT, MTL_COLOR_WRITE_ALL, .Opaque,
+        MTL_FMT_RGBA8_UNORM, MTL_COLOR_WRITE_ALL, .Opaque,
+        MTL_FMT_DEPTH32_FLOAT,
+    )?
+    errdefer floki_mtl.Runtime.release(scene_depth_norm)
+    let msdf_hud = present_build_render_pso_blend(
+        device, ov_lib, APPLE_FX_ENTRY_MSDF_VS, .Some(APPLE_FX_ENTRY_MSDF_FS),
+        MTL_FMT_BGRA8_UNORM, MTL_COLOR_WRITE_ALL, .StraightAlpha,
+        0, 0, .Opaque, 0,
+    )?
+    errdefer floki_mtl.Runtime.release(msdf_hud)
+    let debug_gizmo = present_build_render_pso_blend(
+        device, ov_lib, APPLE_FX_ENTRY_GIZMO_VS, .Some(APPLE_FX_ENTRY_GIZMO_FS),
+        MTL_FMT_RGBA16_FLOAT, MTL_COLOR_WRITE_ALL, .StraightAlpha,
+        0, 0, .Opaque, 0,
+    )?
+    errdefer floki_mtl.Runtime.release(debug_gizmo)
+    let hdr_copy = floki_mtl.metal_pipeline(device, ov_lib, APPLE_FX_ENTRY_HDR_COPY_CS)?
+    errdefer floki_mtl.Runtime.release(hdr_copy)
+
+    // 2. Canonical Fluid SSFR library (`pkg/gpu/world/fluid/metal_shaders.blood`)
+    let fl_lib = floki_mtl.metal_library(device, gpu_fluid_metal_source(), false)?
+    defer floki_mtl.Runtime.release(fl_lib)
+    let fluid_splat_depth = present_build_render_pso_blend(
+        device, fl_lib, GPU_FLUID_ENTRY_SPLAT_VS, .Some(GPU_FLUID_ENTRY_SPLAT_FS),
+        MTL_FMT_R32_FLOAT, MTL_COLOR_WRITE_ALL, .Opaque,
+        MTL_FMT_R16_FLOAT, MTL_COLOR_WRITE_NONE, .Opaque,
+        MTL_FMT_DEPTH32_FLOAT,
+    )?
+    errdefer floki_mtl.Runtime.release(fluid_splat_depth)
+    let fluid_splat_thick = present_build_render_pso_blend(
+        device, fl_lib, GPU_FLUID_ENTRY_SPLAT_VS, .Some(GPU_FLUID_ENTRY_SPLAT_FS),
+        MTL_FMT_R32_FLOAT, MTL_COLOR_WRITE_NONE, .Opaque,
+        MTL_FMT_R16_FLOAT, MTL_COLOR_WRITE_ALL, .Additive,
+        MTL_FMT_DEPTH32_FLOAT,
+    )?
+    errdefer floki_mtl.Runtime.release(fluid_splat_thick)
+    let fluid_nr_h = floki_mtl.metal_pipeline(device, fl_lib, GPU_FLUID_ENTRY_FILTER_H_CS)?
+    errdefer floki_mtl.Runtime.release(fluid_nr_h)
+    let fluid_nr_v = floki_mtl.metal_pipeline(device, fl_lib, GPU_FLUID_ENTRY_FILTER_V_CS)?
+    errdefer floki_mtl.Runtime.release(fluid_nr_v)
+    let fluid_composite = floki_mtl.metal_pipeline(device, fl_lib, GPU_FLUID_ENTRY_COMPOSITE_CS)?
+    errdefer floki_mtl.Runtime.release(fluid_composite)
+
+    // 3. Canonical GPU VFX library (`pkg/gpu/world/vfx/shaders.blood`)
+    let vfx_lib = floki_mtl.metal_library(device, gpu_vfx_metal_source(), false)?
+    defer floki_mtl.Runtime.release(vfx_lib)
+    let vfx_particle_alpha = present_build_render_pso_blend(
+        device, vfx_lib, GPU_VFX_ENTRY_PARTICLE_VS, .Some(GPU_VFX_ENTRY_PARTICLE_FS),
+        MTL_FMT_RGBA16_FLOAT, MTL_COLOR_WRITE_ALL, .PremultipliedAlpha,
+        0, 0, .Opaque, 0,
+    )?
+    errdefer floki_mtl.Runtime.release(vfx_particle_alpha)
+    let vfx_particle_add = present_build_render_pso_blend(
+        device, vfx_lib, GPU_VFX_ENTRY_PARTICLE_VS, .Some(GPU_VFX_ENTRY_PARTICLE_FS),
+        MTL_FMT_RGBA16_FLOAT, MTL_COLOR_WRITE_ALL, .Additive,
+        0, 0, .Opaque, 0,
+    )?
+    errdefer floki_mtl.Runtime.release(vfx_particle_add)
+    let vfx_ribbon = present_build_render_pso_blend(
+        device, vfx_lib, GPU_VFX_ENTRY_RIBBON_VS, .Some(GPU_VFX_ENTRY_RIBBON_FS),
+        MTL_FMT_RGBA16_FLOAT, MTL_COLOR_WRITE_ALL, .PremultipliedAlpha,
+        0, 0, .Opaque, 0,
+    )?
+    errdefer floki_mtl.Runtime.release(vfx_ribbon)
+    let vfx_decal = present_build_render_pso_blend(
+        device, vfx_lib, GPU_VFX_ENTRY_DECAL_VS, .Some(GPU_VFX_ENTRY_DECAL_FS),
+        MTL_FMT_RGBA16_FLOAT, MTL_COLOR_WRITE_ALL, .StraightAlpha,
+        0, 0, .Opaque, 0,
+    )?
+    errdefer floki_mtl.Runtime.release(vfx_decal)
+
+    // 4. Canonical Sprite2D / Tilemap / Light2D library (`pkg/gpu/world/sprite2d/shaders.blood`)
+    let s2d_lib = floki_mtl.metal_library(device, gpu_sprite2d_metal_source(), false)?
+    defer floki_mtl.Runtime.release(s2d_lib)
+    let sprite2d = present_build_render_pso_blend(
+        device, s2d_lib, GPU_SPRITE2D_ENTRY_SPRITE_VS, .Some(GPU_SPRITE2D_ENTRY_SPRITE_FS),
+        MTL_FMT_RGBA16_FLOAT, MTL_COLOR_WRITE_ALL, .StraightAlpha,
+        0, 0, .Opaque, 0,
+    )?
+    errdefer floki_mtl.Runtime.release(sprite2d)
+    let tilemap2d = present_build_render_pso_blend(
+        device, s2d_lib, GPU_SPRITE2D_ENTRY_TILEMAP_VS, .Some(GPU_SPRITE2D_ENTRY_TILEMAP_FS),
+        MTL_FMT_RGBA16_FLOAT, MTL_COLOR_WRITE_ALL, .StraightAlpha,
+        0, 0, .Opaque, 0,
+    )?
+    errdefer floki_mtl.Runtime.release(tilemap2d)
+    let light2d_radiance = floki_mtl.metal_pipeline(device, s2d_lib, GPU_SPRITE2D_ENTRY_RADIANCE_CS)?
+    errdefer floki_mtl.Runtime.release(light2d_radiance)
+
+    // 5. Canonical DDGI library + `cs_ddgi_apply`
+    let ddgi_lib = floki_mtl.metal_library(device, apple_ddgi_apply_metal_source(), false)?
+    defer floki_mtl.Runtime.release(ddgi_lib)
+    let ddgi_irrad = floki_mtl.metal_pipeline(device, ddgi_lib, DDGI_ENTRY_IRRADIANCE_CS)?
+    errdefer floki_mtl.Runtime.release(ddgi_irrad)
+    let ddgi_vis = floki_mtl.metal_pipeline(device, ddgi_lib, DDGI_ENTRY_VISIBILITY_CS)?
+    errdefer floki_mtl.Runtime.release(ddgi_vis)
+    let ddgi_borders = floki_mtl.metal_pipeline(device, ddgi_lib, DDGI_ENTRY_BORDER_COPY_CS)?
+    errdefer floki_mtl.Runtime.release(ddgi_borders)
+    let ddgi_relocate = floki_mtl.metal_pipeline(device, ddgi_lib, DDGI_ENTRY_RELOCATE_CS)?
+    errdefer floki_mtl.Runtime.release(ddgi_relocate)
+    let ddgi_apply = floki_mtl.metal_pipeline(device, ddgi_lib, APPLE_FX_ENTRY_DDGI_APPLY_CS)?
+    errdefer floki_mtl.Runtime.release(ddgi_apply)
+
+    // 6. Canonical 3D Froxel library + `cs_froxel_apply`
+    let fr_lib = floki_mtl.metal_library(device, apple_froxel_apply_metal_source(), false)?
+    defer floki_mtl.Runtime.release(fr_lib)
+    let froxel_inject = floki_mtl.metal_pipeline(device, fr_lib, FROXEL_ENTRY_INJECT_CS)?
+    errdefer floki_mtl.Runtime.release(froxel_inject)
+    let froxel_raymarch = floki_mtl.metal_pipeline(device, fr_lib, FROXEL_ENTRY_RAYMARCH_CS)?
+    errdefer floki_mtl.Runtime.release(froxel_raymarch)
+    let froxel_apply = floki_mtl.metal_pipeline(device, fr_lib, APPLE_FX_ENTRY_FROXEL_APPLY_CS)?
+    errdefer floki_mtl.Runtime.release(froxel_apply)
+
+    // 7. Canonical Forward+ Refractive Glass & Hologram library
+    let tr_lib = floki_mtl.metal_library(device, gpu_transparent_metal_source(), false)?
+    defer floki_mtl.Runtime.release(tr_lib)
+    let trans_glass = present_build_render_pso_blend(
+        device, tr_lib, TRANSPARENT_ENTRY_VS, .Some(TRANSPARENT_ENTRY_GLASS_FS),
+        MTL_FMT_RGBA16_FLOAT, MTL_COLOR_WRITE_ALL, .Opaque,
+        0, 0, .Opaque, 0,
+    )?
+    errdefer floki_mtl.Runtime.release(trans_glass)
+    let trans_hologram = present_build_render_pso_blend(
+        device, tr_lib, TRANSPARENT_ENTRY_VS, .Some(TRANSPARENT_ENTRY_HOLOGRAM_FS),
+        MTL_FMT_RGBA16_FLOAT, MTL_COLOR_WRITE_ALL, .PremultipliedAlpha,
+        0, 0, .Opaque, 0,
+    )?
+    errdefer floki_mtl.Runtime.release(trans_hologram)
+
+    // 8. Canonical Two-Pass Hi-Z Culling library
+    let hiz_lib = floki_mtl.metal_library(device, gpu_hiz_cull_metal_source(), false)?
+    defer floki_mtl.Runtime.release(hiz_lib)
+    let hiz_downsample = floki_mtl.metal_pipeline(device, hiz_lib, HIZ_ENTRY_DOWNSAMPLE_CS)?
+    errdefer floki_mtl.Runtime.release(hiz_downsample)
+    let hiz_cull_pass1 = floki_mtl.metal_pipeline(device, hiz_lib, HIZ_ENTRY_CULL_PASS1_CS)?
+    errdefer floki_mtl.Runtime.release(hiz_cull_pass1)
+    let hiz_cull_pass2 = floki_mtl.metal_pipeline(device, hiz_lib, HIZ_ENTRY_CULL_PASS2_CS)?
+    AppleFxPipelines {
+        scene_depth_norm, msdf_hud, debug_gizmo, hdr_copy,
+        fluid_splat_depth, fluid_splat_thick, fluid_nr_h, fluid_nr_v, fluid_composite,
+        vfx_particle_alpha, vfx_particle_add, vfx_ribbon, vfx_decal,
+        sprite2d, tilemap2d, light2d_radiance,
+        ddgi_irrad, ddgi_vis, ddgi_borders, ddgi_relocate, ddgi_apply,
+        froxel_inject, froxel_raymarch, froxel_apply,
+        trans_glass, trans_hologram,
+        hiz_downsample, hiz_cull_pass1, hiz_cull_pass2,
+    }
+}
+
+priv fn fx_release_pipelines(move p: AppleFxPipelines) needs { floki_mtl.Runtime } {
+    if std.os.target() is .MacOs {
+        floki_mtl.Runtime.release(p.hiz_cull_pass2)
+        floki_mtl.Runtime.release(p.hiz_cull_pass1)
+        floki_mtl.Runtime.release(p.hiz_downsample)
+        floki_mtl.Runtime.release(p.trans_hologram)
+        floki_mtl.Runtime.release(p.trans_glass)
+        floki_mtl.Runtime.release(p.froxel_apply)
+        floki_mtl.Runtime.release(p.froxel_raymarch)
+        floki_mtl.Runtime.release(p.froxel_inject)
+        floki_mtl.Runtime.release(p.ddgi_apply)
+        floki_mtl.Runtime.release(p.ddgi_relocate)
+        floki_mtl.Runtime.release(p.ddgi_borders)
+        floki_mtl.Runtime.release(p.ddgi_vis)
+        floki_mtl.Runtime.release(p.ddgi_irrad)
+        floki_mtl.Runtime.release(p.light2d_radiance)
+        floki_mtl.Runtime.release(p.tilemap2d)
+        floki_mtl.Runtime.release(p.sprite2d)
+        floki_mtl.Runtime.release(p.vfx_decal)
+        floki_mtl.Runtime.release(p.vfx_ribbon)
+        floki_mtl.Runtime.release(p.vfx_particle_add)
+        floki_mtl.Runtime.release(p.vfx_particle_alpha)
+        floki_mtl.Runtime.release(p.fluid_composite)
+        floki_mtl.Runtime.release(p.fluid_nr_v)
+        floki_mtl.Runtime.release(p.fluid_nr_h)
+        floki_mtl.Runtime.release(p.fluid_splat_thick)
+        floki_mtl.Runtime.release(p.fluid_splat_depth)
+        floki_mtl.Runtime.release(p.hdr_copy)
+        floki_mtl.Runtime.release(p.debug_gizmo)
+        floki_mtl.Runtime.release(p.msdf_hud)
+        floki_mtl.Runtime.release(p.scene_depth_norm)
+    }
+}
+
+priv fn fx_init_state(
+    memory: floki_mtl.MetalMemory,
+    queue: floki_mtl.Object,
+    mut cost: floki_mtl.Reservation,
+    scene_extent: floki_core.Extent,
+) -> AppleFxState needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    let dev = memory.device
+    let w = scene_extent.width.to_u64()
+    let h = scene_extent.height.to_u64()
+    let pipes = fx_compile_pipelines(dev)?
+    errdefer fx_release_pipelines(move pipes)
+
+    let scene_depth_d32f = present_alloc_mtl_tex2d(
+        dev, MTL_FMT_DEPTH32_FLOAT, w, h, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RT_READ,
+    )?
+    errdefer floki_mtl.Runtime.release(scene_depth_d32f)
+    let scene_depth_r32f = present_alloc_mtl_tex2d(
+        dev, MTL_FMT_R32_FLOAT, w, h, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RT_RW,
+    )?
+    errdefer floki_mtl.Runtime.release(scene_depth_r32f)
+    let scene_normal_rgba8 = present_alloc_mtl_tex2d(
+        dev, MTL_FMT_RGBA8_UNORM, w, h, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RT_READ,
+    )?
+    errdefer floki_mtl.Runtime.release(scene_normal_rgba8)
+
+    let fluid_depth_a = present_alloc_mtl_tex2d(
+        dev, MTL_FMT_R32_FLOAT, w, h, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RT_RW,
+    )?
+    errdefer floki_mtl.Runtime.release(fluid_depth_a)
+    let fluid_depth_b = present_alloc_mtl_tex2d(
+        dev, MTL_FMT_R32_FLOAT, w, h, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RW,
+    )?
+    errdefer floki_mtl.Runtime.release(fluid_depth_b)
+    let fluid_thickness = present_alloc_mtl_tex2d(
+        dev, MTL_FMT_R16_FLOAT, w, h, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RT_RW,
+    )?
+    errdefer floki_mtl.Runtime.release(fluid_thickness)
+
+    // Real 3D 160x90x64 Froxel textures via MTLTextureType3D.
+    let fw = FROXEL_CANONICAL_WIDTH.to_u64()
+    let fh = FROXEL_CANONICAL_HEIGHT.to_u64()
+    let fd = FROXEL_CANONICAL_DEPTH.to_u64()
+    let froxel_tex_a = present_alloc_mtl_tex3d(
+        dev, MTL_FMT_RGBA16_FLOAT, fw, fh, fd, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RW,
+    )?
+    errdefer floki_mtl.Runtime.release(froxel_tex_a)
+    let froxel_tex_b = present_alloc_mtl_tex3d(
+        dev, MTL_FMT_RGBA16_FLOAT, fw, fh, fd, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RW,
+    )?
+    errdefer floki_mtl.Runtime.release(froxel_tex_b)
+    let froxel_integrated = present_alloc_mtl_tex3d(
+        dev, MTL_FMT_RGBA16_FLOAT, fw, fh, fd, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RW,
+    )?
+    errdefer floki_mtl.Runtime.release(froxel_integrated)
+    let froxel_3d_depth = present_query_tex_u64(froxel_integrated, c"depth")?.to_u32()
+
+    // Initial DDGI octahedral atlases (4x2x4 default -> 160x20 irrad, 288x36 vis).
+    let ddgi_irrad_w: u32 = 160u32
+    let ddgi_irrad_h: u32 = 20u32
+    let ddgi_vis_w: u32 = 288u32
+    let ddgi_vis_h: u32 = 36u32
+    let ddgi_irrad_tex = present_alloc_mtl_tex2d(
+        dev, MTL_FMT_RGBA16_FLOAT, ddgi_irrad_w.to_u64(), ddgi_irrad_h.to_u64(),
+        MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RW,
+    )?
+    errdefer floki_mtl.Runtime.release(ddgi_irrad_tex)
+    let ddgi_vis_tex = present_alloc_mtl_tex2d(
+        dev, MTL_FMT_RG16_FLOAT, ddgi_vis_w.to_u64(), ddgi_vis_h.to_u64(),
+        MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RW,
+    )?
+    errdefer floki_mtl.Runtime.release(ddgi_vis_tex)
+
+    // Mipmapped Reversed-Z Hi-Z pyramid + per-mip scratch textures.
+    let hiz_plan = HiZPyramidPlan.build(scene_extent.width, scene_extent.height)
+    let hiz_pyramid_tex = present_alloc_mtl_tex2d_mips(
+        dev, MTL_FMT_R32_FLOAT, w, h, true, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_READ,
+    )?
+    errdefer floki_mtl.Runtime.release(hiz_pyramid_tex)
+    let hiz_mip_count = present_query_tex_u64(hiz_pyramid_tex, c"mipmapLevelCount")?.to_u32()
+    let hiz_mip_scratch = Vec.with_capacity<floki_mtl.Object>(hiz_plan.mip_count.to_u64())
+    for m in 0u32..hiz_plan.mip_count {
+        let md = hiz_plan.mips[m.to_u64()]
+        let res = try present_alloc_mtl_tex2d(
+            dev, MTL_FMT_R32_FLOAT, md.dst_width.to_u64(), md.dst_height.to_u64(),
+            MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RW,
+        )
+        match res {
+            .Ok(t) => hiz_mip_scratch.push(t),
+            .Err(e) => {
+                for owned in hiz_mip_scratch { floki_mtl.Runtime.release(owned) }
+                fail e
+            },
+        }
+    }
+    let hiz_stage_bytes = present_align_256(w * 4u64) * h
+    let hiz_staging_buf = floki_mtl.metal_buffer(
+        memory, mut cost, std.num.max(hiz_stage_bytes, 4096u64), floki_mtl.SHARED, .Buffer,
+    )?
+    errdefer floki_mtl.Runtime.release(hiz_staging_buf.object)
+
+    let sprite2d_rad_tex = present_alloc_mtl_tex2d(
+        dev, MTL_FMT_RGBA16_FLOAT, 64, 64, MTL_STORAGE_PRIVATE, MTL_TEX_USAGE_RW,
+    )?
+    errdefer floki_mtl.Runtime.release(sprite2d_rad_tex)
+
+    let white_px: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    let white_tex = fx_upload_rgba8_tex2d(memory, queue, mut cost, 1, 1, white_px)?
+    errdefer floki_mtl.Runtime.release(white_tex)
+
+    let quad_idx: [u32; 6] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]
+    let quad_indices = present_upload_slice(memory, mut cost, quad_idx, 4, .Geometry)?
+    errdefer floki_mtl.Runtime.release(quad_indices.object)
+
+    let cube_idx: [u32; 36] = [
+        0u32, 1u32, 2u32, 0u32, 2u32, 3u32,
+        4u32, 6u32, 5u32, 4u32, 7u32, 6u32,
+        0u32, 3u32, 7u32, 0u32, 7u32, 4u32,
+        1u32, 5u32, 6u32, 1u32, 6u32, 2u32,
+        0u32, 4u32, 5u32, 0u32, 5u32, 1u32,
+        3u32, 2u32, 6u32, 3u32, 6u32, 7u32,
+    ]
+    let cube_indices = present_upload_slice(memory, mut cost, cube_idx, 4, .Geometry)?
+    errdefer floki_mtl.Runtime.release(cube_indices.object)
+
+    let upload_buf = floki_mtl.metal_buffer(
+        memory, mut cost, FX_UPLOAD_MIN_BYTES, floki_mtl.SHARED, .Buffer,
+    )?
+    errdefer floki_mtl.Runtime.release(upload_buf.object)
+
+    let hiz_counters_buf = floki_mtl.metal_buffer(
+        memory, mut cost, 4096u64, floki_mtl.SHARED, .Buffer,
+    )?
+
+    AppleFxState {
+        pipes: move pipes,
+        scene_depth_d32f, scene_depth_r32f, scene_normal_rgba8,
+        fluid_depth_a, fluid_depth_b, fluid_thickness,
+        froxel_tex_a, froxel_tex_b, froxel_integrated,
+        froxel_3d_depth, froxel_ping: false,
+        ddgi_irrad_tex, ddgi_vis_tex, ddgi_irrad_w, ddgi_irrad_h, ddgi_vis_w, ddgi_vis_h,
+        hiz_plan, hiz_pyramid_tex, hiz_mip_count, hiz_mip_scratch: move hiz_mip_scratch,
+        hiz_staging_buf,
+        sprite2d_rad_tex, white_tex,
+        msdf_tex: .None, msdf_atlas_rev: 0u64,
+        msdf_atlas_ref: GpuMsdfAtlasRef { atlas_id: 0, texture_id: 0, width_px: 1, height_px: 1 },
+        quad_indices, cube_indices, upload_buf, upload_cap: FX_UPLOAD_MIN_BYTES,
+        hiz_counters_buf,
+    }
+}
+
+priv fn fx_ensure_upload_capacity(
+    memory: floki_mtl.MetalMemory,
+    mut cost: floki_mtl.Reservation,
+    mut fx: AppleFxState,
+    needed_bytes: u64,
+) needs { ApplePresentHost } fails { floki_pass.MetalError } {
+    if needed_bytes <= fx.upload_cap { return }
+    let next_cap = present_align_256(std.num.max(needed_bytes, fx.upload_cap * 2u64))
+    let next_buf = floki_mtl.metal_buffer(memory, mut cost, next_cap, floki_mtl.SHARED, .Buffer)?
+    let old = fx.upload_buf
+    fx.upload_buf = next_buf
+    fx.upload_cap = next_cap
+    if std.os.target() is .MacOs { floki_mtl.Runtime.release(old.object) }
+    if cost.owned >= old.allocation { cost.owned -= old.allocation } else { cost.owned = 0 }
+}
+
+priv fn fx_sync_msdf_atlas(
+    memory: floki_mtl.MetalMemory,
+    queue: floki_mtl.Object,
+    mut cost: floki_mtl.Reservation,
+    mut fx: AppleFxState,
+    upload: view AppleMsdfAtlasUpload,
+) -> u32 needs { ApplePresentHost, std.Unsafe } fails { floki_pass.MetalError } {
+    if upload.atlas_rev == 0u64 { fail .Invalid { at: .Surface } }
+    if fx.msdf_atlas_rev == upload.atlas_rev && fx.msdf_tex.is_some() {
+        fx.msdf_atlas_ref = upload.atlas_ref
+        return 0u32
+    }
+    let tex = fx_upload_rgba8_tex2d(
+        memory, queue, mut cost,
+        upload.atlas_ref.width_px.to_u64(), upload.atlas_ref.height_px.to_u64(),
+        upload.rgba8.view_of(),
+    )?
+    let old = std.mem.replace(mut fx.msdf_tex, .Some(tex))
+    if old is .Some(t) && std.os.target() is .MacOs { floki_mtl.Runtime.release(t) }
+    fx.msdf_atlas_rev = upload.atlas_rev
+    fx.msdf_atlas_ref = upload.atlas_ref
+    upload.rgba8.len().to_u32()
+}
+
+priv fn fx_release_state(move fx_opt: Option<AppleFxState>) needs { floki_mtl.Runtime } {
+    let .Some(fx) = move fx_opt else { return }
+    let AppleFxState {
+        pipes, scene_depth_d32f, scene_depth_r32f, scene_normal_rgba8,
+        fluid_depth_a, fluid_depth_b, fluid_thickness,
+        froxel_tex_a, froxel_tex_b, froxel_integrated, froxel_3d_depth: _, froxel_ping: _,
+        ddgi_irrad_tex, ddgi_vis_tex, ddgi_irrad_w: _, ddgi_irrad_h: _, ddgi_vis_w: _, ddgi_vis_h: _,
+        hiz_plan: _, hiz_pyramid_tex, hiz_mip_count: _, hiz_mip_scratch, hiz_staging_buf,
+        sprite2d_rad_tex, white_tex, msdf_tex, msdf_atlas_rev: _, msdf_atlas_ref: _,
+        quad_indices, cube_indices, upload_buf, upload_cap: _, hiz_counters_buf,
+    } = move fx
+    if std.os.target() is .MacOs {
+        floki_mtl.Runtime.release(hiz_counters_buf.object)
+        floki_mtl.Runtime.release(upload_buf.object)
+        floki_mtl.Runtime.release(cube_indices.object)
+        floki_mtl.Runtime.release(quad_indices.object)
+        if msdf_tex is .Some(t) { floki_mtl.Runtime.release(t) }
+        floki_mtl.Runtime.release(white_tex)
+        floki_mtl.Runtime.release(sprite2d_rad_tex)
+        floki_mtl.Runtime.release(hiz_staging_buf.object)
+        for t in hiz_mip_scratch { floki_mtl.Runtime.release(t) }
+        floki_mtl.Runtime.release(hiz_pyramid_tex)
+        floki_mtl.Runtime.release(ddgi_vis_tex)
+        floki_mtl.Runtime.release(ddgi_irrad_tex)
+        floki_mtl.Runtime.release(froxel_integrated)
+        floki_mtl.Runtime.release(froxel_tex_b)
+        floki_mtl.Runtime.release(froxel_tex_a)
+        floki_mtl.Runtime.release(fluid_thickness)
+        floki_mtl.Runtime.release(fluid_depth_b)
+        floki_mtl.Runtime.release(fluid_depth_a)
+        floki_mtl.Runtime.release(scene_normal_rgba8)
+        floki_mtl.Runtime.release(scene_depth_r32f)
+        floki_mtl.Runtime.release(scene_depth_d32f)
+        fx_release_pipelines(move pipes)
+    }
+}
