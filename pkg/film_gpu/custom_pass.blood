@@ -1,0 +1,609 @@
+/// Direct3D 12 F5 custom compute pass executor and persistent resource cache
+/// bound to `FilmGpuSession`. Reuses the session's existing 18-descriptor root
+/// signature (`b0`, `t0..t11`, `u0..u5`), caches compiled PSOs by
+/// `CustomKernelSpec.digest()`, enforces `D3DCOMPILE_IEEE` / `-Gis` for
+/// `StrictIeee`, and reuses growable upload/UAV/readback buffers across frames.
+namespace floki_film_gpu
+
+/// Persistent D3D12 PSO, DXC loader, per-step timestamp heap, and growable
+/// compute buffer cache for F5 custom passes bound to one `FilmGpuSession`.
+/// Release via `close` before closing the owning `FilmGpuSession`.
+pub linear struct FilmCustomPassCache {
+    priv owner_device: u64 = 0u64
+    priv dxc_dll: u64 = 0u64
+    priv dxc_validator: u64 = 0u64
+    priv ts_heap: u64 = 0u64
+    priv ts_rb: u64 = 0u64
+    priv ts_freq: u64 = 0u64
+    priv psos: Map<str, u64>
+    priv in_bufs: [u64; 12] = [0u64; 12]
+    priv in_ptrs: [u64; 12] = [0u64; 12]
+    priv in_caps: [u64; 12] = [0u64; 12]
+    priv out_bufs: [u64; 6] = [0u64; 6]
+    priv out_caps: [u64; 6] = [0u64; 6]
+    priv out_states: [u32; 6] = [0u32; 6]
+    priv rb_bufs: [u64; 6] = [0u64; 6]
+    priv rb_caps: [u64; 6] = [0u64; 6]
+    priv lut_buf: u64 = 0u64
+    priv lut_ptr: u64 = 0u64
+    priv lut_cap: u64 = 0u64
+    priv lut_signal: Option<floki_film_pass.InkVideoSignal> = .None
+}
+
+/// Create an empty F5 custom pass cache with zero hardware allocations.
+pub fn FilmCustomPassCache.new() -> FilmCustomPassCache {
+    FilmCustomPassCache { psos: Map.new<str, u64>() }
+}
+
+/// Return how many compiled compute PSOs are cached in `cache`.
+pub fn FilmCustomPassCache.cached_pso_count(cache: FilmCustomPassCache) -> u64 {
+    cache.psos.len()
+}
+
+/// Release every cached PSO, growable compute buffer, and DXC handle cleanly.
+/// Call only after the owning `FilmGpuSession` is idle and before `FilmGpuSession.close`.
+pub fn FilmCustomPassCache.close(move cache: FilmCustomPassCache) needs { std.Unsafe, FilmGpuHost } {
+    let FilmCustomPassCache {
+        owner_device: _, dxc_dll, dxc_validator, ts_heap, ts_rb, ts_freq: _, psos,
+        in_bufs, in_ptrs, in_caps: _,
+        out_bufs, out_caps: _, out_states: _,
+        rb_bufs, rb_caps: _,
+        lut_buf, lut_ptr, lut_cap: _, lut_signal: _,
+    } = move cache
+    if !(std.os.target() is .Windows) { return }
+    com_release(ts_rb)
+    com_release(ts_heap)
+    for key in psos.keys_view() {
+        if psos.lookup(key) is .Some(pso) { com_release(pso) }
+    }
+    for i in 0u64..12u64 {
+        if in_bufs[i] != 0u64 {
+            if in_ptrs[i] != 0u64 { com_res_unmap_null(in_bufs[i]) }
+            com_release(in_bufs[i])
+        }
+    }
+    if lut_buf != 0u64 {
+        if lut_ptr != 0u64 { com_res_unmap_null(lut_buf) }
+        com_release(lut_buf)
+    }
+    for i in 0u64..6u64 {
+        com_release(out_bufs[i])
+        com_release(rb_bufs[i])
+    }
+    if dxc_dll != 0u64 { let _ = FilmGpuWinSys.free_library(dxc_dll) }
+    if dxc_validator != 0u64 { let _ = FilmGpuWinSys.free_library(dxc_validator) }
+}
+
+/// Pure binding and barrier plan derived from a validated `CustomDispatchRequest`.
+@derive(Copy, Eq)
+priv struct WinCustomSlotPlan {
+    priv srv_input_mask: u32 = 0u32
+    priv srv_texture_mask: u32 = 0u32
+    priv srv_lut_mask: u32 = 0u32
+    priv uav_buffer_mask: u32 = 0u32
+    priv writes_resident_color: bool = false
+    priv writes_nv12_u3_buffer: bool = false
+    priv step_count: u64 = 0u64
+    priv uav_barrier_count: u64 = 0u64
+}
+
+/// Convert the 22-word F5 constant block into the exact 256-byte `WinKernelCbuf`.
+priv fn win_custom_cbuf(words: [u32; 22]) -> WinKernelCbuf {
+    WinKernelCbuf {
+        p0: words[0], p1: words[1], p2: words[2], p3: words[3],
+        p4: words[4], p5: words[5], p6: words[6], p7: words[7],
+        f0: std.f32.from_bits(words[8]), f1: std.f32.from_bits(words[9]),
+        f2: std.f32.from_bits(words[10]), f3: std.f32.from_bits(words[11]),
+        f4: std.f32.from_bits(words[12]), f5: std.f32.from_bits(words[13]),
+        f6: std.f32.from_bits(words[14]), f7: std.f32.from_bits(words[15]),
+        f8: std.f32.from_bits(words[16]), f9: std.f32.from_bits(words[17]),
+        f10: std.f32.from_bits(words[18]), f11: std.f32.from_bits(words[19]),
+        bin_base: words[20],
+        path_base: words[21],
+    }
+}
+
+/// Select the Windows D3D12 shader compiler backend: `0` for FXC `cs_5_1`,
+/// `1` for DXC `cs_6_0`, or `.None` when `target` is non-HLSL (e.g. `Msl32`).
+priv fn win_custom_compile_mode(target: floki_film_pass.CustomTarget) -> Option<i32> {
+    match target {
+        .HlslSm51 => .Some(0i32),
+        .HlslSm60 => .Some(1i32),
+        .Msl32 => .None,
+    }
+}
+
+/// True when `request.outputs` provides a `u3` staging buffer large enough to hold
+/// the 256B-pitched NV12 footprint for `(width, height)` (`finish_caption_nv12_uber_buf`).
+priv fn win_custom_nv12_u3_ok(
+    request: floki_film_pass.CustomDispatchRequest, width: u32, height: u32,
+) -> bool {
+    let .Ok(layout) = try floki_film_pass.nv12_pitch_layout(width, height) else { return false }
+    for out in request.outputs {
+        if out.register == 3u32 && out.stride == 4u32
+            && out.element_count.to_u64() * 4u64 >= layout.total_bytes {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate `request` for Windows Direct3D 12 execution without opening any device.
+priv fn win_custom_slot_plan(
+    request: floki_film_pass.CustomDispatchRequest, width: u32, height: u32,
+) -> WinCustomSlotPlan fails { floki_film_pass.CustomPassError } {
+    floki_film_pass.validate_dispatch(request)?
+    for step in request.steps {
+        if win_custom_compile_mode(step.kernel.target).is_none() { fail .Kernel }
+    }
+    let plan = WinCustomSlotPlan {
+        step_count: request.steps.len(),
+        uav_barrier_count: if request.steps.len() > 1u64 { request.steps.len() - 1u64 } else { 0u64 },
+    }
+    for input in request.inputs { plan.srv_input_mask |= 1u32 << input.register }
+    for tex in request.textures { plan.srv_texture_mask |= 1u32 << tex.register }
+    if request.video_lut is .Some(lut) { plan.srv_lut_mask = 1u32 << lut.register }
+    for out in request.outputs { plan.uav_buffer_mask |= 1u32 << out.register }
+    match request.output_target {
+        .BuffersOnly => {},
+        .ResidentColor => { plan.writes_resident_color = true },
+        .Nv12Planes => {
+            if !win_custom_nv12_u3_ok(request, width, height) { fail .OutputTarget }
+            plan.writes_nv12_u3_buffer = true
+        },
+    }
+    plan
+}
+
+/// Pure traffic accounting for one F5 custom compute request (PCIe upload,
+/// PCIe readback, VRAM read, and VRAM write bytes) used by per-step roofline telemetry.
+@derive(Copy, Eq)
+priv struct WinCustomTraffic {
+    priv pcie_upload_bytes: u64 = 0u64
+    priv pcie_readback_bytes: u64 = 0u64
+    priv vram_read_bytes: u64 = 0u64
+    priv vram_write_bytes: u64 = 0u64
+}
+
+priv fn win_custom_traffic(
+    request: floki_film_pass.CustomDispatchRequest, width: u32, height: u32, lut_uploaded: bool,
+) -> WinCustomTraffic {
+    let t = WinCustomTraffic {}
+    let frame_rgba = width.to_u64() * height.to_u64() * 4u64
+    for input in request.inputs {
+        let n = input.bytes.len()
+        t.pcie_upload_bytes += n
+        t.vram_read_bytes += n
+    }
+    if request.video_lut.is_some() {
+        if lut_uploaded { t.pcie_upload_bytes += 1024u64 }
+        t.vram_read_bytes += 1024u64
+    }
+    for tex in request.textures {
+        match tex.source {
+            .ResidentColor | .PlateSlot | .Depth1 | .Thing1 => {
+                t.vram_read_bytes += frame_rgba
+            },
+        }
+    }
+    if request.output_target == .ResidentColor {
+        t.vram_write_bytes += frame_rgba
+    }
+    for out in request.outputs {
+        let total = out.element_count.to_u64() * out.stride.to_u64()
+        t.vram_write_bytes += total
+        if out.readback { t.pcie_readback_bytes += total }
+    }
+    t
+}
+
+priv fn win_ensure_custom_timestamps(ctx: WinD3d12Context, mut cache: FilmCustomPassCache)
+    needs { std.Unsafe, FilmGpuWinComCalls } {
+    if cache.ts_heap != 0u64 { return }
+    let count = (floki_film_pass.CUSTOM_MAX_STEPS * 2u64).to_u32()
+    let qhd = WinQueryHeapDesc { kind: D3D12_QUERY_HEAP_TIMESTAMP, count }
+    let heap = 0u64
+    if FilmGpuWinComCalls.create_query_heap(
+        com_vtable_fn(ctx.device, 39u64), ctx.device, qhd, iid_d3d12_query_heap(), mut heap,
+    ) < 0i32 || heap == 0u64 { return }
+    let rb = win_create_buffer_res(
+        ctx.device, D3D12_HEAP_READBACK, count.to_u64() * 8u64, D3D12_RES_FLAG_NONE, D3D12_STATE_COPY_DEST,
+    )
+    let freq = 0u64
+    let fhr = FilmGpuWinComCalls.queue_ts_freq(com_vtable_fn(ctx.queue, 16u64), ctx.queue, mut freq)
+    if rb == 0u64 || fhr < 0i32 || freq == 0u64 {
+        com_release(rb)
+        com_release(heap)
+        return
+    }
+    cache.ts_heap = heap
+    cache.ts_rb = rb
+    cache.ts_freq = freq
+}
+
+priv fn win_ensure_custom_readback(dev: u64, mut rb: u64, mut cap: u64, need_bytes: u64)
+    -> bool needs { std.Unsafe, FilmGpuWinComCalls } {
+    let want = if need_bytes < 256u64 { 256u64 } else { need_bytes }
+    if rb != 0u64 && cap >= want { return true }
+    let old_cap = cap
+    if rb != 0u64 {
+        com_release(rb)
+        rb = 0u64
+        cap = 0u64
+    }
+    let alloc = if old_cap > 0u64 { old_cap * 2u64 } else { want }
+    if alloc < want { alloc = want }
+    rb = win_create_buffer_res(dev, D3D12_HEAP_READBACK, alloc, D3D12_RES_FLAG_NONE, D3D12_STATE_COPY_DEST)
+    if rb == 0u64 { return false }
+    cap = alloc
+    true
+}
+
+priv fn win_ensure_custom_pso(
+    ctx: WinD3d12Context, mut cache: FilmCustomPassCache, spec: floki_film_pass.CustomKernelSpec,
+) -> u64 needs { std.Unsafe, FilmGpuWinSys, FilmGpuWinMemCalls, FilmGpuWinComCalls } {
+    let key = spec.digest()
+    if cache.psos.lookup(key) is .Some(existing) { return existing }
+    let .Some(mode) = win_custom_compile_mode(spec.target) else { return 0u64 }
+    let strict = spec.math_mode == .StrictIeee
+    let blob: u64 = 0u64
+    let hr: i32 = WIN_E_FAIL
+    if mode == 1i32 {
+        if cache.dxc_dll == 0u64 {
+            let validator = 0u64
+            let dll = win_open_dxcompiler(mut validator)
+            cache.dxc_dll = dll
+            cache.dxc_validator = validator
+        }
+        if cache.dxc_dll == 0u64 { return 0u64 }
+        hr = win_compile_dxc_cs(
+            cache.dxc_dll, ctx.fn_move, spec.source, spec.entry, "cs_6_0", spec.define, strict, mut blob,
+        )
+    } else {
+        hr = win_compile_fxc_cs(
+            ctx.fn_d3d_compile, ctx.fn_move, spec.source, "film_gpu_custom.hlsl", spec.entry, strict, mut blob,
+        )
+    }
+    if hr < 0i32 || blob == 0u64 {
+        if blob != 0u64 { com_release(blob) }
+        return 0u64
+    }
+    let b_ptr = FilmGpuWinComCalls.blob_ptr(com_vtable_fn(blob, 3u64), blob)
+    let b_len = FilmGpuWinComCalls.blob_size(com_vtable_fn(blob, 4u64), blob)
+    let pso = win_create_pso_from_bytes(ctx.device, ctx.root_sig, b_ptr, b_len)
+    com_release(blob)
+    if pso != 0u64 { cache.psos.insert(move key, pso) }
+    pso
+}
+
+priv fn win_ensure_custom_video_lut(
+    ctx: WinD3d12Context, mut cache: FilmCustomPassCache, signal: floki_film_pass.InkVideoSignal,
+) -> u64 needs { std.Unsafe, FilmGpuWinMemCalls, FilmGpuWinComCalls } {
+    let bytes = 256u64 * 4u64
+    let buf = cache.lut_buf
+    let ptr = cache.lut_ptr
+    let cap = cache.lut_cap
+    let res = win_ensure_upload_buf_mapped(ctx.device, mut buf, mut ptr, mut cap, bytes)
+    cache.lut_buf = buf
+    cache.lut_ptr = ptr
+    cache.lut_cap = cap
+    if res == 0u64 || ptr == 0u64 { return 0u64 }
+    if cache.lut_signal != .Some(signal) {
+        let table = signal.lut_table()
+        FilmGpuWinMemCalls.copy_in_f32(ctx.fn_move, ptr, table, bytes)
+        cache.lut_signal = .Some(signal)
+    }
+    res
+}
+
+priv fn win_flush_barriers_if_full(cmd: u64, mut bb: WinBarrierBatch) needs { std.Unsafe, FilmGpuWinComCalls } {
+    if bb.n >= 7u32 { win_bb_flush(cmd, mut bb) }
+}
+
+priv fn win_bind_custom_resources(
+    mut ctx: WinD3d12Context,
+    mut cache: FilmCustomPassCache,
+    tb: u32,
+    mut bb: WinBarrierBatch,
+    request: floki_film_pass.CustomDispatchRequest,
+) -> i32 needs { std.Unsafe, FilmGpuWinComCalls } {
+    let dummy = 0u8
+    for input in request.inputs {
+        let reg = input.register.to_u64()
+        let count = if input.bytes.is_empty() { 1u32 } else { (input.bytes.len() / input.stride.to_u64()).to_u32() }
+        win_bind_srv_structured(ctx, tb + input.register, cache.in_bufs[reg], count, input.stride)
+    }
+    for tex in request.textures {
+        win_flush_barriers_if_full(ctx.cmd, mut bb)
+        match tex.source {
+            .ResidentColor => {
+                win_bind_srv_tex2d(ctx, tb + tex.register, ctx.tex_rgba, DXGI_FMT_R8G8B8A8_UNORM)
+                win_bb_transition(mut bb, ctx.tex_rgba, mut ctx.state_rgba, D3D12_STATE_NON_PIXEL_SRV, mut dummy, false)
+            },
+            .PlateSlot { slot } => {
+                let pl = plate_read(ctx, slot.to_u64())
+                if pl.tex == 0u64 { return -86i32 }
+                win_bind_srv_tex2d(ctx, tb + tex.register, pl.tex, DXGI_FMT_R8G8B8A8_UNORM)
+                win_bb_transition(mut bb, pl.tex, mut pl.state, D3D12_STATE_NON_PIXEL_SRV, mut dummy, false)
+                plate_write(ctx, slot.to_u64(), pl)
+            },
+            .Depth1 => {
+                let v = vis_read(ctx)
+                if v.active == 0u32 || v.tex_depth1 == 0u64 { return -85i32 }
+                win_bind_srv_tex2d(ctx, tb + tex.register, v.tex_depth1, DXGI_FMT_R32_FLOAT)
+                win_bb_transition(mut bb, v.tex_depth1, mut v.state_depth1, D3D12_STATE_NON_PIXEL_SRV, mut dummy, false)
+                vis_write(ctx, v)
+            },
+            .Thing1 => {
+                let v = vis_read(ctx)
+                if v.active == 0u32 || v.tex_thing1 == 0u64 { return -85i32 }
+                win_bind_srv_tex2d(ctx, tb + tex.register, v.tex_thing1, DXGI_FMT_R32_UINT)
+                win_bb_transition(mut bb, v.tex_thing1, mut v.state_thing1, D3D12_STATE_NON_PIXEL_SRV, mut dummy, false)
+                vis_write(ctx, v)
+            },
+        }
+    }
+    if request.video_lut is .Some(lut) {
+        win_bind_srv_structured(ctx, tb + lut.register, cache.lut_buf, 256u32, 4u32)
+    }
+    if request.output_target == .ResidentColor {
+        win_flush_barriers_if_full(ctx.cmd, mut bb)
+        win_bind_uav_tex2d(ctx, tb + 12u32, ctx.tex_rgba, DXGI_FMT_R8G8B8A8_UNORM)
+        win_bb_transition(mut bb, ctx.tex_rgba, mut ctx.state_rgba, D3D12_STATE_UAV, mut dummy, false)
+    }
+    for out in request.outputs {
+        let reg = out.register.to_u64()
+        win_flush_barriers_if_full(ctx.cmd, mut bb)
+        win_bind_uav_structured(ctx, tb + 12u32 + out.register, cache.out_bufs[reg], out.element_count, out.stride)
+        let st = cache.out_states[reg]
+        win_bb_transition(mut bb, cache.out_bufs[reg], mut st, D3D12_STATE_UAV, mut dummy, false)
+        cache.out_states[reg] = st
+    }
+    0i32
+}
+
+/// Execute a validated F5 custom compute pass (`finish_caption_nv12_uber_buf`,
+/// `weather`, `cloth_xpbd`, `rig_clearance`, or resident-surface post) on the
+/// session's Direct3D 12 device with persistent PSO and buffer reuse.
+pub fn FilmGpuSession.dispatch_custom_pass(
+    mut s: FilmGpuSession,
+    mut cache: FilmCustomPassCache,
+    request: floki_film_pass.CustomDispatchRequest,
+) -> floki_film_pass.CustomPassResult
+    needs { std.Unsafe, FilmGpuHost } fails { floki_gpu.GpuError } {
+    let .Some(handle) = dx_handle(s) else { fail .Unavailable }
+    if !(std.os.target() is .Windows) { fail .Unavailable }
+    let _ = win_custom_slot_plan(request, s.width, s.height) catch { error =>
+        fail gpu_error(floki_film_pass.custom_pass_ink_error(error))
+    }
+
+    let ctx = ctx_read(handle)
+    if cache.owner_device == 0u64 {
+        cache.owner_device = ctx.device
+    } else if cache.owner_device != ctx.device {
+        fail .Driver { code: -80i32 }
+    }
+
+    let sl0 = slot_read(ctx, 0u64)
+    let wait_rc = win_wait_fence_value(ctx.fence, ctx.fence_event, sl0.gpu_fence_val)
+    if wait_rc != 0i32 {
+        if wait_rc == WIN_ERR_DEVICE_REMOVED { ctx.device_lost = 1i32 }
+        ctx_write(handle, ctx)
+        fail .Driver { code: wait_rc }
+    }
+
+    // 1. Compile or fetch cached PSOs for all steps before opening the command list.
+    win_ensure_custom_timestamps(ctx, mut cache)
+    let step_psos: Vec<u64> = Vec.with_capacity<u64>(request.steps.len())
+    let step_compiled: Vec<u64> = Vec.with_capacity<u64>(request.steps.len())
+    for step in request.steps {
+        let had = cache.psos.lookup(step.kernel.digest()).is_some()
+        let pso = win_ensure_custom_pso(ctx, mut cache, step.kernel)
+        if pso == 0u64 { fail .Driver { code: -5i32 } }
+        step_psos.push(pso)
+        step_compiled.push(if had { 0u64 } else { 1u64 })
+    }
+
+    // 2. Ensure growable upload, video LUT, UAV output, and readback buffers.
+    for input in request.inputs {
+        let reg = input.register.to_u64()
+        let need = if input.bytes.is_empty() { input.stride.to_u64() } else { input.bytes.len() }
+        let res = cache.in_bufs[reg]
+        let ptr = cache.in_ptrs[reg]
+        let cap = cache.in_caps[reg]
+        let ok = win_ensure_upload_buf_mapped(ctx.device, mut res, mut ptr, mut cap, need)
+        cache.in_bufs[reg] = res
+        cache.in_ptrs[reg] = ptr
+        cache.in_caps[reg] = cap
+        if ok == 0u64 || ptr == 0u64 { fail .Driver { code: -2i32 } }
+        if input.bytes.is_empty() {
+            FilmGpuWinMemCalls.zero_raw(ctx.fn_zero, ptr, need)
+        } else {
+            FilmGpuWinMemCalls.copy_in_u8(ctx.fn_move, ptr, input.bytes.view_of(), need)
+        }
+    }
+    let lut_uploaded = false
+    if request.video_lut is .Some(lut) {
+        lut_uploaded = cache.lut_signal != .Some(lut.signal)
+        if win_ensure_custom_video_lut(ctx, mut cache, lut.signal) == 0u64 { fail .Driver { code: -2i32 } }
+    }
+    for out in request.outputs {
+        let reg = out.register.to_u64()
+        let total = out.element_count.to_u64() * out.stride.to_u64()
+        let res = cache.out_bufs[reg]
+        let cap = cache.out_caps[reg]
+        let st = cache.out_states[reg]
+        let ok = win_ensure_default_buf(ctx.device, mut res, mut cap, mut st, total, D3D12_RES_FLAG_ALLOW_UAV)
+        cache.out_bufs[reg] = res
+        cache.out_caps[reg] = cap
+        cache.out_states[reg] = st
+        if ok == 0u64 { fail .Driver { code: -2i32 } }
+        if out.readback {
+            let rb = cache.rb_bufs[reg]
+            let rcap = cache.rb_caps[reg]
+            let rb_ok = win_ensure_custom_readback(ctx.device, mut rb, mut rcap, total)
+            cache.rb_bufs[reg] = rb
+            cache.rb_caps[reg] = rcap
+            if !rb_ok { fail .Driver { code: -2i32 } }
+        }
+    }
+
+    // 3. Record all compute steps and UAV barriers onto slot 0 command list.
+    let begin_rc = win_begin_raster_slot(mut ctx, 0u64)
+    if begin_rc != 0i32 {
+        ctx_write(handle, ctx)
+        fail .Driver { code: begin_rc }
+    }
+    let sl = slot_read(ctx, 0u64)
+    let fn_disp = com_vtable_fn(ctx.cmd, 14u64)
+    let bind_rc = 0i32
+    for si in 0u64..request.steps.len() {
+        let step: view floki_film_pass.CustomDispatchStep = request.steps[si]
+        let cb = win_custom_cbuf(step.constants)
+        let tb = win_slot_claim_dispatch(ctx, mut sl, step_psos[si], cb)
+        let bb = WinBarrierBatch {}
+        bind_rc = win_bind_custom_resources(mut ctx, mut cache, tb, mut bb, request)
+        if bind_rc != 0i32 { break }
+        win_bb_flush(ctx.cmd, mut bb)
+        if si > 0u64 {
+            for out in request.outputs { win_uav_barrier(ctx.cmd, cache.out_bufs[out.register.to_u64()]) }
+            if request.output_target == .ResidentColor { win_uav_barrier(ctx.cmd, ctx.tex_rgba) }
+        }
+        if cache.ts_heap != 0u64 {
+            FilmGpuWinComCalls.cmd_end_query(
+                com_vtable_fn(ctx.cmd, 53u64), ctx.cmd, cache.ts_heap, D3D12_QUERY_TIMESTAMP, (si * 2u64).to_u32(),
+            )
+        }
+        FilmGpuWinComCalls.cmd_dispatch(fn_disp, ctx.cmd, step.groups_x, step.groups_y, step.groups_z)
+        if cache.ts_heap != 0u64 {
+            FilmGpuWinComCalls.cmd_end_query(
+                com_vtable_fn(ctx.cmd, 53u64), ctx.cmd, cache.ts_heap, D3D12_QUERY_TIMESTAMP, (si * 2u64 + 1u64).to_u32(),
+            )
+        }
+    }
+    if bind_rc == 0i32 && cache.ts_heap != 0u64 && cache.ts_rb != 0u64 {
+        FilmGpuWinComCalls.cmd_resolve_query(
+            com_vtable_fn(ctx.cmd, 54u64), ctx.cmd, cache.ts_heap, D3D12_QUERY_TIMESTAMP,
+            0u32, (request.steps.len() * 2u64).to_u32(), cache.ts_rb, 0u64,
+        )
+    }
+    slot_write(ctx, 0u64, sl)
+    if bind_rc != 0i32 {
+        let _ = FilmGpuWinComCalls.cmd_close(com_vtable_fn(ctx.cmd, 9u64), ctx.cmd)
+        let _ = win_d3d12_wait_idle(mut ctx)
+        ctx_write(handle, ctx)
+        fail .Driver { code: bind_rc }
+    }
+
+    // 4. Transition readback UAV buffers to COPY_SRC and enqueue buffer copies.
+    let fn_cp = com_vtable_fn(ctx.cmd, 15u64)
+    for out in request.outputs {
+        if !out.readback { continue }
+        let reg = out.register.to_u64()
+        let total = out.element_count.to_u64() * out.stride.to_u64()
+        let st = cache.out_states[reg]
+        win_transition_res(ctx.cmd, cache.out_bufs[reg], mut st, D3D12_STATE_COPY_SRC)
+        cache.out_states[reg] = st
+        FilmGpuWinComCalls.cmd_copy_buf_region(fn_cp, ctx.cmd, cache.rb_bufs[reg], 0u64, cache.out_bufs[reg], 0u64, total)
+    }
+    win_timestamp_slot(ctx, 0u64, 1u32)
+
+    let before_ticks = ctx.gpu_ticks
+    let before_submit = ctx.submit_ticks
+    let before_wait = ctx.wait_ticks
+    let rc = win_submit_and_wait_timed(mut ctx)
+    if rc == 0i32 {
+        win_collect_slot_time(mut ctx, 0u64)
+        for out in request.outputs { cache.out_states[out.register.to_u64()] = D3D12_STATE_COMMON }
+        if request.output_target == .ResidentColor { ctx.resident_ready = 1i32 }
+    }
+    let gc_rc = win_gc_retired_resources(mut ctx)
+    if rc == 0i32 && gc_rc != 0i32 { rc = gc_rc }
+    let sl_done = slot_read(ctx, 0u64)
+    sl_done.gpu_fence_val = ctx.fence_val
+    slot_write(ctx, 0u64, sl_done)
+    let submit_ns = if ctx.submit_ticks > before_submit {
+        win_ticks_ns(ctx.submit_ticks - before_submit, ctx.host_frequency)
+    } else {
+        0u64
+    }
+    let wait_ns = if ctx.wait_ticks > before_wait {
+        win_ticks_ns(ctx.wait_ticks - before_wait, ctx.host_frequency)
+    } else {
+        0u64
+    }
+    let gpu_ns = if ctx.gpu_ticks > before_ticks {
+        win_ticks_ns(ctx.gpu_ticks - before_ticks, ctx.gpu_frequency)
+    } else {
+        0u64
+    }
+    ctx_write(handle, ctx)
+    if rc != 0i32 { fail .Driver { code: rc } }
+
+    // 5. Collect per-step hardware GPU timestamps and populate StageTelemetry.
+    let step_ns = Vec.filled<u64>(request.steps.len(), 0u64)
+    if cache.ts_heap != 0u64 && cache.ts_rb != 0u64 && cache.ts_freq != 0u64 {
+        let q_bytes = request.steps.len() * 16u64
+        let mp = com_res_map_range(cache.ts_rb, 0u64, q_bytes)
+        if mp != 0u64 {
+            let tp = std.ffi.Ptr.from_raw<u64>(mp)
+            let sum_ns = 0u64
+            for si in 0u64..request.steps.len() {
+                let t0 = tp.read_at(si * 2u64)
+                let t1 = tp.read_at(si * 2u64 + 1u64)
+                if t1 > t0 {
+                    let ns = win_ticks_ns(t1 - t0, cache.ts_freq)
+                    step_ns[si] = ns
+                    sum_ns += ns
+                }
+            }
+            com_res_unmap_empty(cache.ts_rb)
+            if gpu_ns == 0u64 { gpu_ns = sum_ns }
+        }
+    }
+    let traffic = win_custom_traffic(request, s.width, s.height, lut_uploaded)
+    let telemetry: Vec<floki_film_pass.StageTelemetry> = Vec.with_capacity<floki_film_pass.StageTelemetry>(request.steps.len())
+    for si in 0u64..request.steps.len() {
+        let step: view floki_film_pass.CustomDispatchStep = request.steps[si]
+        let is_first = si == 0u64
+        let is_last = si + 1u64 == request.steps.len()
+        telemetry.push(floki_film_pass.StageTelemetry {
+            stage: .F5CustomCompute,
+            label: step.kernel.entry.clone(),
+            gpu_ns: step_ns[si],
+            submit_ns: if is_first { submit_ns } else { 0u64 },
+            wait_ns: if is_last { wait_ns } else { 0u64 },
+            pcie_upload_bytes: if is_first { traffic.pcie_upload_bytes } else { 0u64 },
+            pcie_readback_bytes: if is_last { traffic.pcie_readback_bytes } else { 0u64 },
+            vram_read_bytes: if is_first { traffic.vram_read_bytes } else { 0u64 },
+            vram_write_bytes: if is_last { traffic.vram_write_bytes } else { 0u64 },
+            dispatches: 1u64,
+            pso_compiles: step_compiled[si],
+        })
+    }
+
+    // 6. Copy requested readbacks out of persistent mapped readback buffers.
+    let readbacks: Vec<floki_film_pass.CustomBufferReadback> = []
+    for out in request.outputs {
+        if !out.readback { continue }
+        let reg = out.register.to_u64()
+        let total = out.element_count.to_u64() * out.stride.to_u64()
+        let mapped = com_res_map_range(cache.rb_bufs[reg], 0u64, total)
+        if mapped == 0u64 { fail .Driver { code: -4i32 } }
+        let bytes = Vec.filled<u8>(total, 0u8)
+        FilmGpuWinMemCalls.copy_out_u8(ctx.fn_move, mut bytes.items.slice_mut(0u64, total), mapped, total)
+        com_res_unmap_empty(cache.rb_bufs[reg])
+        readbacks.push(floki_film_pass.CustomBufferReadback {
+            register: out.register,
+            stride: out.stride,
+            element_count: out.element_count,
+            bytes: move bytes,
+        })
+    }
+    floki_film_pass.CustomPassResult {
+        readbacks: move readbacks,
+        telemetry: move telemetry,
+        dispatches: request.steps.len(),
+        gpu_ns,
+    }
+}
