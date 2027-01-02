@@ -1,0 +1,140 @@
+namespace floki_gpu.lighting
+
+priv fn environment_kernels(metal: bool) -> str {
+    """
+    uint invertCdf(READ(float) values, uint start, uint count, float target) {
+        uint lo = start, hi = start + count;
+        while (lo + 1u < hi) {
+            uint mid = lo + (hi - lo) / 2u;
+            if (values[mid] <= target) lo = mid; else hi = mid;
+        }
+        return lo;
+    }
+
+    float residual(READ(float) values, uint i, float target) {
+        float t = (target - values[i]) / (values[i + 1u] - values[i]);
+        return (t <= 0.0f || t >= 1.0f) ? 0.5f : t;
+    }
+
+    float3 rgbAt(READ(float) rgb, uint index) {
+        uint k = index * 3u;
+        return float3(rgb[k], rgb[k+1u], rgb[k+2u]);
+    }
+
+    uint2 envPixel(float3 w, uint width, uint height) {
+        float u = (w.z == 0.0f && w.x == 0.0f) ? 0.0f : atan2(w.z, w.x) / (2.0f * PI_F);
+        float v = atan2(length(w.xz), w.y) / PI_F;
+        return min(uint2(uint((u < 0.0f ? u + 1.0f : u) * float(width)), uint(v * float(height))),
+                   uint2(width - 1u, height - 1u));
+    }
+
+    float density(READ(float) values, uint width, uint height, uint x, uint y) {
+        uint k = height + 1u + y * (width + 1u) + x;
+        float halfStep = 0.5f * PI_F / float(height);
+        float area = 4.0f * PI_F * sin((2.0f * float(y) + 1.0f) * halfStep) * sin(halfStep) / float(width);
+        return (values[y+1u] - values[y]) * (values[k+1u] - values[k]) / area;
+    }
+
+    ${entry("sampleHdri", metal)}
+        uint w = frame.envWidth, h = frame.envHeight;
+        float2 xi = clamp(queries[id].xy, 0.0f, 0.99999994f);
+        uint y = invertCdf(cdf, 0u, h, xi.y);
+        uint base = h + 1u + y * (w + 1u);
+        uint col = invertCdf(cdf, base, w, xi.x);
+        uint x = col - base;
+        float phi = 2.0f * PI_F * (float(x) + residual(cdf, col, xi.x)) / float(w);
+        // Half-angle differences retain longitude even inside tiny polar caps.
+        float d = 0.5f * PI_F / float(h);
+        float a = sin(float(min(y, h-1u-y)) * d);
+        float b = sin(float(min(y, h-1u-y)+1u) * d);
+        float fy = residual(cdf, y, xi.y);
+        bool south = y >= h / 2u;
+        float q = a*a + (b*b - a*a) * (south ? 1.0f - fy : fy);
+        float r = 2.0f * sqrt(max(0.0f, q * (1.0f - q)));
+        float mu = (south ? -1.0f : 1.0f) * (1.0f - 2.0f * q);
+        outputA[id] = float4(r * cos(phi), mu, r * sin(phi), density(cdf, w, h, x, y));
+        outputB[id] = float4(rgbAt(dataIn, y*w+x), 1.0f);
+    }
+
+    ${entry("evaluateHdri", metal)}
+        uint w = frame.envWidth, h = frame.envHeight;
+        uint2 p = envPixel(queries[id].xyz, w, h);
+        float pdf = density(cdf, w, h, p.x, p.y);
+        float bsdf = max(0.0f, queries[id].w);
+        float peak = max(pdf, bsdf);
+        float2 pair = peak > 0.0f ? float2(pdf, bsdf) / peak : float2(0.0f, 0.0f);
+        outputA[id] = float4(rgbAt(dataIn, p.y*w+p.x), pdf);
+        outputB[id] = peak > 0.0f ? float4(pair / (pair.x + pair.y), pair * pair / dot(pair,pair))
+                                  : float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    ${entry("diffuseSh", metal)}
+        float3 n = queries[id].xyz;
+        float3 first = auxiliary[1].xyz*n.x + auxiliary[2].xyz*n.y + auxiliary[3].xyz*n.z;
+        float3 mixed = auxiliary[4].xyz*n.x*n.y + auxiliary[5].xyz*n.y*n.z + auxiliary[6].xyz*n.x*n.z;
+        float3 second = 1.092548431f * mixed + 0.315391565f * auxiliary[7].xyz * (3.0f*n.y*n.y - 1.0f)
+                      + 0.546274215f * auxiliary[8].xyz * (n.x*n.x - n.z*n.z);
+        outputA[id] = float4(PI_F * (0.282094792f * auxiliary[0].xyz +
+            (2.0f/3.0f) * 0.488602512f * first + 0.25f * second), 1.0f);
+    }
+    """
+}
+
+priv fn specular_kernels(metal: bool) -> str {
+    """
+    float3 ggxHalf(uint i, uint count, float alpha) {
+        float phi = 2.0f * PI_F * (float(i)+0.5f) / float(count);
+        float v = min(float(REVERSE(i)) * 2.3283064365386963e-10f, 0.99999994f);
+        float c = sqrt((1.0f-v) / (1.0f-v+alpha*alpha*v));
+        float r = sqrt(max(0.0f, 1.0f-c*c));
+        return float3(r*cos(phi), r*sin(phi), c);
+    }
+
+    ${entry("prefilterGgx", metal)}
+        float phi = 2.0f*PI_F*(float(gid.x)+0.5f) / float(frame.width);
+        float theta = PI_F*(float(gid.y)+0.5f) / float(frame.height);
+        float3 n = float3(sin(theta)*cos(phi), cos(theta), sin(theta)*sin(phi));
+        float3 up = abs(n.z) < 0.999f ? float3(0,0,1) : float3(1,0,0);
+        float3 s = normalize(cross(up,n)), t = cross(n,s);
+        float3 sum = float3(0,0,0);
+        float weight = 0.0f;
+        float alpha = frame.roughness*frame.roughness;
+        uint count = alpha == 0.0f ? 1u : frame.samples;
+        for (uint i=0u; i<count; ++i) {
+            float3 h = ggxHalf(i, count, alpha);
+            float nl = 2.0f*h.z*h.z-1.0f;
+            if (nl <= 0.0f) continue;
+            float3 l = 2.0f*h.z*(h.x*s+h.y*t) + nl*n;
+            uint2 p = envPixel(l, frame.envWidth, frame.envHeight);
+            sum += nl * rgbAt(dataIn, p.y*frame.envWidth+p.x);
+            weight += nl;
+        }
+        outputA[id] = float4(sum / weight, 1.0f);
+    }
+
+    float fifthPower(float x) { return x*x*x*x*x; }
+
+    ${entry("integrateDfg", metal)}
+        float nv = float(gid.x) / float(frame.width-1u);
+        float rough = float(gid.y) / float(frame.height-1u);
+        if (gid.y == 0u) {
+            float f = fifthPower(1.0f-nv);
+            outputA[id] = float4(1.0f-f, f, 0.0f, 1.0f);
+            return;
+        }
+        float vx = sqrt(max(0.0f, 1.0f - nv*nv));
+        float alpha = rough*rough, k = 0.5f*alpha;
+        float2 ab = float2(0,0);
+        for (uint i=0u; i<frame.samples; ++i) {
+            float3 h = ggxHalf(i, frame.samples, alpha);
+            float vh = clamp(vx*h.x + nv*h.z, 0.0f, 1.0f);
+            float nl = 2.0f*vh*h.z - nv;
+            if (nl <= 0.0f) continue;
+            float g = nl / ((nl*(1.0f-k)+k)*(nv*(1.0f-k)+k));
+            float f = fifthPower(1.0f-vh);
+            ab += float2(1.0f-f,f) * (g*vh/h.z);
+        }
+        outputA[id] = float4(ab / float(frame.samples), 0.0f, 1.0f);
+    }
+    """
+}

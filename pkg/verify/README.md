@@ -98,7 +98,7 @@ Supply CPU and GPU timestamps on a common calibrated nanosecond clock. `record_g
 
 The bounded frame history (`FrameProfileSnapshot`) supports exact integer nearest-rank percentiles and floating-point means via `zone_stats` and `frame_stats`. Use `detect_budget_violations` for 120 FPS, 60 FPS or per-zone limits. `export_chrome_trace_json` writes Chrome Trace Event Format JSON with a `u64` thread ID so worker IDs plus one remain distinct from the main thread (zero).
 
-Run `blood --frozen test pkg/verify/profiler_tests.blood` to verify nested self-time invariants, stack error rejection, percentile accuracy, budget alerts, ring-buffer wraparound and Chrome Trace JSON decoding.
+Run `blood --frozen test pkg/verify/profiler_tests.blood` to verify nested self-time invariants, stack error rejection, percentile accuracy, budget alerts, ring-buffer wraparound and Chrome Trace JSON decoding. Gate, pose, preflight, profile, frame and mix tests construct `floki_graph.calibration_studio()` directly in memory without reading host fixture files.
 
 ## Game benchmarks and title-independent parity
 

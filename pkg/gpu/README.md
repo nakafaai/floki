@@ -45,6 +45,55 @@ The [report checks](encode_receipt.blood) bind each completed pair to its reques
 
 The [GPU manifest](package.blood) compiles zero C or Objective-C sources (`only_blood_sources: true`), uses the Blood `abi` package to derive HLSL declarations for the scalar scene, surface and light records, and imports [`floki_visibility`](../visibility/README.md) for the Pass 1 3D per-pixel visibility ABI ([visibility bridge](visibility_bridge.blood) and [parity checks](visibility_parity_tests.blood)). The [active Pure Blood driver](driver.blood) (`GpuSession` and `GpuHost`) dispatches directly to Pure Blood D3D12/NVENC (`DxFrameRenderer` and `DxFrameEncoder`), Apple Metal/VideoToolbox (`apple_probe.Renderer` and `apple_probe.FrameEncoder`), and Vulkan 1.4 (`vk_probe.VkFrameRenderer`). The [Vulkan backend guide](vulkan/README.md) describes offline SPIR-V shader preparation and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
 
+## Light a surface from an environment map
+
+Use [floki_gpu.lighting](lighting/hdri_ibl.blood) for standalone reference
+integrals and compute passes. Decode one Radiance RGBE picture with
+`Hdri.decode(bytes, max_pixels)` or pass packed, nonnegative linear RGB to
+`Hdri.from_linear(width, height, rgb)`. The decoder retains the file exposure
+and primaries. The north pole is +Y and longitude runs from +X towards +Z.
+Each texel has constant radiance. `sample_hdri(u1, u2)` draws a row and
+column by luminance times solid angle, then samples longitude and cosine of
+colatitude inside the cell. Use `pdf_hdri(direction)` per steradian for
+the other MIS proposal. `mis_weight` accepts sample count times density.
+
+Call [project_sh](lighting/irradiance.blood) once and evaluate the nine
+RGB coefficients at a unit normal. Multiply irradiance by diffuse albedo
+divided by pi. For [GGX](lighting/specular.blood), bake `mip_chain(samples)`
+per environment and share `dfg_lut(size, samples)` across environments.
+Interpolate the mips at perceptual roughness times the last level and
+the LUT at (N dot V, roughness). Combine as `filtered * (F0 * scale + bias)`.
+The single-scatter model loses energy at high roughness.
+
+Use [contact_shadow](lighting/contact_shadows.blood) with positive linear
+view Z in metres, a top-left origin, square pixels, a centred principal
+point and an external blue-noise sample in [0, 1). One means blocked.
+Use `contact_ray` against local triangles for a closed world-space segment
+when the blocker may be off screen. [gtao](lighting/gtao.blood) returns
+visibility and a bent normal. Use the bent direction for diffuse lookup
+and `multi_bounce_ao` for the RGB visibility factor. The depth passes see
+only the nearest recorded surface.
+
+Emit [shaders](lighting/shaders.blood) with `.Metal` or `.Hlsl`. Dispatch
+8 by 8 groups over the destination with the 64-byte `Parameters` at slot
+0. Use positive sizes and sample, slice and step counts. Bind packed RGB
+or depth at 1 and `gpu_cdf()` at 2. Slots 3 through 6 hold float4 records.
+For Vulkan use set zero with zero register shifts for b, t and u.
+
+| Entry | Query 3 | Auxiliary 4 | Output 5 | Output 6 |
+| --- | --- | --- | --- | --- |
+| `sampleHdri` | Uniform XY | | Direction and PDF | Radiance |
+| `evaluateHdri` | Direction and BSDF PDF | | Radiance and PDF | Balance and power pairs, environment first |
+| `diffuseSh` | Unit normal | `Irradiance.upload()` | Irradiance | |
+| `prefilterGgx` | | | Filtered RGB for one roughness level | |
+| `integrateDfg` | | | Scale and bias, at least 2 by 2 | |
+| `contactShadow` | View normal | Blue noise in W | Occlusion in X | |
+| `gtao` | View normal | Albedo and blue noise | Bent normal and visibility | Multi-bounce visibility |
+
+Run `blood --frozen test pkg/gpu/lighting --engine native --show-output`
+for the deterministic estimators, allocation budgets and ABI checks.
+The host selects and dispatches passes separately.
+
 ## Reorder a bounce and resample lighting
 
 The [integrator](integrator/shaders.blood) exposes standalone compute programs
@@ -156,6 +205,17 @@ and compare 128 point lights with uniform, power and mixture sampling.
 with reuse against a half-disk integral. One retained sample still costs
 multiple proposals and visibility queries. Report MSE independently of
 frame time and compare initial RIS as well as the one-draw baselines.
+
+## Bind a blue-noise volume
+
+The [sampling prelude](sampling/blue_noise.blood) is opt-in. The host supplies the resource and frame index. The existing film programs keep their bindings and sequences.
+
+1. Generate a 128 by 128 by 64 [rank volume](../math/README.md#generate-a-spatiotemporal-rank-mask) in the caller. Use `.R8Unorm` for scalar bytes, `.R16Unorm` for little-endian words or `.Rg8Unorm` for two interleaved byte masks. The GPU package accepts these bytes without importing the generator.
+2. Construct `floki_gpu.sampling.BlueNoiseVolumeDesc.new(format, layout)?`. Choose `.Packed` for tight rows, `.D3D12` for 256-byte row pitches and 512-byte placed offsets, or `.Metal { alignment }` with the device's byte alignment. Metal accepts powers of two through 4096 here. Respect `offset_alignment()` and copy the result of `upload(packed)?` with `row_pitch()` and `slice_pitch()`. The returned buffer includes zero padding in `byte_length()`. For a structured view, bind that same buffer as little-endian 32-bit words with stride four.
+3. Append `descriptor.prelude(language, binding)` after standard imports. Select `.Hlsl` for Slang or HLSL, or `.Metal` for MSL with the Metal namespace in scope. Use `.Texture` for one read-only 3D UNORM texture, or `.Words` for a structured buffer. Declare the input at the caller's slot. Construct `FlokiSampling samples = { volume, frame_index };` in the entry point.
+4. Call `samples.floki_stbn_fetch(px, frame, dim)` for a rank in [0, 1) or `samples.floki_owen_sobol_sample(px, sample_idx, dim, seed)` for a digitally shifted [scrambled coordinate](sampling/sobol.blood). Use full-image pixel positions. X and Y wrap at 128 and time wraps at 64. RG uses adjacent dimensions as a pair. Higher pairs and scalar dimensions translate the tile. The first ten Sobol coordinates use distinct direction rows. Later dimensions reuse those rows with different scramble seeds. Keep frame and seed fixed across a sample prefix.
+
+Run `blood --frozen test pkg/gpu/sampling --engine native` for the [CPU checks](sampling/blue_noise_tests.blood). The reference reads bytes directly, recovers left-aligned integer ranks with `fetch_bits`, and compares `sample_bits` before the final 24-bit float conversion. These tests cover the generated source and ABI. Hardware dispatch requires a separate device check.
 
 ## Run a solver on Direct3D 12
 

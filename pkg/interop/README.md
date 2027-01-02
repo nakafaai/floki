@@ -8,7 +8,7 @@ For a file-backed camera, [MuxWriter](mux_write.blood) validates each access uni
 
 For a file, supply a [`MovSource`](container/window.blood) layer and call `verify_mov_source(length)` with a callback that receives the zero-based chunk index and its 32-byte PCM SHA-256. Only use the observations if verification succeeds. The in-memory entry point uses the same parser. The reader requests aligned blocks of at most 64 KiB, retains the validated track tables and reads across block boundaries without allocating a complete movie, metadata box or sample. The [film host](../film_host/movie.blood) owns file handles, stable identity checks and block pins.
 
-To deliver an approved AVC camera as a fast-start MP4, use [`remux_mov_source`](container/delivery.blood) or `remux_mov_bytes` with its trusted MOV SHA-256. Both preserve the complete AVC configuration, sample payloads, IDRs and presentation times. Only the 48 kHz stereo mix is encoded, using AAC-LC. See [delivery clocks, staging and limits](../../docs/mux.md#make-a-fast-start-mp4).
+To deliver an approved AVC camera as a fast-start MP4, use [`remux_mov_source`](container/delivery.blood) or `remux_mov_bytes` with its trusted MOV SHA-256. Both preserve the complete AVC configuration, sample payloads, IDRs and presentation times while reusing one AAC packet buffer across streamed passes. Only the 48 kHz stereo mix is encoded, using AAC-LC. See [delivery clocks, staging and limits](../../docs/mux.md#make-a-fast-start-mp4).
 
 When two codecs share the same absolute sample interval, verify the first movie with both the mux replay and the independent container reader. Then use [`MuxMovie.into_pcm(move movie)`](../../docs/mux.md#prepare-a-camera) to transfer the original float32 vector to the next mix. Consuming the movie ends access to its stream and tables. The transfer preserves every sample bit without another PCM allocation.
 
@@ -109,4 +109,4 @@ For triangle `t` and corner `k` in 0 through 2, the pair `(triangle.face, vertex
 - Positions and UVs are stored at binary32 precision. The projection reports each channel that rounded. Nonfinite packed values, collapsed or reversed geometric triangles and degenerate fans fail. A collinear edge split can produce such a fan even on a valid polygon.
 - The mesh is limited to 1,048,576 triangles. Each material consumes three accessors. The existing GLB table, component and byte limits still apply.
 
-Run `blood --frozen test pkg/interop/glb_sop_tests.blood` for the CPU round trips and failure cases.
+Run `blood --frozen test pkg/interop/glb_sop_tests.blood` for the CPU round trips and failure cases. The USDA, stage and GLB world round-trip tests construct `floki_graph.calibration_studio()` directly in memory without reading host fixture files.
