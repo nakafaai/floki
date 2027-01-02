@@ -31,6 +31,8 @@ A failed GPU wait stops teardown before any session children are destroyed. A fa
 
 The aggressive preset's 45% threshold is an analytical estimate from tile areas and shading footprints on the test profiles. Actual GPU savings require a device benchmark. `step_frame` simulates work against the predicted display period. The replay method `XrSessionDriver.step_observed_frame` injects sample, start and submission times before the frame begins. Both methods return `simulated = true`. The `motion_to_photon_ns` field estimates sample-to-predicted-display time. Neither path measures photons, compositor drops or actual reprojection. `previous_frame_discarded` records a qualified begin result separately from the current frame's estimated deadline miss.
 
+Session telemetry hashes every event, anchor, frame and shutdown record incrementally through `std.hash.Blake3` so `telemetry_blake3_hex()` runs in O(1) time without growing an unbounded byte buffer. Default retention is zero bytes (`telemetry_retained_bytes() == 0`, while `telemetry_byte_count()` tracks total hashed bytes). Call `set_telemetry_history_limit(max_bytes)` (up to `XR_MAX_TELEMETRY_HISTORY_BYTES`, 64 KiB) to retain a bounded trailing byte window accessible through `telemetry_history_bytes()`.
+
 ## CPU verification
 
 The [mock runtime](recording_tests.blood) supplies scripted lifecycle events, head poses and gaze samples to the session tests. These fixtures stay private to the test suite. A real headset still needs its own tracking and display checks.
