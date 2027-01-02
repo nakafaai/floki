@@ -928,7 +928,7 @@ limits. Device capacity still determines which frames fit.
 
 ## Submit unified film frames and SVGF v2
 
-Call [film_pipeline_plan](film_path/plan.blood) with the frame, indexed scene
+Call [film_pipeline_plan](film_path/unified/profile.blood) with the frame, indexed scene
 and configuration. The default profile returns the existing E3.4 plan.
 For `.NextUnified`, match the raster and seed to the frame. The indexed
 scene belongs to the pinned path. The unified host supplies solved hits,
@@ -938,13 +938,13 @@ Implement [FilmEncoder](film_path/unified/submission.blood) in the device
 host and call `program.dispatch(epoch, sample)?` once per solved exposure.
 Sample indices start at zero. Use `program.shaders()` for compilation and
 bind every external view before its first read. The Windows
-[film_pipeline_windows](film_path/dxr_pipeline.blood) entry selects the
+[film_pipeline_windows](film_path/unified/profile.blood) entry selects the
 pinned DXIL path or submits all unified exposures. The host accumulates
 the exposure outputs. DXR and Vulkan use the HLSL graph. Metal uses MSL.
 The entry checks hardware consent and the measured working set before
 encoding. There is no implicit CPU fallback.
 
-- In `begin`, stage the sample and copy `Exposure.raster` into both
+- In `begin`, stage the sample and copy `FilmExposure.raster` into both
   `@raster` and `FilmUniforms.raster`. Advance the epoch on cuts. Reset
   previous surfaces, reservoirs, moments and guides when incompatible.
 - In `launch`, bind the supplied kernel and resource views, then dispatch
