@@ -124,7 +124,7 @@ See [docs/showcase.md](docs/showcase.md) for transcripts and credits, and [docs/
 - **Windows:** Direct3D 12, DXR, Vulkan, NVENC, and native desktop game playback ([Windows guide](docs/dxr-query.md), [game viewer](pkg/cli/README.md#plan-run-replay-and-package-a-game-scaffold)).
 - **Apple silicon:** Metal 3, VideoToolbox, AudioToolbox, native Metal film host capture/delivery, and standalone Metal film takes ([Apple guide](docs/apple-probe.md), [film host guide](pkg/film_host/README.md), [Metal film guide](pkg/film_metal/README.md)).
 - **Linux:** CPU verification, offline planning, and desktop game builds ([CI workflow](.github/workflows/ci.yml)).
-- **Web, mobile, and consoles:** Portable WASI game builds, Android and iOS native session libraries, and console HAL adapters ([export guide](pkg/mobile_web/README.md)).
+- **Web, mobile, and consoles:** Portable WASI `FLKW` binary game builds, Android and iOS 6-export native session libraries (`floki_game_open`, `floki_game_bindings`, `floki_game_catalog`, `floki_game_step`, `floki_game_frame`, `floki_game_close`), and console HAL adapters ([export guide](pkg/mobile_web/README.md)).
 
 Hardware execution requires explicit `--enable-hardware` opt-in. See the [backend matrix](docs/production-guide.md#gpu-backends) and [device guide](pkg/cli/README.md#render-on-a-supported-device).
 
