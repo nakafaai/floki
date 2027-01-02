@@ -1,0 +1,403 @@
+/// Wave G7 Phase B Vulkan 1.4 auxiliary pass planning, decoupled `scene_extent`
+/// vs `present_extent` geometry, zero-alloc RetroOptics/Wetness UBO packing,
+/// and 3D Froxel transient image descriptors.
+namespace floki_gpu.vk_probe
+
+/// Planned auxiliary dispatch and indirect-count metadata for one Vulkan frame.
+pub struct VkAuxFramePlan {
+    pub scene_extent: VkExtent2D = VkExtent2D {}
+    pub present_extent: VkExtent2D = VkExtent2D {}
+    pub retro_active: bool = false
+    pub wetness_active: bool = false
+    pub hiz_active: bool = false
+    pub hiz_max_draws: u32 = 0
+    pub hiz_indirect_buffer: BufferHandle = BufferHandle { raw: 0 }
+    pub hiz_count_buffer: BufferHandle = BufferHandle { raw: 0 }
+    pub ddgi_dispatch: VkDispatchIndirectCommand = VkDispatchIndirectCommand {}
+    pub froxel_inject_dispatch: VkDispatchIndirectCommand = VkDispatchIndirectCommand {}
+    pub froxel_raymarch_dispatch: VkDispatchIndirectCommand = VkDispatchIndirectCommand {}
+    pub fluid_splat_count: u32 = 0
+    pub fluid_filter_dispatch: VkDispatchIndirectCommand = VkDispatchIndirectCommand {}
+    pub transparent_draw_count: u32 = 0
+    pub vfx_instance_count: u32 = 0
+    pub sprite2d_count: u32 = 0
+    pub debug_gizmo_vertices: u32 = 0
+    pub msdf_quad_count: u32 = 0
+    pub aux_dynamic_bytes: u64 = 0
+}
+
+/// Zero-alloc little-endian u32 write for `@budget(max_heap_allocs: 0)` UBO packers.
+priv fn vk_put_u32(mut dst: [u8], off: u64, v: u32) {
+    dst[off + 0] = (v & 0xffu32).to_u8()
+    dst[off + 1] = ((v >> 8u32) & 0xffu32).to_u8()
+    dst[off + 2] = ((v >> 16u32) & 0xffu32).to_u8()
+    dst[off + 3] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn vk_put_f32(mut dst: [u8], off: u64, v: f32) {
+    vk_put_u32(mut dst, off, v.to_bits())
+}
+
+/// Zero-alloc 48-byte `RetroOpticsUbo` packer (`@budget(max_heap_allocs: 0)`).
+pub fn vk_pack_retro_optics_ubo(
+    retro: floki_gpu.GpuRetroOptics,
+    scene_ext: VkExtent2D,
+    present_ext: VkExtent2D,
+    mut out: [u8],
+) -> u64 {
+    if out.len() < floki_gpu.GPU_RETRO_OPTICS_BYTES { return 0 }
+    vk_put_f32(mut out, 0, scene_ext.width.to_f32())
+    vk_put_f32(mut out, 4, scene_ext.height.to_f32())
+    vk_put_f32(mut out, 8, present_ext.width.to_f32())
+    vk_put_f32(mut out, 12, present_ext.height.to_f32())
+    vk_put_u32(mut out, 16, retro.upscale_mode)
+    vk_put_u32(mut out, 20, retro.color_quant_bits)
+    vk_put_u32(mut out, 24, retro.dither_mode)
+    vk_put_u32(mut out, 28, retro.flags | (retro.point_sampling << 8u32))
+    vk_put_f32(mut out, 32, retro.bayer_dither_strength)
+    vk_put_f32(mut out, 36, retro.crt_scanline_strength)
+    vk_put_f32(mut out, 40, retro.affine_uv_weight)
+    vk_put_f32(mut out, 44, retro.vertex_snap_res[0])
+    floki_gpu.GPU_RETRO_OPTICS_BYTES
+}
+
+/// Zero-alloc 32-byte `GpuWetnessParams` UBO packer (`@budget(max_heap_allocs: 0)`).
+pub fn vk_pack_wetness_ubo(wet: floki_gpu.GpuWetnessParams, mut out: [u8]) -> u64 {
+    if out.len() < floki_gpu.GPU_WETNESS_PARAMS_BYTES { return 0 }
+    vk_put_f32(mut out, 0, wet.global_wetness)
+    vk_put_f32(mut out, 4, wet.porosity_scale)
+    vk_put_f32(mut out, 8, wet.puddle_level)
+    vk_put_f32(mut out, 12, wet.specular_f0)
+    vk_put_f32(mut out, 16, wet.roughness_floor)
+    vk_put_f32(mut out, 20, wet.ripple_phase)
+    vk_put_f32(mut out, 24, wet.ripple_intensity)
+    vk_put_u32(mut out, 28, wet.flags)
+    floki_gpu.GPU_WETNESS_PARAMS_BYTES
+}
+
+/// Build a 3D `VkImageCreateInfo` (e.g. Frostbite `160x90x64` Froxel volume)
+/// from a lowered transient binding plan.
+pub fn vk_transient_image3d_create_info(
+    input: VkTransientAllocationInput,
+    bind_plan: VkAliasedBindPlan,
+    depth: u32,
+) -> VkImageCreateInfo {
+    VkImageCreateInfo {
+        image_type: VK_IMAGE_TYPE_3D,
+        format: input.vk_format,
+        extent: VkExtent3D { width: input.width, height: input.height, depth: std.num.max(depth, 1u32) },
+        usage: bind_plan.image_usage,
+    }
+}
+
+priv fn vk_div_ceil(n: u32, d: u32) -> u32 {
+    if n == 0u32 { return 0u32 }
+    ((n - 1u32) / d) + 1u32
+}
+
+/// Append Wave G7 Phase B auxiliary passes (`Two-Pass Hi-Z`, `DDGI`, `Froxel`,
+/// `Fluid SSFR`, `Forward+ Glass`, `GPU VFX`, `Sprite2D`, `DebugGizmo`, and
+/// native `present_extent` `MsdfHud`) into the frame's pass/barrier lists.
+priv fn vk_build_aux_plan_and_passes(
+    presenter: VkWorldPresenter,
+    input: VkWorldFrameInput,
+    scene_ext: VkExtent2D,
+    present_ext: VkExtent2D,
+    mut barriers: Vec<VkImageMemoryBarrier2>,
+    mut passes: Vec<VkRecordedPass>,
+) -> VkAuxFramePlan {
+    let retro_active = input.retro_optics.flags != 0u32 ||
+        input.retro_optics.color_quant_bits > 0u32 ||
+        input.retro_optics.point_sampling != 0u32 ||
+        scene_ext.width != present_ext.width || scene_ext.height != present_ext.height
+    let wetness_active = input.wetness.global_wetness > 0.0f32 ||
+        input.wetness.puddle_level > 0.0f32 ||
+        input.wetness.flags != 0u32
+    let gx8 = vk_div_ceil(scene_ext.width, 8u32)
+    let gy8 = vk_div_ceil(scene_ext.height, 8u32)
+
+    let aux = VkAuxFramePlan {
+        scene_extent: scene_ext,
+        present_extent: present_ext,
+        retro_active,
+        wetness_active,
+        hiz_indirect_buffer: input.hiz_indirect_buffer,
+        hiz_count_buffer: input.hiz_count_buffer,
+        fluid_filter_dispatch: VkDispatchIndirectCommand { x: gx8, y: gy8, z: 1 },
+    }
+    let dyn_bytes: u64 = 0
+    if retro_active { dyn_bytes += floki_gpu.GPU_RETRO_OPTICS_BYTES }
+    if wetness_active { dyn_bytes += floki_gpu.GPU_WETNESS_PARAMS_BYTES }
+
+    // 1. G7-6a Two-Pass Hi-Z GPU-Driven Meshlet Occlusion Culling (`vkCmdDrawIndexedIndirectCount`).
+    if input.hiz_cull is .Some(hz) && !hz.meshlets.is_empty() {
+        let mc = hz.meshlets.len().to_u32()
+        let groups = vk_div_ceil(mc, 64u32)
+        aux.hiz_active = true
+        aux.hiz_max_draws = std.num.min(hz.uniforms.max_indirect_draws, mc)
+        dyn_bytes += 256u64 + hz.meshlets.len() * floki_gpu.HIZ_MESHLET_BOUNDS_BYTES
+
+        let b0 = barriers.len().to_u32()
+        barriers.push(vk_image_barrier2(VkImageBarrierSpec {
+            image: presenter.hiz_image,
+            old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            new_layout: VK_IMAGE_LAYOUT_GENERAL,
+            src_stage: VK_PIPELINE_STAGE_2_NONE,
+            src_access: VK_ACCESS_2_NONE,
+            dst_stage: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            dst_access: VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+        }))
+        passes.push(VkRecordedPass {
+            stage: .HiZCullPass1,
+            shader_stage: .HiZCullPass1Comp,
+            barrier_start: b0,
+            barrier_count: 1,
+            render_extent: scene_ext,
+            draw_or_group_count: groups,
+        })
+        let b1 = barriers.len().to_u32()
+        barriers.push(vk_image_barrier2(VkImageBarrierSpec {
+            image: presenter.hiz_image,
+            old_layout: VK_IMAGE_LAYOUT_GENERAL,
+            new_layout: VK_IMAGE_LAYOUT_GENERAL,
+            src_stage: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            src_access: VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            dst_stage: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+            dst_access: VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+        }))
+        passes.push(VkRecordedPass {
+            stage: .HiZCullPass2,
+            shader_stage: .HiZCullPass2Comp,
+            barrier_start: b1,
+            barrier_count: 1,
+            render_extent: scene_ext,
+            draw_or_group_count: groups,
+        })
+    }
+
+    // 2. G7-6a DDGI Probe Update.
+    if input.ddgi is .Some(vol) {
+        let cols = vol.probe_counts[0] * vol.probe_counts[2]
+        let rows = vol.probe_counts[1]
+        aux.ddgi_dispatch = VkDispatchIndirectCommand { x: std.num.max(cols, 1u32), y: std.num.max(rows, 1u32), z: 1 }
+        dyn_bytes += floki_gpu.DDGI_VOLUME_DESC_BYTES + 64u64
+        let b0 = barriers.len().to_u32()
+        barriers.push(vk_image_barrier2(VkImageBarrierSpec {
+            image: presenter.ddgi_irradiance_image,
+            old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            new_layout: VK_IMAGE_LAYOUT_GENERAL,
+            src_stage: VK_PIPELINE_STAGE_2_NONE,
+            src_access: VK_ACCESS_2_NONE,
+            dst_stage: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            dst_access: VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        }))
+        barriers.push(vk_image_barrier2(VkImageBarrierSpec {
+            image: presenter.ddgi_visibility_image,
+            old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            new_layout: VK_IMAGE_LAYOUT_GENERAL,
+            src_stage: VK_PIPELINE_STAGE_2_NONE,
+            src_access: VK_ACCESS_2_NONE,
+            dst_stage: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            dst_access: VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        }))
+        passes.push(VkRecordedPass {
+            stage: .DdgiUpdate,
+            shader_stage: .DdgiUpdateComp,
+            barrier_start: b0,
+            barrier_count: 2,
+            render_extent: VkExtent2D { width: cols * 10u32, height: rows * 10u32 },
+            draw_or_group_count: aux.ddgi_dispatch.x * aux.ddgi_dispatch.y,
+        })
+    }
+
+    // 3. G7-6a Frostbite 3D Froxel Volumetrics (`160x90x64`).
+    if input.froxel is .Some(fx) {
+        aux.froxel_inject_dispatch = VkDispatchIndirectCommand {
+            x: fx.dispatch_inject[0], y: fx.dispatch_inject[1], z: fx.dispatch_inject[2],
+        }
+        aux.froxel_raymarch_dispatch = VkDispatchIndirectCommand {
+            x: fx.dispatch_raymarch[0], y: fx.dispatch_raymarch[1], z: fx.dispatch_raymarch[2],
+        }
+        dyn_bytes += 256u64 + fx.volumes.len() * floki_gpu.FROXEL_LOCAL_VOLUME_BYTES +
+            fx.lights.len() * floki_gpu.FROXEL_LIGHT_INPUT_BYTES
+        let b0 = barriers.len().to_u32()
+        barriers.push(vk_image_barrier2(VkImageBarrierSpec {
+            image: presenter.froxel_inject_image,
+            old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            new_layout: VK_IMAGE_LAYOUT_GENERAL,
+            src_stage: VK_PIPELINE_STAGE_2_NONE,
+            src_access: VK_ACCESS_2_NONE,
+            dst_stage: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            dst_access: VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        }))
+        barriers.push(vk_image_barrier2(VkImageBarrierSpec {
+            image: presenter.froxel_integrated_image,
+            old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            new_layout: VK_IMAGE_LAYOUT_GENERAL,
+            src_stage: VK_PIPELINE_STAGE_2_NONE,
+            src_access: VK_ACCESS_2_NONE,
+            dst_stage: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            dst_access: VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        }))
+        passes.push(VkRecordedPass {
+            stage: .FroxelVolumetrics,
+            shader_stage: .FroxelRaymarchComp,
+            barrier_start: b0,
+            barrier_count: 2,
+            render_extent: VkExtent2D { width: floki_gpu.FROXEL_CANONICAL_WIDTH, height: floki_gpu.FROXEL_CANONICAL_HEIGHT },
+            draw_or_group_count: fx.dispatch_inject[0] * fx.dispatch_inject[1] * fx.dispatch_inject[2],
+        })
+    }
+
+    // 4. Narrow-Range SSFR Fluid (`FluidSplat` -> `FluidNarrowRange` -> `FluidComposite`).
+    if input.fluid_splats is .Some(fl) && !fl.splats.is_empty() {
+        let sc = fl.splats.len().to_u32()
+        aux.fluid_splat_count = sc
+        dyn_bytes += floki_gpu.FLUID_PASS_UNIFORMS_BYTES + floki_gpu.FLUID_OPTICAL_PRESET_BYTES +
+            fl.splats.len() * floki_gpu.FLUID_SPLAT_PARTICLE_BYTES
+        let b0 = barriers.len().to_u32()
+        barriers.push(vk_image_barrier2(VkImageBarrierSpec {
+            image: presenter.fluid_depth_a_image,
+            old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            new_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            src_stage: VK_PIPELINE_STAGE_2_NONE,
+            src_access: VK_ACCESS_2_NONE,
+            dst_stage: VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            dst_access: VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        }))
+        barriers.push(vk_image_barrier2(VkImageBarrierSpec {
+            image: presenter.fluid_thickness_image,
+            old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            new_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            src_stage: VK_PIPELINE_STAGE_2_NONE,
+            src_access: VK_ACCESS_2_NONE,
+            dst_stage: VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            dst_access: VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        }))
+        passes.push(VkRecordedPass {
+            stage: .FluidSplat,
+            shader_stage: .FluidSplatFrag,
+            barrier_start: b0,
+            barrier_count: 2,
+            render_extent: scene_ext,
+            draw_or_group_count: sc,
+        })
+        let b1 = barriers.len().to_u32()
+        barriers.push(vk_image_barrier2(VkImageBarrierSpec {
+            image: presenter.fluid_depth_a_image,
+            old_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            new_layout: VK_IMAGE_LAYOUT_GENERAL,
+            src_stage: VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            src_access: VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            dst_stage: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            dst_access: VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+        }))
+        barriers.push(vk_image_barrier2(VkImageBarrierSpec {
+            image: presenter.fluid_depth_b_image,
+            old_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            new_layout: VK_IMAGE_LAYOUT_GENERAL,
+            src_stage: VK_PIPELINE_STAGE_2_NONE,
+            src_access: VK_ACCESS_2_NONE,
+            dst_stage: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            dst_access: VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        }))
+        passes.push(VkRecordedPass {
+            stage: .FluidNarrowRange,
+            shader_stage: .FluidNarrowRangeComp,
+            barrier_start: b1,
+            barrier_count: 2,
+            render_extent: scene_ext,
+            draw_or_group_count: gx8 * gy8,
+        })
+        let b2 = barriers.len().to_u32()
+        barriers.push(vk_image_barrier2(VkImageBarrierSpec {
+            image: presenter.fluid_depth_b_image,
+            old_layout: VK_IMAGE_LAYOUT_GENERAL,
+            new_layout: VK_IMAGE_LAYOUT_GENERAL,
+            src_stage: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            src_access: VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            dst_stage: VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            dst_access: VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+        }))
+        passes.push(VkRecordedPass {
+            stage: .FluidComposite,
+            shader_stage: .FluidCompositeComp,
+            barrier_start: b2,
+            barrier_count: 1,
+            render_extent: scene_ext,
+            draw_or_group_count: gx8 * gy8,
+        })
+    }
+
+    // 5. G7-6a Forward+ Refractive Glass & Holograms.
+    if input.transparents is .Some(tr) && !tr.sorted_draws.is_empty() {
+        let tc = tr.sorted_draws.len().to_u32()
+        aux.transparent_draw_count = tc
+        dyn_bytes += 128u64 + tr.sorted_draws.len() * floki_gpu.TRANSPARENT_DRAW_INSTANCE_BYTES
+        passes.push(VkRecordedPass {
+            stage: .ForwardTransparent,
+            shader_stage: .ForwardGlassFrag,
+            barrier_start: barriers.len().to_u32(),
+            barrier_count: 0,
+            render_extent: scene_ext,
+            draw_or_group_count: tc,
+        })
+    }
+
+    // 6. Instanced GPU VFX (particles, ribbons, decals).
+    if input.vfx is .Some(vfx) {
+        let total = vfx.particles_alpha.len() + vfx.particles_additive.len() + vfx.decals.len()
+        if total > 0 {
+            aux.vfx_instance_count = total.to_u32()
+            dyn_bytes += 192u64 + total * floki_gpu.VFX_PARTICLE_INSTANCE_BYTES
+            passes.push(VkRecordedPass {
+                stage: .GpuVfx,
+                shader_stage: .VfxParticleFrag,
+                barrier_start: barriers.len().to_u32(),
+                barrier_count: 0,
+                render_extent: scene_ext,
+                draw_or_group_count: total.to_u32(),
+            })
+        }
+    }
+
+    // 7. First-Class 2D Engine (`Sprite2dBatch`).
+    if input.sprites_2d is .Some(sp) && !sp.sorted_instances.is_empty() {
+        let sc = sp.sorted_instances.len().to_u32()
+        aux.sprite2d_count = sc
+        dyn_bytes += 176u64 + sp.sorted_instances.len() * floki_gpu.SPRITE2D_INSTANCE_BYTES
+        passes.push(VkRecordedPass {
+            stage: .Sprite2d,
+            shader_stage: .Sprite2dFrag,
+            barrier_start: barriers.len().to_u32(),
+            barrier_count: 0,
+            render_extent: scene_ext,
+            draw_or_group_count: sc,
+        })
+    }
+
+    // 8. World-space DebugGizmos (line list at `scene_extent`).
+    if !input.debug_gizmos.is_empty() {
+        let gc = input.debug_gizmos.len().to_u32()
+        aux.debug_gizmo_vertices = gc
+        dyn_bytes += 64u64 + input.debug_gizmos.len() * floki_gpu.GPU_DEBUG_GIZMO_VERTEX_BYTES
+        passes.push(VkRecordedPass {
+            stage: .DebugGizmo,
+            shader_stage: .DebugGizmoFrag,
+            barrier_start: barriers.len().to_u32(),
+            barrier_count: 0,
+            render_extent: scene_ext,
+            draw_or_group_count: gc,
+        })
+    }
+
+    // 9. Native `present_extent` Chlumsky MSDF HUD quads (recorded AFTER PostPresent).
+    if input.msdf_quad_count > 0u32 {
+        aux.msdf_quad_count = input.msdf_quad_count
+        dyn_bytes += 64u64 + input.msdf_quad_count.to_u64() * 64u64 +
+            input.msdf_atlases.len() * floki_gpu.GPU_MSDF_ATLAS_REF_BYTES
+    }
+
+    aux.aux_dynamic_bytes = dyn_bytes
+    aux
+}
