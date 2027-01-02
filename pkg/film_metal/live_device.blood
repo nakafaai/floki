@@ -1,0 +1,647 @@
+/// Live Apple Silicon Metal 3 layers implementing `floki_film_pass.FilmInkDevice`,
+/// `floki_film_pass.FilmRooflineDevice`, and `floki_film_pass.FilmPassDevice`
+/// with zero `std.Unsafe`, plain-ink support (no `Vis3dScene` required), session
+/// timing and M3 Pro roofline telemetry, standalone F5 buffer compute, and
+/// post-scene F5 compute over retained GPU-private plates.
+namespace floki_film_metal
+
+/// Driver error code returned when host platform is not Apple Silicon macOS arm64.
+pub const METAL_ERR_UNSUPPORTED_HOST: i32 = -90i32
+
+/// Driver error code returned when hardware opt-in (`allow_hardware: true`) is disabled.
+pub const METAL_ERR_DISABLED: i32 = -101i32
+
+/// Driver error code returned when VideoToolbox encode is invoked on render-only `floki_film_metal`.
+pub const METAL_ERR_HOST_ENCODER_REQUIRED: i32 = -95i32
+
+/// Driver error code returned when AudioToolbox playback is invoked on render-only `floki_film_metal`.
+pub const METAL_ERR_HOST_AUDIO_REQUIRED: i32 = -96i32
+
+priv const COPY_RESIDENT_RGBA_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void copy_resident_rgba(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    uint2 xy [[thread_position_in_grid]]) {
+    if (xy.x < dst.get_width() && xy.y < dst.get_height()) {
+        dst.write(src.read(xy), xy);
+    }
+}
+"""
+
+/// Authorization and ray-query policy for live Apple Silicon `FilmInkDeviceMetal`
+/// and `FilmPassDeviceMetal` layers.
+@derive(Copy, Eq)
+pub struct MetalInkOptions {
+    pub metal: floki_pass.MetalOptions
+    pub ray_tracing: bool = true
+}
+
+priv fn metal_error_to_ink(error: floki_pass.MetalError) -> floki_film_pass.InkError {
+    match error {
+        .Disabled => .Driver { code: METAL_ERR_DISABLED },
+        .UnsupportedHost => .Driver { code: METAL_ERR_UNSUPPORTED_HOST },
+        .UnsupportedDevice => .Driver { code: -91i32 },
+        .Invalid { at: .Shape } => .Extent,
+        .Invalid { at: .Geometry } => .Coverage,
+        .Invalid { at: .Surface } | .Invalid { at: .Buffer } | .Invalid { at: .Dispatch } => .Scene,
+        .Invalid { at: .Output } | .SourceMismatch => .Evidence,
+        .Compiler { code, .. } => .Driver { code: code.to_i32() },
+        _ => .Driver { code: -92i32 },
+    }
+}
+
+priv fn check_apple_silicon(options: floki_pass.MetalOptions) fails { floki_film_pass.InkError } {
+    options.validate() catch { error => fail metal_error_to_ink(error) }
+    if !(std.os.target() is .MacOs) || std.os.host_arch_raw() != .Some(.Aarch64) {
+        fail .Driver { code: METAL_ERR_UNSUPPORTED_HOST }
+    }
+}
+
+priv fn take_readback_resident_rgba(mut take: Take, width: u32, height: u32)
+    -> (Vec<u8>, u64, u64, u64) needs { floki_metal.PassHost } fails { floki_pass.MetalError } {
+    let plan = floki_metal.Sequence {
+        sources: [COPY_RESIDENT_RGBA_MSL],
+        resources: [
+            floki_metal.SequenceResource {
+                input: floki_metal.PassInput { slot: 0, bytes: [] },
+                width, height, surface: .Some(.Rgba8Unorm), retained: .Some(RESIDENT_COLOR_SLOT),
+            },
+            floki_metal.SequenceResource {
+                input: floki_metal.PassInput { slot: 1, bytes: [] },
+                width, height, surface: .Some(.Rgba8Unorm), clear: false, readback: true,
+            },
+        ],
+        steps: [
+            floki_metal.SequenceStep {
+                source: 0, entry: "copy_resident_rgba", threads: [16, 16, 1],
+                columns: (width + 15u32) / 16u32, rows: (height + 15u32) / 16u32, depth: 1,
+                buffers: [],
+                textures: [bind_slot(0, 0, .Read), bind_slot(1, 1, .Write)],
+            },
+        ],
+    }
+    let report = take.session.run(plan)?
+    if report.outputs.len() != 1u64 || report.gpu_ns.len() != 1u64 { fail .Invalid { at: .Output } }
+    let floki_metal.SequenceReport { outputs, gpu_ns, wait_ns, readback_ns, .. } = move report
+    let out = outputs.pop() catch { _ => fail .Invalid { at: .Output } }
+    (move out.bytes, gpu_ns[0], wait_ns, readback_ns)
+}
+
+priv linear struct MetalSessionSlot {
+    id: u64
+    config: floki_film_pass.InkSessionConfig
+    take: Take
+    has_resident: bool = false
+    has_resident_vis: bool = false
+    timing_active: bool = false
+    timing: floki_film_pass.InkDeviceTiming = floki_film_pass.InkDeviceTiming {}
+    roofline_stages: Vec<floki_film_pass.StageTelemetry> = []
+    roofline_direct_encode: bool = false
+    roofline_cpu_rgba_bytes: u64 = 0u64
+}
+
+priv linear struct MetalInkState {
+    options: MetalInkOptions
+    next_id: u64 = 1u64
+    sessions: Vec<MetalSessionSlot>
+    standalone: Option<floki_metal.SequenceSession> = .None
+}
+
+/// Thread-safe RAII runtime owning active `Take` sessions and the cached
+/// standalone `SequenceSession` backing `FilmInkDeviceMetal`, `FilmRooflineDeviceMetal`,
+/// and `FilmPassDeviceMetal`. Close via `MetalInkRuntime.close` when done.
+pub linear struct MetalInkRuntime {
+    priv state: std.sync.Shared<std.sync.Mutex<MetalInkState>>
+}
+
+/// Create a validated Apple Silicon live ink/pass runtime without eagerly opening Metal.
+pub fn MetalInkRuntime.new(options: MetalInkOptions) -> MetalInkRuntime fails { floki_pass.MetalError } {
+    options.metal.validate()?
+    let state = MetalInkState {
+        options, next_id: 1u64, sessions: Vec.new_linear<MetalSessionSlot>(), standalone: .None,
+    }
+    MetalInkRuntime { state: std.sync.Shared.new_mutex<MetalInkState>(move state) }
+}
+
+/// Release every open `Take` and standalone `SequenceSession` owned by `runtime`.
+pub fn MetalInkRuntime.close(move runtime: MetalInkRuntime) needs { floki_metal.PassHost } {
+    let MetalInkRuntime { state } = move runtime
+    std.sync.Shared.release_mutex_with<MetalInkState>(move state, { move st =>
+        let MetalInkState { sessions, standalone, .. } = move st
+        sessions.drain_with({ move slot =>
+            let MetalSessionSlot { take, .. } = move slot
+            Take.close(move take)
+        })
+        if move standalone is .Some(session) { floki_metal.SequenceSession.close(move session) }
+    })
+}
+
+/// Inspect cached pipeline and completion counters on the standalone F5 `SequenceSession`.
+pub fn MetalInkRuntime.standalone_stats(runtime: MetalInkRuntime) -> Option<floki_metal.SessionStats> {
+    std.sync.Shared.with_mutex(runtime.state, { mut st =>
+        match st.standalone {
+            .Some(session) => .Some(session.stats()),
+            .None => .None,
+        }
+    })
+}
+
+/// Inspect cached pipeline and completion counters for one active `InkSessionId`.
+pub fn MetalInkRuntime.session_stats(runtime: MetalInkRuntime, id: floki_film_pass.InkSessionId)
+    -> Option<floki_metal.SessionStats> {
+    std.sync.Shared.with_mutex(runtime.state, { mut st =>
+        for i in 0u64..st.sessions.len() {
+            if st.sessions[i].id == id.raw {
+                return .Some(st.sessions[i].take.stats())
+            }
+        }
+        .None
+    })
+}
+
+priv fn find_session_index(st: MetalInkState, id: floki_film_pass.InkSessionId) -> Option<u64> {
+    for i in 0u64..st.sessions.len() {
+        if st.sessions[i].id == id.raw { return .Some(i) }
+    }
+    .None
+}
+
+priv fn record_session_timing(mut slot: MetalSessionSlot, gpu_ns: u64, submit_ns: u64,
+    wait_ns: u64, readback_ns: u64, commands: u64, cpu_rgba_bytes: u64) {
+    if !slot.timing_active { return }
+    slot.timing.gpu_ns += gpu_ns
+    slot.timing.submit_ns += submit_ns
+    slot.timing.wait_ns += wait_ns
+    slot.timing.readback_ns += readback_ns
+    slot.timing.commands += commands
+    slot.roofline_cpu_rgba_bytes += cpu_rgba_bytes
+}
+
+priv fn copy_into_slice(mut dst: [u8], src: [u8]) fails { floki_film_pass.InkError } {
+    if dst.len() != src.len() { fail .Evidence }
+    for i in 0u64..src.len() { dst[i] = src[i] }
+}
+
+priv fn slot_render_frame(
+    mut slot: MetalSessionSlot,
+    ray_enabled: bool,
+    target: floki_film_pass.InkFrameTarget,
+    scene: floki_ink.CompiledScene,
+    geometry: Option<floki_visibility.Vis3dScene>,
+    dst_bytes: u64,
+    feeds: [floki_film_pass.CameraFeed],
+) -> (Vec<u8>, Option<floki_film_pass.InkEvidence>) needs { floki_metal.PassHost } fails { floki_film_pass.InkError } {
+    if target.width != slot.config.width || target.height != slot.config.height { fail .Extent }
+    floki_film_pass.validate_rgba(target.width, target.height, dst_bytes)?
+    floki_film_pass.validate_ink_scene(target.width, target.height, scene, feeds)?
+    let has_vis = geometry.is_some()
+    let ray = match geometry {
+        .Some(v) => ray_enabled && !v.is_empty(),
+        .None => false,
+    }
+    let opts = ExposureOptions {
+        retain_plates: true,
+        retain_resident: true,
+        readback_color: true,
+        readback_visibility: has_vis,
+        split_post: false,
+    }
+    let compiled_before = slot.take.stats().compiled
+    let host_before = std.perf.now_ns()
+    let rendered = slot.take.render_ink_post(
+        scene, geometry, ray, opts, PostPass {}, target.probe, feeds,
+    ) catch { error => fail metal_error_to_ink(error) }
+    let host_elapsed = std.perf.now_ns() - host_before
+    let pso_delta = slot.take.stats().compiled - compiled_before
+    let overhead = rendered.wait_ns + rendered.readback_ns
+    let submit_ns = if host_elapsed > overhead { host_elapsed - overhead } else { 0u64 }
+    let total_gpu = rendered.timing.pass1_ns + rendered.timing.pass2_ns
+    let cmds = if rendered.timing.pass1_ns > 0u64 { 2u64 } else { 1u64 }
+    if rendered.rgba.len() != dst_bytes { fail .Evidence }
+    slot.has_resident = true
+    slot.has_resident_vis = has_vis
+    record_session_timing(mut slot, total_gpu, submit_ns, rendered.wait_ns, rendered.readback_ns, cmds, dst_bytes)
+    if slot.timing_active {
+        let frame_rgba = target.width.to_u64() * target.height.to_u64() * 4u64
+        if rendered.timing.pass1_ns > 0u64 {
+            slot.roofline_stages.push(floki_film_pass.StageTelemetry {
+                stage: .F2Visibility3d,
+                label: if ray { floki_visibility.MSL_RAYQUERY_ENTRY } else { floki_visibility.MSL_FALLBACK_ENTRY },
+                gpu_ns: rendered.timing.pass1_ns,
+                submit_ns,
+                vram_write_bytes: frame_rgba * 14u64,
+                dispatches: 1u64,
+                pso_compiles: if pso_delta > 0u64 { 1u64 } else { 0u64 },
+            })
+        }
+        slot.roofline_stages.push(floki_film_pass.StageTelemetry {
+            stage: .F1InkRaster,
+            label: floki_film_pass.VECTOR_ENTRY_RASTER,
+            gpu_ns: rendered.timing.pass2_ns,
+            submit_ns: if rendered.timing.pass1_ns > 0u64 { 0u64 } else { submit_ns },
+            wait_ns: rendered.wait_ns,
+            vram_write_bytes: frame_rgba,
+            dispatches: 1u64,
+            pso_compiles: if rendered.timing.pass1_ns > 0u64 && pso_delta > 0u64 { pso_delta - 1u64 } else { pso_delta },
+        })
+    }
+    let .Some(vis) = geometry else { return (move rendered.rgba, .None) }
+    let .Some(frame) = rendered.frame else { fail .Evidence }
+    let counts = frame.visibility_counts(vis.surfaces) catch { error => fail metal_error_to_ink(error) }
+    let samples: Option<floki_visibility.Samples> = if target.probe.width != 0u32 {
+        .Some(frame.samples(target.probe) catch { error => fail metal_error_to_ink(error) })
+    } else { .None }
+    let evidence = floki_film_pass.InkEvidence {
+        timing: frame.timing, counts, samples, feeds: frame.feeds,
+    }
+    (move rendered.rgba, .Some(move evidence))
+}
+
+priv fn slot_submit_scene(mut slot: MetalSessionSlot, scene: floki_ink.CompiledScene)
+    needs { floki_metal.PassHost } fails { floki_film_pass.InkError } {
+    floki_film_pass.validate_ink_scene(slot.config.width, slot.config.height, scene)?
+    let opts = ExposureOptions {
+        retain_plates: true, retain_resident: true, readback_color: false, readback_visibility: false, split_post: false,
+    }
+    let compiled_before = slot.take.stats().compiled
+    let host_before = std.perf.now_ns()
+    let rendered = slot.take.render_ink_post(scene, .None, false, opts, PostPass {}) catch {
+        error => fail metal_error_to_ink(error),
+    }
+    let host_elapsed = std.perf.now_ns() - host_before
+    let pso_delta = slot.take.stats().compiled - compiled_before
+    let submit_ns = if host_elapsed > rendered.wait_ns { host_elapsed - rendered.wait_ns } else { 0u64 }
+    slot.has_resident = true
+    slot.has_resident_vis = false
+    record_session_timing(mut slot, rendered.timing.pass2_ns, submit_ns, rendered.wait_ns, 0u64, 1u64, 0u64)
+    if slot.timing_active {
+        let frame_rgba = slot.config.width.to_u64() * slot.config.height.to_u64() * 4u64
+        slot.roofline_stages.push(floki_film_pass.StageTelemetry {
+            stage: .F1InkRaster,
+            label: floki_film_pass.VECTOR_ENTRY_RASTER,
+            gpu_ns: rendered.timing.pass2_ns,
+            submit_ns,
+            wait_ns: rendered.wait_ns,
+            vram_write_bytes: frame_rgba,
+            dispatches: 1u64,
+            pso_compiles: pso_delta,
+        })
+    }
+}
+
+priv fn slot_dispatch_custom(mut slot: MetalSessionSlot, request: floki_film_pass.CustomDispatchRequest)
+    -> floki_film_pass.CustomPassResult needs { floki_metal.PassHost } fails { floki_film_pass.InkError } {
+    let env = ResidentTargets {
+        width: slot.config.width,
+        height: slot.config.height,
+        has_color: slot.has_resident,
+        has_vis: slot.has_resident_vis,
+        plates: slot.take.plates.clone(),
+    }
+    let (plan, readback_slots) = build_custom_sequence(request, .Some(env)) catch {
+        error => fail metal_error_to_ink(error),
+    }
+    let compiled_before = slot.take.stats().compiled
+    let host_before = std.perf.now_ns()
+    let report = slot.take.session.run(plan) catch { error => fail metal_error_to_ink(error) }
+    let host_elapsed = std.perf.now_ns() - host_before
+    let pso_delta = slot.take.stats().compiled - compiled_before
+    let overhead = report.wait_ns + report.readback_ns
+    let submit_ns = if host_elapsed > overhead { host_elapsed - overhead } else { 0u64 }
+    let wait_ns = report.wait_ns
+    let readback_ns = report.readback_ns
+    let res = finish_custom_report(
+        request, readback_slots.view_of(), move report, slot.config.width, slot.config.height, submit_ns, pso_delta,
+    ) catch { error => fail metal_error_to_ink(error) }
+    if request.output_target == .ResidentColor { slot.has_resident = true }
+    record_session_timing(mut slot, res.gpu_ns, submit_ns, wait_ns, readback_ns, 1u64, 0u64)
+    if slot.timing_active {
+        for stage in res.telemetry { slot.roofline_stages.push(stage.clone()) }
+    }
+    res
+}
+
+/// Open a new validated Apple Silicon ink session inside `runtime`.
+pub fn MetalInkRuntime.open_session(runtime: MetalInkRuntime, config: floki_film_pass.InkSessionConfig)
+    -> floki_film_pass.InkSessionId needs { floki_metal.PassHost } fails { floki_film_pass.InkError } {
+    floki_film_pass.validate_session_config(config)?
+    std.sync.Shared.with_mutex(runtime.state, { mut st =>
+        let res: Result<floki_film_pass.InkSessionId, floki_film_pass.InkError> = try {
+            check_apple_silicon(st.options.metal)?
+            let take = Take.new(st.options.metal) catch { error => fail metal_error_to_ink(error) }
+            let id = st.next_id
+            st.next_id += 1u64
+            st.sessions.push_linear(MetalSessionSlot { id, config, take: move take })
+            floki_film_pass.InkSessionId { raw: id }
+        }
+        res
+    })?
+}
+
+priv fn restore_linear_sessions(mut dst: Vec<MetalSessionSlot>, move src: Vec<MetalSessionSlot>)
+    needs { floki_metal.PassHost } {
+    src.drain_with({ move slot => dst.push_linear(move slot) })
+}
+
+priv fn take_session_slot(mut st: MetalInkState, id: floki_film_pass.InkSessionId)
+    -> MetalSessionSlot needs { floki_metal.PassHost } fails { floki_film_pass.InkError } {
+    let kept = Vec.new_linear<MetalSessionSlot>()
+    while !st.sessions.is_empty() {
+        let slot = st.sessions.pop_linear() catch { _ => {
+            restore_linear_sessions(mut st.sessions, move kept)
+            fail .Driver { code: -1i32 }
+        } }
+        if slot.id == id.raw {
+            restore_linear_sessions(mut st.sessions, move kept)
+            return move slot
+        }
+        kept.push_linear(move slot)
+    }
+    restore_linear_sessions(mut st.sessions, move kept)
+    fail .Driver { code: -1i32 }
+}
+
+/// Close an open session owned by `runtime` and release its Metal `Take`.
+pub fn MetalInkRuntime.close_session(runtime: MetalInkRuntime, id: floki_film_pass.InkSessionId)
+    -> () needs { floki_metal.PassHost } fails { floki_film_pass.InkError } {
+    std.sync.Shared.with_mutex(runtime.state, { mut st =>
+        let res: Result<(), floki_film_pass.InkError> = try {
+            let slot = take_session_slot(mut st, id)?
+            let MetalSessionSlot { take, .. } = move slot
+            Take.close(move take)
+        }
+        res
+    })?
+}
+
+/// Render a validated plain-ink or 3D-visibility frame on session `id`.
+pub fn MetalInkRuntime.render_frame(
+    runtime: MetalInkRuntime,
+    id: floki_film_pass.InkSessionId,
+    target: floki_film_pass.InkFrameTarget,
+    scene: floki_ink.CompiledScene,
+    geometry: Option<floki_visibility.Vis3dScene>,
+    mut dst: [u8],
+    feeds: [floki_film_pass.CameraFeed] = [],
+) -> Option<floki_film_pass.InkEvidence> needs { floki_metal.PassHost } fails { floki_film_pass.InkError } {
+    let dst_bytes = dst.len()
+    let (rgba, evidence) = std.sync.Shared.with_mutex(runtime.state, { mut st =>
+        let res: Result<(Vec<u8>, Option<floki_film_pass.InkEvidence>), floki_film_pass.InkError> = try {
+            let ray_enabled = st.options.ray_tracing
+            let slot = take_session_slot(mut st, id)?
+            let result = try slot_render_frame(mut slot, ray_enabled, target, scene, geometry, dst_bytes, feeds)
+            st.sessions.push_linear(move slot)
+            match move result {
+                .Ok(val) => move val,
+                .Err(err) => fail err,
+            }
+        }
+        res
+    })?
+    copy_into_slice(mut dst, rgba.view_of())?
+    evidence
+}
+
+/// Submit a plain-ink scene and keep `surfaces[0]` and saved plates GPU-resident.
+pub fn MetalInkRuntime.submit_scene(
+    runtime: MetalInkRuntime, id: floki_film_pass.InkSessionId, scene: floki_ink.CompiledScene,
+) -> () needs { floki_metal.PassHost } fails { floki_film_pass.InkError } {
+    std.sync.Shared.with_mutex(runtime.state, { mut st =>
+        let res: Result<(), floki_film_pass.InkError> = try {
+            let slot = take_session_slot(mut st, id)?
+            let result = try slot_submit_scene(mut slot, scene)
+            st.sessions.push_linear(move slot)
+            match move result {
+                .Ok(_) => (),
+                .Err(err) => fail err,
+            }
+        }
+        res
+    })?
+}
+
+/// Read back the GPU-resident RGBA8 render target for session `id`.
+pub fn MetalInkRuntime.readback_rgba(
+    runtime: MetalInkRuntime, id: floki_film_pass.InkSessionId, mut dst: [u8],
+) -> () needs { floki_metal.PassHost } fails { floki_film_pass.InkError } {
+    let dst_bytes = dst.len()
+    let rgba = std.sync.Shared.with_mutex(runtime.state, { mut st =>
+        let res: Result<Vec<u8>, floki_film_pass.InkError> = try {
+            let slot = take_session_slot(mut st, id)?
+            let result: Result<Vec<u8>, floki_film_pass.InkError> = try {
+                if !slot.has_resident { fail floki_film_pass.InkError.Scene }
+                floki_film_pass.validate_rgba(slot.config.width, slot.config.height, dst_bytes)?
+                let host_before = std.perf.now_ns()
+                let (bytes, gpu_ns, wait_ns, readback_ns) = take_readback_resident_rgba(
+                    mut slot.take, slot.config.width, slot.config.height,
+                ) catch { error => fail metal_error_to_ink(error) }
+                let host_elapsed = std.perf.now_ns() - host_before
+                let overhead = wait_ns + readback_ns
+                let submit_ns = if host_elapsed > overhead { host_elapsed - overhead } else { 0u64 }
+                record_session_timing(mut slot, gpu_ns, submit_ns, wait_ns, readback_ns, 1u64, dst_bytes)
+                move bytes
+            }
+            st.sessions.push_linear(move slot)
+            match move result {
+                .Ok(val) => move val,
+                .Err(err) => fail err,
+            }
+        }
+        res
+    })?
+    copy_into_slice(mut dst, rgba.view_of())?
+}
+
+/// Start a timing and roofline collection window on session `id`.
+pub fn MetalInkRuntime.begin_timing(runtime: MetalInkRuntime, id: floki_film_pass.InkSessionId)
+    -> () needs { floki_metal.PassHost } fails { floki_film_pass.InkError } {
+    std.sync.Shared.with_mutex(runtime.state, { mut st =>
+        let res: Result<(), floki_film_pass.InkError> = try {
+            let slot = take_session_slot(mut st, id)?
+            slot.timing_active = true
+            slot.timing = floki_film_pass.InkDeviceTiming {}
+            slot.roofline_stages.clear()
+            slot.roofline_direct_encode = false
+            slot.roofline_cpu_rgba_bytes = 0u64
+            st.sessions.push_linear(move slot)
+        }
+        res
+    })?
+}
+
+/// Read accumulated GPU and host timings since `begin_timing` on session `id`.
+pub fn MetalInkRuntime.device_timing(runtime: MetalInkRuntime, id: floki_film_pass.InkSessionId)
+    -> floki_film_pass.InkDeviceTiming fails { floki_film_pass.InkError } {
+    std.sync.Shared.with_mutex(runtime.state, { mut st =>
+        let res: Result<floki_film_pass.InkDeviceTiming, floki_film_pass.InkError> = try {
+            let .Some(idx) = find_session_index(st, id) else { fail floki_film_pass.InkError.Driver { code: -1i32 } }
+            if !st.sessions[idx].timing_active { fail floki_film_pass.InkError.Driver { code: -65i32 } }
+            st.sessions[idx].timing
+        }
+        res
+    })?
+}
+
+/// Read the Apple M3 Pro roofline telemetry report for session `id`.
+pub fn MetalInkRuntime.frame_roofline(runtime: MetalInkRuntime, id: floki_film_pass.InkSessionId)
+    -> floki_film_pass.FrameRooflineReport fails { floki_film_pass.InkError } {
+    std.sync.Shared.with_mutex(runtime.state, { mut st =>
+        let res: Result<floki_film_pass.FrameRooflineReport, floki_film_pass.InkError> = try {
+            let .Some(idx) = find_session_index(st, id) else { fail floki_film_pass.InkError.Driver { code: -1i32 } }
+            if !st.sessions[idx].timing_active { fail floki_film_pass.InkError.Driver { code: -65i32 } }
+            floki_film_pass.FrameRooflineReport {
+                hardware: floki_film_pass.HardwareRoofline.apple_m3_pro(),
+                width: st.sessions[idx].config.width,
+                height: st.sessions[idx].config.height,
+                direct_encode: st.sessions[idx].roofline_direct_encode,
+                cpu_rgba_readback_bytes: st.sessions[idx].roofline_cpu_rgba_bytes,
+                stages: st.sessions[idx].roofline_stages.clone(),
+            }
+        }
+        res
+    })?
+}
+
+/// Execute a validated F5 custom compute pass on session `id` with resident surface access.
+pub fn MetalInkRuntime.dispatch_custom(
+    runtime: MetalInkRuntime, id: floki_film_pass.InkSessionId, request: floki_film_pass.CustomDispatchRequest,
+) -> floki_film_pass.CustomPassResult needs { floki_metal.PassHost } fails { floki_film_pass.InkError } {
+    std.sync.Shared.with_mutex(runtime.state, { mut st =>
+        let res: Result<floki_film_pass.CustomPassResult, floki_film_pass.InkError> = try {
+            let slot = take_session_slot(mut st, id)?
+            let result = try slot_dispatch_custom(mut slot, request)
+            st.sessions.push_linear(move slot)
+            match move result {
+                .Ok(val) => move val,
+                .Err(err) => fail err,
+            }
+        }
+        res
+    })?
+}
+
+/// Execute a stateless F5 buffer compute pass (`weather.blood`) through the cached `SequenceSession`.
+pub fn MetalInkRuntime.dispatch_pass(runtime: MetalInkRuntime, request: floki_film_pass.CustomDispatchRequest)
+    -> floki_film_pass.CustomPassResult needs { floki_metal.PassHost } fails { floki_film_pass.InkError } {
+    if request.uses_resident_surface() { fail .Scene }
+    let (plan, readback_slots) = build_custom_sequence(request, .None) catch {
+        error => fail metal_error_to_ink(error),
+    }
+    std.sync.Shared.with_mutex(runtime.state, { mut st =>
+        let res: Result<floki_film_pass.CustomPassResult, floki_film_pass.InkError> = try {
+            check_apple_silicon(st.options.metal)?
+            let taken = std.mem.replace(mut st.standalone, .None)
+            let session = match move taken {
+                .Some(existing) => move existing,
+                .None => floki_metal.SequenceSession.new(st.options.metal) catch {
+                    error => fail metal_error_to_ink(error),
+                },
+            }
+            let compiled_before = session.stats().compiled
+            let host_before = std.perf.now_ns()
+            let run_res = try session.run(plan)
+            let host_elapsed = std.perf.now_ns() - host_before
+            let pso_delta = session.stats().compiled - compiled_before
+            let dropped = std.mem.replace(mut st.standalone, .Some(move session))
+            if move dropped is .Some(other) { floki_metal.SequenceSession.close(move other) }
+            let report = match move run_res {
+                .Ok(val) => move val,
+                .Err(error) => fail metal_error_to_ink(error),
+            }
+            let overhead = report.wait_ns + report.readback_ns
+            let submit_ns = if host_elapsed > overhead { host_elapsed - overhead } else { 0u64 }
+            finish_custom_report(
+                request, readback_slots.view_of(), move report, 0u32, 0u32, submit_ns, pso_delta,
+            ) catch { error => fail metal_error_to_ink(error) }
+        }
+        res
+    })?
+}
+
+/// Live Apple Silicon Metal 3 implementation of `floki_film_pass.FilmInkDevice`.
+pub layer FilmInkDeviceMetal(runtime: MetalInkRuntime): floki_film_pass.FilmInkDevice
+    needs { floki_metal.PassHost } {
+    fn open(config: floki_film_pass.InkSessionConfig) -> floki_film_pass.InkSessionId
+        fails { floki_film_pass.InkError } {
+        runtime.open_session(config)?
+    }
+    fn close(id: floki_film_pass.InkSessionId) -> () fails { floki_film_pass.InkError } {
+        runtime.close_session(id)?
+    }
+    fn render_frame(
+        id: floki_film_pass.InkSessionId,
+        target: floki_film_pass.InkFrameTarget,
+        scene: floki_ink.CompiledScene,
+        geometry: Option<floki_visibility.Vis3dScene>,
+        mut dst: [u8],
+        feeds: [floki_film_pass.CameraFeed],
+    ) -> Option<floki_film_pass.InkEvidence> fails { floki_film_pass.InkError } {
+        runtime.render_frame(id, target, scene, geometry, mut dst, feeds)?
+    }
+    fn submit_scene(id: floki_film_pass.InkSessionId, scene: floki_ink.CompiledScene)
+        -> () fails { floki_film_pass.InkError } {
+        runtime.submit_scene(id, scene)?
+    }
+    fn readback_rgba(id: floki_film_pass.InkSessionId, mut dst: [u8]) -> () fails { floki_film_pass.InkError } {
+        runtime.readback_rgba(id, mut dst)?
+    }
+    fn begin_timing(id: floki_film_pass.InkSessionId) -> () fails { floki_film_pass.InkError } {
+        runtime.begin_timing(id)?
+    }
+    fn device_timing(id: floki_film_pass.InkSessionId) -> floki_film_pass.InkDeviceTiming
+        fails { floki_film_pass.InkError } {
+        runtime.device_timing(id)?
+    }
+    fn dispatch_custom(id: floki_film_pass.InkSessionId, request: floki_film_pass.CustomDispatchRequest)
+        -> floki_film_pass.CustomPassResult fails { floki_film_pass.InkError } {
+        runtime.dispatch_custom(id, request)?
+    }
+    fn encode_scene_async(
+        id: floki_film_pass.InkSessionId,
+        scene: floki_ink.CompiledScene,
+        request: floki_film_pass.InkEncodeRequest,
+    ) -> Option<floki_film_pass.InkEncodedUnit> fails { floki_film_pass.InkError } {
+        let _ = id
+        let _ = scene
+        floki_film_pass.validate_encode_request(request)?
+        fail .Driver { code: METAL_ERR_HOST_ENCODER_REQUIRED }
+    }
+    fn encode_resident_async(
+        id: floki_film_pass.InkSessionId,
+        request: floki_film_pass.InkEncodeRequest,
+    ) -> Option<floki_film_pass.InkEncodedUnit> fails { floki_film_pass.InkError } {
+        let _ = id
+        floki_film_pass.validate_encode_request(request)?
+        fail .Driver { code: METAL_ERR_HOST_ENCODER_REQUIRED }
+    }
+    fn flush_async(id: floki_film_pass.InkSessionId) -> Option<floki_film_pass.InkEncodedUnit>
+        fails { floki_film_pass.InkError } {
+        let _ = id
+        fail .Driver { code: METAL_ERR_HOST_ENCODER_REQUIRED }
+    }
+    fn play_audio(pcm: floki_film_pass.InkAudioPcm) -> () fails { floki_film_pass.InkError } {
+        floki_film_pass.validate_audio_pcm(pcm)?
+        fail .Driver { code: METAL_ERR_HOST_AUDIO_REQUIRED }
+    }
+}
+
+/// Live Apple Silicon M3 Pro roofline telemetry companion layer for `FilmInkDeviceMetal`.
+pub layer FilmRooflineDeviceMetal(runtime: MetalInkRuntime): floki_film_pass.FilmRooflineDevice {
+    fn frame_roofline(id: floki_film_pass.InkSessionId) -> floki_film_pass.FrameRooflineReport
+        fails { floki_film_pass.InkError } {
+        runtime.frame_roofline(id)?
+    }
+}
+
+/// Live Apple Silicon Metal 3 implementation of `floki_film_pass.FilmPassDevice`
+/// for stateless F5 buffer-to-buffer compute (`weather.blood` `rain_particles`
+/// -> `shallow_water`), reusing one cached `floki_metal.SequenceSession`.
+pub layer FilmPassDeviceMetal(runtime: MetalInkRuntime): floki_film_pass.FilmPassDevice
+    needs { floki_metal.PassHost } {
+    fn dispatch(request: floki_film_pass.CustomDispatchRequest) -> floki_film_pass.CustomPassResult
+        fails { floki_film_pass.InkError } {
+        runtime.dispatch_pass(request)?
+    }
+}

@@ -1,0 +1,458 @@
+/// Supporting types, zero-copy ExternalTexture binding, deterministic frame identity
+/// hashing, track spooling, and Apple M3 Pro roofline accounting for
+/// `deliver_ink_nv12_metal` in `metal.blood`.
+namespace floki_film_host
+
+/// Optional pre-bake scene executed once before GOP streaming with
+/// `retain_plates: true` and zero CPU readback so static wash/grain/vignette
+/// and caption plates stay GPU-private in `Take` across all frames and GOPs.
+pub struct MetalInkPrebake {
+    pub scene: floki_ink.CompiledScene
+    pub geometry: Option<floki_visibility.Vis3dScene> = .None
+    pub ray: bool = false
+}
+
+/// One compiled ink + optional 3D visibility + F5 NV12 post-scene pass frame
+/// written directly into pooled VideoToolbox `420v` IOSurface planes.
+/// `post.targets[nv12_luma_target]` must declare `R8Unorm` `(width, height)` and
+/// `post.targets[nv12_chroma_target]` must declare `Rg8Unorm` `(width/2, height/2)`.
+pub struct MetalInkFrameInput {
+    pub scene: floki_ink.CompiledScene
+    pub geometry: Option<floki_visibility.Vis3dScene> = .None
+    pub ray: bool = false
+    pub retain_plates: bool = true
+    pub post: floki_film_metal.PostPass
+    pub nv12_luma_target: u32 = 0
+    pub nv12_chroma_target: u32 = 1
+    pub feeds: Vec<floki_film_pass.CameraFeed> = []
+}
+
+/// Complete Apple Silicon zero-copy Metal 3 ink + F5 NV12 IOSurface VideoToolbox
+/// delivery report including canonical `MetalDeliverReport`, `0 B` CPU pixel copy
+/// accounting, `Take` pipeline reuse stats, and Apple M3 Pro roofline telemetry.
+pub struct MetalInkNv12Report {
+    pub report: MetalDeliverReport
+    pub cpu_pixel_copy_bytes: u64
+    pub pass1_gpu_ns: u64
+    pub pass2_f5_gpu_ns: u64
+    pub wait_ns: u64
+    pub take_opens: u64
+    pub take_compiled: u64
+    pub take_reused: u64
+    pub take_completed: u64
+    pub retained_plate_bytes: u64
+    pub roofline: floki_film_pass.FrameRooflineReport
+}
+
+@derive(Copy)
+priv struct MetalNv12RunStats {
+    priv frames: u64 = 0
+    priv pass1_gpu_ns: u64 = 0
+    priv pass2_f5_gpu_ns: u64 = 0
+    priv wait_ns: u64 = 0
+    priv peak_render_bytes: u64 = 0
+    priv cpu_pixel_copy_bytes: u64 = 0
+    priv pso_compiles: u64 = 0
+    priv steady_pso_compiles: u64 = 0
+}
+
+priv fn metal_nv12_record_frame(mut run: MetalNv12RunStats, rendered: floki_film_metal.PostFrame,
+    pso_delta: u64) {
+    run.frames += 1
+    run.pass1_gpu_ns += rendered.timing.pass1_ns
+    run.pass2_f5_gpu_ns += rendered.timing.pass2_ns
+    run.wait_ns += rendered.wait_ns
+    run.peak_render_bytes = std.num.max(run.peak_render_bytes, rendered.peak_bytes)
+    run.cpu_pixel_copy_bytes += rendered.rgba.len()
+    for target in rendered.post_targets { run.cpu_pixel_copy_bytes += target.bytes.len() }
+    run.pso_compiles += pso_delta
+    if run.frames > 1 { run.steady_pso_compiles += pso_delta }
+}
+
+/// Validate `input.post.targets` for zero-copy NV12 IOSurface binding without
+/// touching Metal or constructing synthetic ObjC handles.
+priv fn metal_nv12_validate_targets(
+    input: MetalInkFrameInput, extent: floki_core.Extent,
+) -> (u64, u64) fails { floki_core.FlokiError } {
+    if (extent.width & 1) != 0 || (extent.height & 1) != 0 || extent.width < 2 || extent.height < 2 {
+        fail .Invalid { field: "film.deliver.extent" }
+    }
+    if input.scene.width != extent.width || input.scene.height != extent.height {
+        fail .Invalid { field: "film.deliver.extent" }
+    }
+    let li = input.nv12_luma_target.to_u64()
+    let ci = input.nv12_chroma_target.to_u64()
+    if li == ci || li >= input.post.targets.len() || ci >= input.post.targets.len() {
+        fail .Invalid { field: "film.deliver.nv12.targets" }
+    }
+    for i in 0u64..input.post.targets.len() {
+        let t: view floki_film_metal.PostTarget = input.post.targets[i]
+        if i == li {
+            if t.format != .R8Unorm || t.width != extent.width || t.height != extent.height ||
+                !t.bytes.is_empty() || t.external.is_some() {
+                fail .Invalid { field: "film.deliver.nv12.luma" }
+            }
+        } else if i == ci {
+            if t.format != .Rg8Unorm || t.width != extent.width / 2 || t.height != extent.height / 2 ||
+                !t.bytes.is_empty() || t.external.is_some() {
+                fail .Invalid { field: "film.deliver.nv12.chroma" }
+            }
+        } else if t.readback {
+            fail .Invalid { field: "film.deliver.nv12.readback" }
+        }
+    }
+    (li, ci)
+}
+
+/// Validate and bind pooled VideoToolbox NV12 IOSurface `ExternalTexture` handles
+/// onto `input.post.targets`, enforcing `readback: false`, `clear: false`, and
+/// zero CPU texture readbacks across every declared target.
+priv fn metal_nv12_bind_external_targets(
+    mut input: MetalInkFrameInput,
+    extent: floki_core.Extent,
+    luma_ext: floki_metal.ExternalTexture,
+    chroma_ext: floki_metal.ExternalTexture,
+) fails { floki_core.FlokiError } {
+    let (li, ci) = metal_nv12_validate_targets(input, extent)?
+    input.post.targets[li].clear = false
+    input.post.targets[li].readback = false
+    input.post.targets[li].external = .Some(luma_ext)
+    input.post.targets[ci].clear = false
+    input.post.targets[ci].readback = false
+    input.post.targets[ci].external = .Some(chroma_ext)
+}
+
+/// Deterministic, codec-independent SHA-256 pre-encode frame identity computed
+/// solely from the submitted scene and F5 post-pass descriptors (0 B CPU pixel copy).
+priv fn metal_nv12_frame_digest(frame: u64, extent: floki_core.Extent, input: MetalInkFrameInput) -> str {
+    let hasher = std.crypto.Sha256.new()
+    hasher.update("floki.metal.nv12.zero_copy\n")
+    hasher.update("$frame:${extent.width}x${extent.height}:${input.scene.ops.len()}:${input.scene.paths.len()}:${input.scene.segments.len()}:${input.scene.pixels.len()}\n")
+    for op in input.scene.ops {
+        hasher.update("${op.opcode}:${op.dst_surf}:${op.src_surf}:${op.arg0}:${op.arg1}:${op.arg2}:${op.arg3};")
+    }
+    for buf in input.post.buffers {
+        hasher.update("B${buf.stride}:${buf.bytes.len()}:${buf.zero_bytes}:")
+        hasher.update(buf.bytes.view_of())
+    }
+    for step in input.post.steps {
+        hasher.update("S${step.entry}:${step.groups[0]}x${step.groups[1]}x${step.groups[2]};")
+    }
+    std.enc.hex_32(hasher.finish())
+}
+
+priv fn metal_nv12_roofline_report(
+    extent: floki_core.Extent,
+    run: MetalNv12RunStats,
+    encode_wall_ns: u64,
+    encoded_bytes: u64,
+) -> floki_film_pass.FrameRooflineReport {
+    let frames = if run.frames == 0 { 1u64 } else { run.frames }
+    let w = extent.width.to_u64()
+    let h = extent.height.to_u64()
+    let rgba_bytes = w * h * 4u64
+    let nv12_bytes = w * h * 3u64 / 2u64
+    let stages = Vec.new<floki_film_pass.StageTelemetry>()
+    if run.pass1_gpu_ns > 0 {
+        stages.push(floki_film_pass.StageTelemetry {
+            stage: .F2Visibility3d,
+            label: "metal_vis3d_pass1",
+            gpu_ns: run.pass1_gpu_ns / frames,
+            vram_write_bytes: rgba_bytes * 14u64,
+            dispatches: 1u64,
+            pso_compiles: 0u64,
+        })
+    }
+    stages.push(floki_film_pass.StageTelemetry {
+        stage: .F5CustomCompute,
+        label: "metal_ink_f5_nv12_iosurface",
+        gpu_ns: run.pass2_f5_gpu_ns / frames,
+        wait_ns: run.wait_ns / frames,
+        vram_read_bytes: rgba_bytes * 4u64 + 1024u64,
+        vram_write_bytes: nv12_bytes,
+        dispatches: 1u64,
+        pso_compiles: run.steady_pso_compiles,
+    })
+    let enc_only_ns = if encode_wall_ns > run.pass1_gpu_ns + run.pass2_f5_gpu_ns {
+        (encode_wall_ns - run.pass1_gpu_ns - run.pass2_f5_gpu_ns) / frames
+    } else { 1u64 }
+    stages.push(floki_film_pass.StageTelemetry {
+        stage: .F4HardwareEncode,
+        label: "videotoolbox_420v_iosurface",
+        gpu_ns: enc_only_ns,
+        pcie_readback_bytes: encoded_bytes / frames,
+        vram_read_bytes: nv12_bytes,
+        vram_write_bytes: encoded_bytes / frames,
+        dispatches: 1u64,
+        pso_compiles: 0u64,
+    })
+    floki_film_pass.FrameRooflineReport {
+        hardware: floki_film_pass.HardwareRoofline.apple_m3_pro(),
+        width: extent.width,
+        height: extent.height,
+        direct_encode: true,
+        cpu_rgba_readback_bytes: run.cpu_pixel_copy_bytes,
+        stages,
+    }
+}
+
+priv struct MetalNv12TrackConfig {
+    priv binding: floki_metal.DeviceBinding
+    priv working_set_cap: u64
+    priv job: MetalDirectJob
+}
+
+priv fn metal_nv12_encode_tracks(
+    mut take: floki_film_metal.Take,
+    cfg: MetalNv12TrackConfig,
+    host: floki_film_show.FilmPlan,
+    mut wav: floki_audio.WavStream,
+    mut tracks: Vec<DeliveryTrack>,
+    first_fd: std.os.Fd,
+    second_fd: std.os.Fd,
+    mut ledger: floki_film.FrameDigestLedger,
+    mut surface_ids: Vec<u32>,
+    mut run: MetalNv12RunStats,
+    produce: u64 -> Result<MetalInkFrameInput, floki_core.FlokiError>,
+) -> (FilmDeliveryEncoder, u32, u64)
+    needs { std.sys.Fs, floki_film_show.FilmShow, floki_metal.PassHost, std.Unsafe, floki_gpu.GpuHost }
+    fails { floki_core.FlokiError, std.sys.IoError } {
+    let encoder: Option<FilmDeliveryEncoder> = .None
+    let scratch = std.bytes.Bytes.new()
+    let samples = Vec.new<f32>()
+    let total_workers = 0u32
+    let total_encode_ns = 0u64
+    let start: u64 = 0
+    while start < cfg.job.total_frames {
+        let count = std.num.min(cfg.job.view.gop.to_u64(), cfg.job.total_frames - start)
+        let before = std.perf.now_ns()
+        let (report, gop_surfaces, gop_workers, frame_pins) = metal_nv12_encode_gop(
+            mut take, cfg.binding, cfg.job.view, cfg.job.first_frame, start, count, cfg.job.codec,
+            cfg.job.qp, cfg.working_set_cap, mut run, produce,
+        )?
+        total_encode_ns += std.perf.now_ns() - before
+        total_workers += gop_workers
+        for sid in gop_surfaces { surface_ids.push(sid) }
+        let info = deliver_encoder(report)
+        match encoder {
+            .None => encoder = .Some(info),
+            .Some(previous) => if previous != info {
+                fail .Unsupported { feature: "film.deliver.hardware" }
+            },
+        }
+        let bases = [tracks[0].annex, if tracks.len() == 2 { tracks[1].annex } else { 0u64 }]
+        for j in 0..count {
+            let frame = cfg.job.first_frame + start + j
+            let span = host.clock().frame_samples(frame)?
+            samples.clear()
+            let audio_digest = visit_frame_audio(host.spec(), span) { block =>
+                wav.append(block)?
+                samples.append_copy(block.samples)
+            } catch { _ => fail .Invalid { field: "film.deliver.source.audio" } }
+            ledger.entries.push(floki_film.FrameDigestEntry {
+                frame, pixel_sha256: frame_pins[j].clone(), audio_sha256: audio_digest,
+            })
+            for track in mut tracks {
+                let i = track.view.stream.to_u64()
+                append_picture(mut track, report.streams[i], j, bases[i], span.start, samples, mut scratch)?
+                if i == 0 { std.sys.Fs.write_all(first_fd, scratch.view_of())? }
+                else { std.sys.Fs.write_all(second_fd, scratch.view_of())? }
+            }
+        }
+        start += count
+    }
+    let .Some(session) = encoder else { fail .Invalid { field: "film.deliver.frames" } }
+    (session, total_workers, total_encode_ns)
+}
+
+priv fn deliver_ink_nv12_metal_macos(
+    host: floki_film_show.FilmPlan,
+    options: MetalHostOptions,
+    pass_options: floki_pass.MetalOptions,
+    selection: floki_film_show.FilmSelection,
+    codec: str,
+    gop: u32,
+    qp: u32,
+    out_dir: str,
+    prebake: Option<MetalInkPrebake>,
+    produce: u64 -> Result<MetalInkFrameInput, floki_core.FlokiError>,
+) -> MetalInkNv12Report
+    needs { floki_film_show.FilmShow, floki_metal.PassHost, std.sys.Fs, std.Unsafe,
+        floki_gpu.GpuHost, floki_gpu.DesktopAudioCalls, floki_gpu.AppleAudioCalls }
+    fails { floki_core.FlokiError, std.sys.IoError } {
+    if out_dir.trim().is_empty() { fail .Invalid { field: "film.deliver.out" } }
+    if std.sys.Fs.exists(out_dir)? { fail .Invalid { field: "film.deliver.out.exists" } }
+    if !deliver_codec_name_valid(codec) { fail .Invalid { field: "film.deliver.codec" } }
+    if gop == 0 || gop > 10000 { fail .Invalid { field: "film.deliver.gop" } }
+    if qp > 51 { fail .Invalid { field: "film.deliver.qp" } }
+    let range = host.select_frames(selection.first_frame, selection.frames)?
+    let spec = host.spec()
+    if spec.delivery.audio_channels != 2 { fail .Invalid { field: "film.deliver.audio" } }
+    let view = delivery_view(spec.delivery, range.first_frame, range.frames, codec, gop)?
+    let span = host.clock().span_samples(range.first_frame, range.frames)?
+    let pairs = delivery_pairs(view, span)?
+    validate_apple_delivery(view, codec, pairs, options.write_mp4)?
+    let tick_span = host.clock().span_ticks(range.first_frame, range.frames)?
+
+    let audio_toolbox_verified = if options.audio_probe { probe_apple_audio_toolbox()? } else { false }
+
+    let flavor = std.path.host_flavor()
+    let .Some(leaf) = std.path.file_name_view_in(flavor, out_dir) else {
+        fail .Invalid { field: "film.deliver.out" }
+    }
+    if !out_dir.ends_with(leaf) { fail .Invalid { field: "film.deliver.out" } }
+    let parent = match std.path.parent_view_in(flavor, out_dir) {
+        .Some(path) if !path.is_empty() => path.to_owned(),
+        _ => ".",
+    }
+    std.sys.Fs.make_dir_all(parent)?
+    let staging = "${out_dir}.staging"
+    if std.sys.Fs.exists(staging)? { fail .Invalid { field: "film.deliver.staging" } }
+    std.sys.Fs.create_dir_mode(staging, 0o700) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail .Invalid { field: "film.deliver.staging" },
+        _ => ?,
+    }
+    let .Some(stage_id) = delivery_stage_id(staging) else { fail .Invalid { field: "film.deliver.staging" } }
+    errdefer {
+        if delivery_stage_id(staging) == .Some(stage_id) { std.sys.Fs.remove_tree(staging) ?? () }
+    }
+
+    let take = floki_film_metal.Take.new(pass_options) catch { error => fail metal_error_to_floki(error) }
+    defer take.close()
+    let binding = take.device() catch { error => fail metal_error_to_floki(error) }
+    if prebake is .Some(bake) {
+        let bake_opts = floki_film_metal.ExposureOptions {
+            retain_plates: true, readback_color: false, readback_visibility: false, split_post: false,
+        }
+        let _ = take.render_ink_post(bake.scene, bake.geometry, bake.ray, bake_opts, floki_film_metal.PostPass {}) catch {
+            error => fail metal_error_to_floki(error),
+        }
+    }
+
+    let tracks = Vec.new<DeliveryTrack>()
+    tracks.push(delivery_track(staging, view, if codec == "both" { "h264" } else { codec }, 0)?)
+    if codec == "both" { tracks.push(delivery_track(staging, view, "hevc", 1)?) }
+    let ledger = floki_film.FrameDigestLedger { entries: Vec.with_capacity<floki_film.FrameDigestEntry>(range.frames) }
+    let wav = floki_audio.WavStream.new(2, 24, pairs)?
+    let surface_ids = Vec.with_capacity<u32>(range.frames)
+    let run = MetalNv12RunStats {}
+    let cfg = MetalNv12TrackConfig {
+        binding,
+        working_set_cap: options.working_set_cap,
+        job: MetalDirectJob {
+            view, first_frame: range.first_frame, total_frames: range.frames,
+            codec: codec.clone(), qp, registry_id: binding.registry_id,
+        },
+    }
+    let first_path = tracks[0].path.clone()
+    let ((encoder_info, worker_callbacks, encode_ns, right_id), left_id) = spool_media(first_path) { first_fd =>
+        if tracks.len() == 1 {
+            let (info, workers, elapsed) = metal_nv12_encode_tracks(
+                mut take, cfg, host, mut wav, mut tracks, first_fd, first_fd,
+                mut ledger, mut surface_ids, mut run, produce,
+            )?
+            let missing: Option<std.sys.FileId> = .None
+            (info, workers, elapsed, missing)
+        } else {
+            let second_path = tracks[1].path.clone()
+            let ((info, workers, elapsed), second_id) = spool_media(second_path) { second_fd =>
+                metal_nv12_encode_tracks(
+                    mut take, cfg, host, mut wav, mut tracks, first_fd, second_fd,
+                    mut ledger, mut surface_ids, mut run, produce,
+                )?
+            }?
+            let present: Option<std.sys.FileId> = .Some(second_id)
+            (info, workers, elapsed, present)
+        }
+    }?
+
+    if ledger.validate().len() != 0 { fail .Invalid { field: "film.deliver.source.ledger" } }
+    direct_run_show_proof(host, range, mut ledger, span, "film.deliver.source.proof")?
+    let master_digest = wav.finish()?
+    let manifest = floki_film.DeliveryManifest {
+        film_id: spec.id.clone(), plan_sha256: host.spec_sha256(),
+        first_frame: range.first_frame, frames: range.frames,
+        sample_count: host.params().samples,
+        pixel_sha256: ledger.pixel_sha256(), audio_sha256: ledger.audio_sha256(),
+    }
+    if manifest.validate().len() != 0 { fail .Invalid { field: "film.delivery.manifest" } }
+    let ticks = floki_film.ReceiptRange { start: tick_span.start, end: tick_span.end }
+    let samples = floki_film.ReceiptRange { start: span.start, end: span.end }
+    let receipt = floki_film.DeliveryReceipt {
+        backend: METAL_DELIVER_BACKEND, plan_sha256: manifest.plan_sha256.clone(),
+        manifest_sha256: manifest.digest(), first_frame: range.first_frame, frames: range.frames,
+        ticks, samples, sample_count: manifest.sample_count,
+        pixel_sha256: manifest.pixel_sha256.clone(), audio_sha256: manifest.audio_sha256.clone(),
+    }
+    if floki_film.verify_delivery(manifest, ledger, receipt).len() != 0 {
+        fail .Invalid { field: "film.delivery.receipt" }
+    }
+    let source = DeliverSource {
+        ledger, manifest, receipt, pcm_sha256: master_digest.pcm_sha256,
+        master_sha256: master_digest.wav_sha256, ticks, samples, view,
+    }
+    let .Some(audio) = move movie_audio(source.ledger) else {
+        fail .Invalid { field: "film.deliver.source.ledger" }
+    }
+    let movies = Vec.new<FilmDeliveryMovie>()
+    let stored = Vec.new<std.sys.Stat>()
+    let total_annex_bytes = 0u64
+    for track in move tracks {
+        if delivery_stage_id(staging) != .Some(stage_id) { fail .Invalid { field: "film.deliver.staging" } }
+        let fid = if track.view.stream == 0 { left_id } else {
+            let .Some(val) = right_id else { fail .Invalid { field: "film.deliver.mux" } }
+            val
+        }
+        let (movie, stat) = stage_track(staging, source, audio, move track, fid, qp, encoder_info)?
+        total_annex_bytes += movie.annex_bytes
+        movies.push(move movie)
+        stored.push(stat)
+    }
+    let report = publish_staged_delivery(
+        host, staging, stage_id, out_dir, codec, qp, move source, move movies, stored.view_of(), options.write_mp4,
+    )?
+    let mp4s = match report.delivery.apple {
+        .Some(native) => native.mp4s.clone(),
+        .None => [],
+    }
+    let mp4_path = ""
+    let mp4_bytes = 0u64
+    let mp4_sha256 = ""
+    let aac_packets = 0u32
+    if !mp4s.is_empty() {
+        mp4_path = std.path.join(out_dir, mp4s[0].file)
+        mp4_bytes = mp4s[0].bytes
+        mp4_sha256 = mp4s[0].sha256.clone()
+        aac_packets = mp4s[0].packets
+    }
+    let take_stats = take.stats()
+    let retained_plate_bytes = take.retained_plate_bytes()
+    let roofline = metal_nv12_roofline_report(view.extent, run, encode_ns, total_annex_bytes)
+    let deliver_report = MetalDeliverReport {
+        report: move report,
+        stats: MetalDeliveryStats {
+            registry_id: binding.registry_id,
+            input_mode: "metal_nv12_iosurface",
+            hardware_accelerated: true,
+            zero_png_roundtrip: true,
+            surface_ids: move surface_ids,
+            worker_callbacks,
+            render_and_encode_ns: encode_ns,
+            peak_render_bytes: run.peak_render_bytes,
+            mp4s, mp4_path, mp4_bytes, mp4_sha256, aac_packets, audio_toolbox_verified,
+        },
+    }
+    MetalInkNv12Report {
+        report: move deliver_report,
+        cpu_pixel_copy_bytes: run.cpu_pixel_copy_bytes,
+        pass1_gpu_ns: run.pass1_gpu_ns,
+        pass2_f5_gpu_ns: run.pass2_f5_gpu_ns,
+        wait_ns: run.wait_ns,
+        take_opens: take_stats.opens,
+        take_compiled: take_stats.compiled,
+        take_reused: take_stats.reused,
+        take_completed: take_stats.completed,
+        retained_plate_bytes,
+        roofline,
+    }
+}
