@@ -113,7 +113,7 @@ After fetching the locked dependencies, select only the CPU files. Native callba
 
 ```powershell
 $env:BLOOD_NO_VERDICT_CACHE = "1"
-$tests = Get-ChildItem pkg/gpu/vk_query*_tests.blood | ForEach-Object { "pkg/gpu/" + $_.Name }
+$tests = Get-ChildItem pkg/gpu/vk/query/*_tests.blood | ForEach-Object { "pkg/gpu/vk/query/" + $_.Name }
 $tests += "pkg/render/scene/query_tests.blood"
 blood --frozen test @tests --engine native
 ```
