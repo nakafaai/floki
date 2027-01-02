@@ -1,5 +1,7 @@
 # Interchange
 
+The [Annex B reader](mux_annex.blood) preserves the terminal escape byte of H.264 CABAC zero words in coded slices. It checks the active PPS entropy mode and rejects malformed four-byte escapes. The [regression cases](mux_annex_tests.blood) cover repeated zero words, a CAVLC slice and invalid fourth bytes.
+
 Use [the MOV writer](../../docs/mux.md) to package each Annex B camera with its exact stereo sample interval and resume an interrupted write. `MuxMovie` owns the validated stream, sample tables and PCM; `MovieMix` and `mux_movie(stream, mix)` in [mux.blood](mux.blood) are the generic helper that builds a movie from a drained `MuxStream` view, packet list, Annex B bytes and interleaved stereo 48 kHz float samples with an edit origin and file limit. `MovieMix` carries `first_frame`, `first_sample`, `samples` and `file_limit`; the view must carry the same `first_frame` and the mix origin must equal the view sample range start.
 
 For a file-backed camera, [MuxWriter](mux_write.blood) validates each access unit and its exact stereo interval against the same frame clock, codec state and layout as `MuxMovie`. Persist each emitted media part privately and follow [the replay protocol](../../docs/mux.md#stream-a-camera) before publication. The 64 GiB streamed limit is separate from the 1 GiB owned-buffer limit. The writer emits an extended `mdat` only when needed and selects `stco` or `co64` independently for each track.
