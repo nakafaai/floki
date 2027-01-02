@@ -1,0 +1,239 @@
+/// Live OS non-blocking UDP socket transport (`UdpNetTransport`) built directly
+/// on Blood's `std.sys.Net` datagram service, connecting pure `floki_netcode`
+/// rollback/lockstep packets to real OS UDP sockets with sequence framing,
+/// CRC32 + BLAKE3 MAC validation, and packet loss / RTT / RFC 3550 jitter stats.
+namespace floki_cli
+
+/// Live non-blocking OS UDP socket transport (`linear` because it owns `std.os.Fd`).
+/// Call `UdpNetTransport.close(move transport)` to release the OS socket cleanly.
+pub linear struct UdpNetTransport {
+    priv fd: std.os.Fd
+    priv local_peer_id: u64
+    priv local_port: u16
+    priv protocol_id: u32
+    priv mac_key: Option<[u8; 32]>
+    priv max_mtu: u64
+    priv peers: Map<u64, std.sys.SocketAddr>
+    priv trackers: Map<u64, floki_netcode.SequenceAckTracker>
+    priv recv_buf: std.bytes.Bytes
+    priv stats: NetTransportStats
+}
+
+/// Bind a live non-blocking OS UDP socket on `bind_addr` (port `0` selects an
+/// ephemeral OS port readable via `udp_transport_local_port`).
+priv fn udp_transport_bind(
+    bind_addr: std.sys.SocketAddr,
+    local_peer_id: u64,
+    protocol_id: u32 = NET_TRANSPORT_DEFAULT_PROTOCOL,
+    mac_key: Option<[u8; 32]> = .None,
+    max_mtu: u64 = 1200,
+) -> UdpNetTransport needs { std.sys.Net } fails { floki_core.FlokiError, std.sys.IoError } {
+    if max_mtu < 64 || max_mtu > NET_TRANSPORT_MAX_DATAGRAM {
+        fail .Invalid { field: "net_transport.udp.mtu" }
+    }
+    let fd = std.sys.bind_udp(bind_addr)?
+    let setup = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    }
+    let port = match setup {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        },
+    }
+    UdpNetTransport {
+        fd: move fd,
+        local_peer_id,
+        local_port: port,
+        protocol_id,
+        mac_key,
+        max_mtu,
+        peers: Map.new(),
+        trackers: Map.new(),
+        recv_buf: std.bytes.Bytes.with_capacity(NET_TRANSPORT_MAX_DATAGRAM),
+        stats: NetTransportStats {},
+    }
+}
+
+/// Close the underlying OS UDP socket cleanly.
+priv fn udp_transport_close(move t: UdpNetTransport) needs { std.sys.Net } {
+    let UdpNetTransport { fd, .. } = move t
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn udp_transport_local_port(t: UdpNetTransport) -> u16 { t.local_port }
+
+/// Register or update the remote UDP socket address for `peer_id`.
+priv fn udp_transport_register_peer(
+    mut t: UdpNetTransport,
+    peer_id: u64,
+    addr: std.sys.SocketAddr,
+) {
+    t.peers.insert(peer_id, addr)
+    if !t.trackers.contains(peer_id) {
+        t.trackers.insert(peer_id, floki_netcode.SequenceAckTracker.new(0u16))
+    }
+}
+
+priv fn udp_transport_peer_address(t: UdpNetTransport, peer_id: u64) -> Option<std.sys.SocketAddr> {
+    t.peers.lookup(peer_id)
+}
+
+/// Send a raw unframed datagram directly to `addr` (useful for negative-control
+/// framing tests or STUN/NAT keepalive probes).
+priv fn udp_transport_send_unframed_datagram(
+    t: UdpNetTransport,
+    addr: std.sys.SocketAddr,
+    bytes: [u8],
+) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send_to(t.fd, addr, bytes)?
+}
+
+/// Send an authenticated, sequence-framed, CRC32 + BLAKE3 MAC datagram to `peer_id`.
+priv fn udp_transport_send_payload(
+    mut t: UdpNetTransport,
+    peer_id: u64,
+    channel: u8,
+    payload: [u8],
+) -> u64 needs { std.sys.Net } fails { floki_core.FlokiError, std.sys.IoError } {
+    let .Some(addr) = t.peers.lookup(peer_id) else {
+        fail .Invalid { field: "net_transport.udp.unknown_peer" }
+    }
+    let now_ms = transport_now_ms()
+    let tracker = t.trackers.lookup(peer_id) ?? floki_netcode.SequenceAckTracker.new(0u16)
+    let seq = tracker.next_send_seq(now_ms)?
+    let (has_ack, ack, ack_bits) = match tracker.current_ack_state() {
+        .Some((a, bits)) => (true, a, bits),
+        .None => (false, 0u16, 0u64),
+    }
+    t.trackers.insert(peer_id, move tracker)
+
+    let env = floki_netcode.NetPacketEnvelope {
+        protocol_id: t.protocol_id,
+        seq,
+        has_ack,
+        ack,
+        ack_bits,
+        channel,
+        payload: payload.to_vec(),
+    }
+    let wire = transport_frame_encode(t.local_peer_id, now_ms, env, t.mac_key, t.max_mtu)?
+    let sent = std.sys.Net.send_to(t.fd, addr, wire.view_of())?
+    t.stats.packets_sent += 1
+    t.stats.bytes_sent += sent
+    sent
+}
+
+/// Encode and transmit a typed `NetcodeMessage` (`RollbackInput`, `LockstepBatch`, etc.)
+/// over live OS UDP to `peer_id`.
+priv fn udp_transport_send_netcode(
+    mut t: UdpNetTransport,
+    peer_id: u64,
+    channel: u8,
+    msg: NetcodeMessage,
+) -> u64 needs { std.sys.Net } fails { floki_core.FlokiError, std.sys.IoError } {
+    let payload = netcode_message_encode(msg)?
+    udp_transport_send_payload(mut t, peer_id, channel, payload.view_of())?
+}
+
+/// Non-blocking poll draining up to `max_packets` datagrams from the OS socket.
+/// Malformed, CRC-corrupted, wrong-protocol, bad-MAC, duplicate, and stale
+/// packets are rejected cleanly and reflected in `stats()` without aborting.
+priv fn udp_transport_poll_recv(
+    mut t: UdpNetTransport,
+    max_packets: u64,
+) -> Vec<NetTransportPacket> needs { std.sys.Net } fails { floki_core.FlokiError, std.sys.IoError } {
+    let out = Vec.with_capacity<NetTransportPacket>(std.num.min(max_packets, 64u64))
+    let processed: u64 = 0
+    while processed < max_packets {
+        t.recv_buf.clear()
+        let recv_res = try std.sys.Net.recv_from(t.fd, mut t.recv_buf, NET_TRANSPORT_MAX_DATAGRAM)
+        let info = match recv_res {
+            .Ok(di) => di,
+            .Err(err) => {
+                if err.kind == .WouldBlock { break }
+                fail err
+            },
+        }
+        processed += 1
+        let now_ms = transport_now_ms()
+        let wire = t.recv_buf.view_of()
+        let decoded = try transport_frame_decode(wire, t.protocol_id, t.mac_key)
+        let frame = match decoded {
+            .Ok(f) => f,
+            .Err(reason) => {
+                t.stats.malformed_dropped += 1
+                match reason {
+                    .Malformed => {},
+                    .CrcMismatch => t.stats.crc_failed += 1,
+                    .MacOrProtocolFailed => t.stats.mac_failed += 1,
+                }
+                continue
+            },
+        }
+
+        let peer_id = frame.sender_peer_id
+        if !t.peers.contains(peer_id) {
+            t.peers.insert(peer_id, info.addr)
+        }
+        let tracker = t.trackers.lookup(peer_id) ?? floki_netcode.SequenceAckTracker.new(0u16)
+        let outcome = tracker.on_receive_packet(
+            frame.envelope.seq,
+            frame.envelope.ack,
+            frame.envelope.ack_bits,
+            frame.sent_ms,
+            now_ms,
+            frame.envelope.has_ack,
+        )?
+        let peer_rtt = tracker.rtt_ms()
+        let peer_jitter = tracker.jitter_ms()
+        let peer_loss = tracker.packet_loss_ratio()
+        let peer_lost = tracker.total_lost()
+        t.trackers.insert(peer_id, move tracker)
+
+        match outcome {
+            .Accepted => {
+                t.stats.packets_received += 1
+                t.stats.bytes_received += info.len
+                t.stats.rtt_ms = peer_rtt
+                t.stats.jitter_ms = peer_jitter
+                t.stats.loss_ratio = peer_loss
+                t.stats.estimated_lost = peer_lost
+                out.push(NetTransportPacket {
+                    peer_id,
+                    channel: frame.envelope.channel,
+                    seq: frame.envelope.seq,
+                    ack: frame.envelope.ack,
+                    ack_bits: frame.envelope.ack_bits,
+                    payload: move frame.envelope.payload,
+                    source_addr: info.addr.text(),
+                })
+            },
+            .Duplicate => t.stats.duplicate_dropped += 1,
+            .Stale => t.stats.stale_dropped += 1,
+        }
+    }
+    move out
+}
+
+/// Poll live OS UDP packets and immediately apply decoded `RollbackInput` and
+/// `RollbackChecksum` messages to a pure `floki_netcode.RollbackSession`.
+priv fn udp_transport_pump_rollback(
+    mut t: UdpNetTransport,
+    mut session: floki_netcode.RollbackSession,
+    max_packets: u64 = 64,
+) -> RollbackPumpSummary needs { std.sys.Net } fails { floki_core.FlokiError, std.sys.IoError } {
+    let pkts = udp_transport_poll_recv(mut t, max_packets)?
+    apply_packets_to_rollback(mut session, pkts.view_of())?
+}
+
+impl NetTransportAdapter for UdpNetTransport {
+    fn transport_kind(t: UdpNetTransport) -> floki_netcode.TransportKind {
+        let _ = t.local_port
+        .Udp
+    }
+    fn max_mtu(t: UdpNetTransport) -> u64 { t.max_mtu }
+    fn stats(t: UdpNetTransport) -> NetTransportStats { t.stats.clone() }
+}

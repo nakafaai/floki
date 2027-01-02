@@ -1,0 +1,476 @@
+/// Live in-engine debug inspector primitives: zero-allocation rolling frame
+/// profiler (`FrameProfiler`), detached noclip camera (`FreeFlyCamera`), and
+/// deterministic 240 Hz tick pause/single-step/slow-motion clock controller
+/// (`DebugClockControl`).
+namespace floki_host
+
+pub const PROFILER_DEFAULT_CAPACITY: u64 = 240
+pub const PROFILER_MAX_CAPACITY: u64 = 1024
+
+priv const FREEFLY_PITCH_LIMIT_RAD: f64 = 1.5533430342749532
+priv const FREEFLY_MIN_SPEED_MULT: f64 = 0.1
+priv const FREEFLY_MAX_SPEED_MULT: f64 = 32.0
+priv const CLOCK_SCALED_TICK_UNITS: u64 = 50_000_000
+
+/// GPU pass timestamps recorded per presented frame in nanoseconds.
+@derive(Copy, Eq, std.Json)
+pub struct GpuPassTimestamps {
+    pub visbuf_ns: u64 = 0
+    pub resolve_ns: u64 = 0
+    pub postfx_ns: u64 = 0
+    pub ui_ns: u64 = 0
+}
+
+pub fn GpuPassTimestamps.total_ns(gpu: GpuPassTimestamps) -> u64 {
+    gpu.visbuf_ns
+        .saturating_add(gpu.resolve_ns)
+        .saturating_add(gpu.postfx_ns)
+        .saturating_add(gpu.ui_ns)
+}
+
+/// One frame timing observation pushed into `FrameProfiler` (56 bytes, Copy).
+@derive(Copy, Eq, std.Json)
+pub struct FrameTimingSample {
+    pub frame_ns: u64 = 0
+    pub sim_tick_ns: u64 = 0
+    pub sim_ticks: u32 = 0
+    pub gpu: GpuPassTimestamps = GpuPassTimestamps {}
+}
+
+/// Aggregated rolling frame and GPU pass timing metrics.
+@derive(Eq, std.Json)
+pub struct FrameProfilerSummary {
+    pub sample_count: u64 = 0
+    pub min_frame_ns: u64 = 0
+    pub median_frame_ns: u64 = 0
+    pub p95_frame_ns: u64 = 0
+    pub p99_frame_ns: u64 = 0
+    pub max_frame_ns: u64 = 0
+    pub mean_frame_ns: u64 = 0
+    pub avg_fps: f64 = 0.0
+    pub one_percent_low_fps: f64 = 0.0
+    pub mean_sim_tick_ns: u64 = 0
+    pub mean_gpu_visbuf_ns: u64 = 0
+    pub mean_gpu_resolve_ns: u64 = 0
+    pub mean_gpu_postfx_ns: u64 = 0
+    pub mean_gpu_ui_ns: u64 = 0
+    pub mean_gpu_total_ns: u64 = 0
+}
+
+/// Fixed-capacity zero-allocation rolling frame profiler ring buffer.
+/// Both `record` and `summarize` reuse pre-allocated buffers (0 heap allocs).
+pub struct FrameProfiler {
+    priv capacity: u64
+    priv samples: Vec<FrameTimingSample>
+    priv scratch_ns: Vec<u64>
+    priv head: u64 = 0
+    priv count: u64 = 0
+    priv total_recorded: u64 = 0
+}
+
+pub fn FrameProfiler.new(capacity: u64 = PROFILER_DEFAULT_CAPACITY)
+    -> FrameProfiler fails { floki_core.FlokiError } {
+    if capacity == 0 || capacity > PROFILER_MAX_CAPACITY {
+        fail .Invalid { field: "debug.profiler.capacity" }
+    }
+    FrameProfiler {
+        capacity,
+        samples: Vec.filled<FrameTimingSample>(capacity, FrameTimingSample {}),
+        scratch_ns: Vec.filled<u64>(capacity, 0u64),
+    }
+}
+
+pub fn FrameProfiler.capacity(p: FrameProfiler) -> u64 { p.capacity }
+pub fn FrameProfiler.len(p: FrameProfiler) -> u64 { p.count }
+pub fn FrameProfiler.total_recorded(p: FrameProfiler) -> u64 { p.total_recorded }
+
+pub fn FrameProfiler.clear(mut p: FrameProfiler) {
+    p.head = 0
+    p.count = 0
+    p.total_recorded = 0
+}
+
+/// Push one frame sample into the ring buffer with zero heap allocations.
+pub fn FrameProfiler.record(mut p: FrameProfiler, sample: FrameTimingSample) {
+    p.samples[p.head] = sample
+    p.head = (p.head + 1) % p.capacity
+    if p.count < p.capacity {
+        p.count += 1
+    }
+    p.total_recorded += 1
+}
+
+/// Retrieve the `i`-th oldest sample currently retained in the ring (`0 <= i < len()`).
+pub fn FrameProfiler.sample_at(p: FrameProfiler, index: u64) -> Option<FrameTimingSample> {
+    if index >= p.count { return .None }
+    let start = if p.count < p.capacity { 0u64 } else { p.head }
+    .Some(p.samples[(start + index) % p.capacity])
+}
+
+/// In-place insertion/shell sort over `scratch[0..n]` with zero heap allocations.
+priv fn profiler_sort_u64_in_place(mut buf: [u64], n: u64) {
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let val = buf[i]
+            let j = i
+            while j >= gap && buf[j - gap] > val {
+                buf[j] = buf[j - gap]
+                j -= gap
+            }
+            buf[j] = val
+        }
+        gap /= 2
+    }
+}
+
+/// Compute rolling min, median, p95, p99, max, average FPS, 1% low FPS, and mean
+/// sim/GPU pass timestamps with zero heap allocations.
+pub fn FrameProfiler.summarize(mut p: FrameProfiler) -> FrameProfilerSummary {
+    let n = p.count
+    if n == 0 {
+        return FrameProfilerSummary {}
+    }
+    let sum_frame: u64 = 0
+    let sum_sim: u64 = 0
+    let sum_visbuf: u64 = 0
+    let sum_resolve: u64 = 0
+    let sum_postfx: u64 = 0
+    let sum_ui: u64 = 0
+
+    let start = if n < p.capacity { 0u64 } else { p.head }
+    for i in 0u64..n {
+        let s = p.samples[(start + i) % p.capacity]
+        p.scratch_ns[i] = s.frame_ns
+        sum_frame = sum_frame.saturating_add(s.frame_ns)
+        sum_sim = sum_sim.saturating_add(s.sim_tick_ns)
+        sum_visbuf = sum_visbuf.saturating_add(s.gpu.visbuf_ns)
+        sum_resolve = sum_resolve.saturating_add(s.gpu.resolve_ns)
+        sum_postfx = sum_postfx.saturating_add(s.gpu.postfx_ns)
+        sum_ui = sum_ui.saturating_add(s.gpu.ui_ns)
+    }
+
+    profiler_sort_u64_in_place(mut p.scratch_ns.items.slice_mut(0, n), n)
+
+    let min_ns = p.scratch_ns[0]
+    let max_ns = p.scratch_ns[n - 1]
+    let median_ns = if n % 2 == 1 {
+        p.scratch_ns[n / 2]
+    } else {
+        (p.scratch_ns[n / 2 - 1] + p.scratch_ns[n / 2]) / 2
+    }
+    let p95_idx = ((n - 1) * 95) / 100
+    let p99_idx = ((n - 1) * 99) / 100
+    let p95_ns = p.scratch_ns[p95_idx]
+    let p99_ns = p.scratch_ns[p99_idx]
+    let mean_ns = sum_frame / n
+
+    // 1% low FPS = 1e9 / mean duration of the slowest ceil(N * 0.01) frames.
+    let low_count = (n + 99) / 100
+    let low_sum: u64 = 0
+    for i in (n - low_count)..n {
+        low_sum = low_sum.saturating_add(p.scratch_ns[i])
+    }
+    let low_mean_ns = low_sum.to_f64() / low_count.to_f64()
+    let mean_f = sum_frame.to_f64() / n.to_f64()
+
+    let avg_fps = if mean_f > 0.0 { 1_000_000_000.0 / mean_f } else { 0.0 }
+    let one_pct_low_fps = if low_mean_ns > 0.0 { 1_000_000_000.0 / low_mean_ns } else { 0.0 }
+
+    let m_vis = sum_visbuf / n
+    let m_res = sum_resolve / n
+    let m_post = sum_postfx / n
+    let m_ui = sum_ui / n
+
+    FrameProfilerSummary {
+        sample_count: n,
+        min_frame_ns: min_ns,
+        median_frame_ns: median_ns,
+        p95_frame_ns: p95_ns,
+        p99_frame_ns: p99_ns,
+        max_frame_ns: max_ns,
+        mean_frame_ns: mean_ns,
+        avg_fps,
+        one_percent_low_fps: one_pct_low_fps,
+        mean_sim_tick_ns: sum_sim / n,
+        mean_gpu_visbuf_ns: m_vis,
+        mean_gpu_resolve_ns: m_res,
+        mean_gpu_postfx_ns: m_post,
+        mean_gpu_ui_ns: m_ui,
+        mean_gpu_total_ns: m_vis.saturating_add(m_res).saturating_add(m_post).saturating_add(m_ui),
+    }
+}
+
+/// Per-frame WASD/QE/mouse-look input for `FreeFlyCamera` (56 bytes, Copy).
+@derive(Copy, Eq)
+pub struct FreeFlyInput {
+    pub forward: f64 = 0.0
+    pub right: f64 = 0.0
+    pub up: f64 = 0.0
+    pub mouse_dx: f64 = 0.0
+    pub mouse_dy: f64 = 0.0
+    pub speed_scroll_steps: i32 = 0
+    pub boost_held: bool = false
+    pub slow_held: bool = false
+}
+
+/// Detached noclip debug camera with WASD/QE/mouse-look and adjustable speed
+/// multiplier. Never mutates gameplay camera state.
+@derive(Eq, std.Json)
+pub struct FreeFlyCamera {
+    pub active: bool = false
+    pub position: floki_math.Vec3 = floki_math.vec3(0.0, 1.6, 0.0)
+    pub yaw_rad: f64 = 0.0
+    pub pitch_rad: f64 = 0.0
+    pub base_speed_mps: f64 = 6.0
+    pub speed_multiplier: f64 = 1.0
+    pub look_sensitivity: f64 = 0.0025
+    pub fov_y_rad: f64 = 1.0471975511965976
+    pub near_m: f64 = 0.05
+    pub far_m: f64 = 500.0
+    pub reversed_z: bool = true
+}
+
+pub fn FreeFlyCamera.new() -> FreeFlyCamera { FreeFlyCamera {} }
+
+/// Snap the detached debug camera onto `gameplay_cam` and activate it without
+/// mutating `gameplay_cam`.
+pub fn FreeFlyCamera.attach_from_camera(mut cam: FreeFlyCamera, gameplay_cam: SceneCamera) {
+    let dir = gameplay_cam.target.sub(gameplay_cam.eye)
+    let len = dir.length()
+    cam.position = gameplay_cam.eye
+    if std.f64.is_finite(len) && len > 1.0e-9 {
+        let f = dir.scale(1.0 / len)
+        cam.yaw_rad = std.f64.atan2(f.x, -f.z)
+        cam.pitch_rad = std.f64.clamp(
+            std.f64.asin(std.f64.clamp(f.y, -1.0, 1.0)),
+            -FREEFLY_PITCH_LIMIT_RAD,
+            FREEFLY_PITCH_LIMIT_RAD,
+        )
+    } else {
+        cam.yaw_rad = 0.0
+        cam.pitch_rad = 0.0
+    }
+    cam.fov_y_rad = gameplay_cam.fov_y_rad
+    cam.near_m = gameplay_cam.near_m
+    cam.far_m = gameplay_cam.far_m
+    cam.reversed_z = gameplay_cam.reversed_z
+    cam.active = true
+}
+
+pub fn FreeFlyCamera.deactivate(mut cam: FreeFlyCamera) {
+    cam.active = false
+}
+
+pub fn FreeFlyCamera.set_speed_multiplier(mut cam: FreeFlyCamera, mult: f64)
+    fails { floki_core.FlokiError } {
+    if !std.f64.is_finite(mult) || mult < FREEFLY_MIN_SPEED_MULT || mult > FREEFLY_MAX_SPEED_MULT {
+        fail .Invalid { field: "debug.freefly.speed_multiplier" }
+    }
+    cam.speed_multiplier = mult
+}
+
+/// Unit forward direction derived from `yaw_rad` and `pitch_rad`.
+pub fn FreeFlyCamera.forward(cam: FreeFlyCamera) -> floki_math.Vec3 {
+    let (sy, cy) = std.f64.sin_cos(cam.yaw_rad)
+    let (sp, cp) = std.f64.sin_cos(cam.pitch_rad)
+    floki_math.vec3(sy * cp, sp, -cy * cp)
+}
+
+/// Unit right direction perpendicular to forward and world up.
+pub fn FreeFlyCamera.right(cam: FreeFlyCamera) -> floki_math.Vec3 {
+    let (sy, cy) = std.f64.sin_cos(cam.yaw_rad)
+    floki_math.vec3(cy, 0.0, sy)
+}
+
+/// Advance the free-fly noclip camera for `dt_s` seconds when active.
+pub fn FreeFlyCamera.update(mut cam: FreeFlyCamera, input: FreeFlyInput, dt_s: f64) {
+    if !cam.active || !std.f64.is_finite(dt_s) || dt_s < 0.0 { return }
+    if std.f64.is_finite(input.mouse_dx) {
+        cam.yaw_rad += input.mouse_dx * cam.look_sensitivity
+    }
+    if std.f64.is_finite(input.mouse_dy) {
+        cam.pitch_rad = std.f64.clamp(
+            cam.pitch_rad - input.mouse_dy * cam.look_sensitivity,
+            -FREEFLY_PITCH_LIMIT_RAD,
+            FREEFLY_PITCH_LIMIT_RAD,
+        )
+    }
+    if input.speed_scroll_steps != 0 {
+        let factor = std.f64.pow(1.2, input.speed_scroll_steps.to_f64())
+        cam.speed_multiplier = std.f64.clamp(
+            cam.speed_multiplier * factor,
+            FREEFLY_MIN_SPEED_MULT,
+            FREEFLY_MAX_SPEED_MULT,
+        )
+    }
+    let modifier = if input.boost_held {
+        3.0
+    } else if input.slow_held {
+        0.25
+    } else {
+        1.0
+    }
+    let speed = cam.base_speed_mps * cam.speed_multiplier * modifier
+    let fwd = cam.forward()
+    let rgt = cam.right()
+    let world_up = floki_math.vec3(0.0, 1.0, 0.0)
+
+    let fx = if std.f64.is_finite(input.forward) { input.forward } else { 0.0 }
+    let rx = if std.f64.is_finite(input.right) { input.right } else { 0.0 }
+    let ux = if std.f64.is_finite(input.up) { input.up } else { 0.0 }
+
+    let move_vec = fwd.scale(fx).add(rgt.scale(rx)).add(world_up.scale(ux))
+    let mlen = move_vec.length()
+    let dir = if mlen > 1.0 { move_vec.scale(1.0 / mlen) } else { move_vec }
+    cam.position = cam.position.add(dir.scale(speed * dt_s))
+}
+
+/// Produce a `SceneCamera` snapshot of the detached free-fly camera.
+pub fn FreeFlyCamera.to_scene_camera(cam: FreeFlyCamera) -> SceneCamera {
+    SceneCamera {
+        eye: cam.position,
+        target: cam.position.add(cam.forward()),
+        up: floki_math.vec3(0.0, 1.0, 0.0),
+        fov_y_rad: cam.fov_y_rad,
+        near_m: cam.near_m,
+        far_m: cam.far_m,
+        reversed_z: cam.reversed_z,
+    }
+}
+
+/// Return the free-fly camera when active, or `gameplay_cam` untouched otherwise.
+pub fn FreeFlyCamera.resolve_scene_camera(cam: FreeFlyCamera, gameplay_cam: SceneCamera) -> SceneCamera {
+    if cam.active { cam.to_scene_camera() } else { gameplay_cam }
+}
+
+/// Exact rational time scale presets for deterministic 240 Hz simulation stepping.
+@derive(Copy, Eq, std.Json)
+pub enum DebugTimeScale {
+    Quarter,
+    Half,
+    Normal,
+    Double,
+}
+
+/// Integer scale factor in quarter-units (`1 = 0.25x`, `2 = 0.5x`, `4 = 1.0x`, `8 = 2.0x`).
+pub fn DebugTimeScale.quarter_units(scale: DebugTimeScale) -> u64 {
+    match scale {
+        .Quarter => 1u64,
+        .Half => 2u64,
+        .Normal => 4u64,
+        .Double => 8u64,
+    }
+}
+
+pub fn DebugTimeScale.ratio(scale: DebugTimeScale) -> f64 {
+    scale.quarter_units().to_f64() * 0.25
+}
+
+/// Result of advancing `DebugClockControl` by one wall-clock frame span.
+@derive(Copy, Eq, std.Json)
+pub struct DebugClockStep {
+    pub ticks_to_run: u64
+    pub paused: bool
+    pub single_stepped: bool
+    pub alpha_subtick: f64
+    pub backlog_clamped: bool
+}
+
+/// Deterministic 240 Hz simulation clock controller supporting pause, exact
+/// single-tick stepping, and exact rational slow-motion / fast-forward multipliers.
+/// Uses exact integer units (`1 tick = 50,000,000` scaled units = `12 * (1s / 240)`)
+/// so `0.25x`, `0.5x`, `1.0x`, and `2.0x` incur zero floating-point drift.
+@derive(Copy, Eq, std.Json)
+pub struct DebugClockControl {
+    priv paused: bool = false
+    priv scale: DebugTimeScale = .Normal
+    priv pending_single_steps: u64 = 0
+    priv accumulator_units: u64 = 0
+    priv total_ticks_emitted: u64 = 0
+    priv max_ticks_per_frame: u64 = HOST_MAX_FRAME_TICKS
+}
+
+pub fn DebugClockControl.new() -> DebugClockControl { DebugClockControl {} }
+
+pub fn DebugClockControl.is_paused(c: DebugClockControl) -> bool { c.paused }
+pub fn DebugClockControl.scale(c: DebugClockControl) -> DebugTimeScale { c.scale }
+pub fn DebugClockControl.pending_steps(c: DebugClockControl) -> u64 { c.pending_single_steps }
+pub fn DebugClockControl.total_ticks_emitted(c: DebugClockControl) -> u64 { c.total_ticks_emitted }
+
+pub fn DebugClockControl.pause(mut c: DebugClockControl) {
+    c.paused = true
+    c.accumulator_units = 0
+}
+
+pub fn DebugClockControl.resume(mut c: DebugClockControl) {
+    c.paused = false
+    c.pending_single_steps = 0
+}
+
+pub fn DebugClockControl.toggle_pause(mut c: DebugClockControl) {
+    if c.paused { c.resume() } else { c.pause() }
+}
+
+pub fn DebugClockControl.set_scale(mut c: DebugClockControl, scale: DebugTimeScale) {
+    c.scale = scale
+}
+
+/// Queue exactly one deterministic 240 Hz simulation tick while paused.
+/// If called while running, pauses first and queues one step.
+pub fn DebugClockControl.step_once(mut c: DebugClockControl) {
+    if !c.paused {
+        c.pause()
+    }
+    c.pending_single_steps = c.pending_single_steps.saturating_add(1)
+}
+
+/// Advance the debug clock by `elapsed_ns` wall-clock nanoseconds and report the
+/// exact number of deterministic 240 Hz ticks to execute this frame.
+pub fn DebugClockControl.advance(mut c: DebugClockControl, elapsed_ns: u64) -> DebugClockStep {
+    if c.paused {
+        if c.pending_single_steps > 0 {
+            c.pending_single_steps -= 1
+            c.total_ticks_emitted += 1
+            return DebugClockStep {
+                ticks_to_run: 1,
+                paused: true,
+                single_stepped: true,
+                alpha_subtick: 0.0,
+                backlog_clamped: false,
+            }
+        }
+        return DebugClockStep {
+            ticks_to_run: 0,
+            paused: true,
+            single_stepped: false,
+            alpha_subtick: 0.0,
+            backlog_clamped: false,
+        }
+    }
+
+    // 1s = 1_000_000_000 ns. With 240 Hz and quarter_units (4 = 1.0x):
+    // 1 tick = (1_000_000_000 / 240) ns = (12_500_000 / 3) ns.
+    // Multiply both sides by 12 (= 3 * 4):
+    // 1 tick = 50_000_000 units, and elapsed_ns adds elapsed_ns * quarter_units * 3.
+    let clamped_ns = std.num.min(elapsed_ns, 2_500_000_000u64)
+    let added = clamped_ns * c.scale.quarter_units() * 3u64
+    let max_acc = CLOCK_SCALED_TICK_UNITS * HOST_MAX_ACCUMULATED_TICKS
+    let total = c.accumulator_units.saturating_add(added)
+    let backlog_clamped = elapsed_ns > 2_500_000_000u64 || total > max_acc
+    let bounded = std.num.min(total, max_acc)
+
+    let available_ticks = bounded / CLOCK_SCALED_TICK_UNITS
+    let ticks = std.num.min(available_ticks, c.max_ticks_per_frame)
+    c.accumulator_units = bounded - ticks * CLOCK_SCALED_TICK_UNITS
+    c.total_ticks_emitted += ticks
+    let alpha = (c.accumulator_units % CLOCK_SCALED_TICK_UNITS).to_f64() / CLOCK_SCALED_TICK_UNITS.to_f64()
+
+    DebugClockStep {
+        ticks_to_run: ticks,
+        paused: false,
+        single_stepped: false,
+        alpha_subtick: alpha,
+        backlog_clamped,
+    }
+}

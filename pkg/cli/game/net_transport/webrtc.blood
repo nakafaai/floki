@@ -1,0 +1,398 @@
+/// WebRTC DataChannel SCTP framing adapter (`WebRtcChannelTransport`) for
+/// WebGPU/WASI multiplayer. Implements RFC 8832 DCEP (`DATA_CHANNEL_OPEN` /
+/// `DATA_CHANNEL_ACK`, PPID 50) and RFC 4960/8831 unordered unreliable SCTP
+/// DATA chunk framing (PPID 53 WebRTC Binary) with CRC32C chunk verification
+/// and `floki_netcode.NetPacketEnvelope` BLAKE3 authentication.
+namespace floki_cli
+
+pub const SCTP_CHUNK_DATA: u8 = 0x00u8
+pub const SCTP_FLAG_UNORDERED: u8 = 0x04u8
+pub const SCTP_FLAG_BEGINNING: u8 = 0x02u8
+pub const SCTP_FLAG_ENDING: u8 = 0x01u8
+
+pub const WEBRTC_PPID_DCEP: u32 = 50u32
+pub const WEBRTC_PPID_STRING: u32 = 51u32
+pub const WEBRTC_PPID_BINARY: u32 = 53u32
+
+pub const DCEP_MSG_DATA_CHANNEL_ACK: u8 = 0x02u8
+pub const DCEP_MSG_DATA_CHANNEL_OPEN: u8 = 0x03u8
+pub const DCEP_CHANNEL_PARTIAL_RELIABLE_REXMIT_UNORDERED: u8 = 0x81u8
+pub const DCEP_CHANNEL_PARTIAL_RELIABLE_TIMED_UNORDERED: u8 = 0x82u8
+
+priv const SCTP_FRAME_HEADER_BYTES: u64 = 20
+
+/// Configuration for an unordered, unreliable WebRTC DataChannel multiplayer bridge.
+@derive(Eq, std.Json)
+pub struct WebRtcChannelConfig {
+    pub local_peer_id: u64 = 1
+    pub stream_id: u16 = 0
+    pub label: str = "floki-netcode"
+    pub protocol: str = "floki.rollback"
+    pub ordered: bool = false
+    pub max_retransmits: Option<u16> = .Some(0u16)
+    pub max_packet_life_time_ms: Option<u16> = .None
+    pub protocol_id: u32 = NET_TRANSPORT_DEFAULT_PROTOCOL
+    pub max_mtu: u64 = 1180
+}
+
+priv fn webrtc_config_validate(config: WebRtcChannelConfig) -> () fails { floki_core.FlokiError } {
+    if config.label.is_empty() || config.label.len() > 255 || config.protocol.len() > 255 {
+        fail .Invalid { field: "net_transport.webrtc.label" }
+    }
+    if config.max_retransmits.is_some() && config.max_packet_life_time_ms.is_some() {
+        fail .Invalid { field: "net_transport.webrtc.reliability" }
+    }
+    if config.max_mtu < 64 || config.max_mtu > floki_netcode.TransportKind.WebRtcDataChannel.default_mtu() {
+        fail .Invalid { field: "net_transport.webrtc.mtu" }
+    }
+}
+
+/// Decoded RFC 8832 DataChannel Establishment Protocol (`DATA_CHANNEL_OPEN`) control message.
+@derive(Eq, std.Json)
+pub struct WebRtcDcepOpen {
+    pub channel_type: u8
+    pub priority: u16
+    pub reliability_param: u32
+    pub label: str
+    pub protocol: str
+}
+
+/// Encode an RFC 8832 `DATA_CHANNEL_OPEN` control payload (carried with PPID 50).
+priv fn encode_dcep_open(config: WebRtcChannelConfig) -> Vec<u8> fails { floki_core.FlokiError } {
+    webrtc_config_validate(config)?
+    let (ctype, rparam): (u8, u32) = match (config.max_retransmits, config.max_packet_life_time_ms) {
+        (.Some(rx), .None) => (DCEP_CHANNEL_PARTIAL_RELIABLE_REXMIT_UNORDERED, rx.to_u32()),
+        (.None, .Some(ms)) => (DCEP_CHANNEL_PARTIAL_RELIABLE_TIMED_UNORDERED, ms.to_u32()),
+        _ => (0x80u8, 0u32),
+    }
+    let out = std.bytes.Bytes.with_capacity(12 + config.label.len() + config.protocol.len())
+    out.push_byte(DCEP_MSG_DATA_CHANNEL_OPEN)
+    out.push_byte(ctype)
+    out.push_u16_be(0u16)
+    out.push_u32_be(rparam)
+    out.push_u16_be(config.label.len().to_u16())
+    out.push_u16_be(config.protocol.len().to_u16())
+    out.push_str(config.label)
+    out.push_str(config.protocol)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode an RFC 8832 `DATA_CHANNEL_OPEN` control payload.
+priv fn decode_dcep_open(bytes: [u8]) -> WebRtcDcepOpen fails { floki_core.FlokiError } {
+    if bytes.len() < 12 || bytes[0] != DCEP_MSG_DATA_CHANNEL_OPEN {
+        fail .Invalid { field: "net_transport.webrtc.dcep_open" }
+    }
+    let channel_type = bytes[1]
+    let priority = std.bytes.load_u16_be(bytes, 2)
+    let reliability_param = std.bytes.load_u32_be(bytes, 4)
+    let label_len = std.bytes.load_u16_be(bytes, 8).to_u64()
+    let proto_len = std.bytes.load_u16_be(bytes, 10).to_u64()
+    if bytes.len() != 12 + label_len + proto_len {
+        fail .Invalid { field: "net_transport.webrtc.dcep_len" }
+    }
+    let label = std.text.from_utf8_slice(bytes[12..12 + label_len]) catch {
+        _ => fail .Invalid { field: "net_transport.webrtc.dcep_label" },
+    }
+    let protocol = std.text.from_utf8_slice(bytes[12 + label_len..12 + label_len + proto_len]) catch {
+        _ => fail .Invalid { field: "net_transport.webrtc.dcep_proto" },
+    }
+    WebRtcDcepOpen { channel_type, priority, reliability_param, label, protocol }
+}
+
+/// One framed SCTP DATA chunk ready to hand to/from a browser WebRTC / WASI host.
+@derive(Eq)
+pub struct WebRtcSctpFrame {
+    pub peer_id: u64
+    pub stream_id: u16
+    pub tsn: u32
+    pub ppid: u32
+    pub flags: u8
+    pub bytes: Vec<u8>
+}
+
+/// Encode an SCTP DATA chunk (`chunk_type | flags | length | tsn | sid | ssn | ppid | crc32c | user_data`).
+priv fn encode_sctp_data_chunk(
+    stream_id: u16,
+    tsn: u32,
+    ppid: u32,
+    unordered: bool,
+    user_data: [u8],
+) -> Vec<u8> fails { floki_core.FlokiError } {
+    let total = SCTP_FRAME_HEADER_BYTES + user_data.len()
+    if total > 65_535 { fail .OutOfRange }
+    let flags = SCTP_FLAG_BEGINNING | SCTP_FLAG_ENDING | (if unordered { SCTP_FLAG_UNORDERED } else { 0u8 })
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_byte(SCTP_CHUNK_DATA)
+    out.push_byte(flags)
+    out.push_u16_be(total.to_u16())
+    out.push_u32_be(tsn)
+    out.push_u16_be(stream_id)
+    out.push_u16_be(0u16)
+    out.push_u32_be(ppid)
+    out.push_u32_be(std.hash.crc32c(user_data))
+    out.push_bytes(user_data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode and CRC32C-verify one SCTP DATA chunk.
+priv fn decode_sctp_data_chunk(wire: [u8]) -> (u16, u32, u32, u8, Vec<u8>) fails { floki_core.FlokiError } {
+    if wire.len() < SCTP_FRAME_HEADER_BYTES {
+        fail .Invalid { field: "net_transport.sctp.short" }
+    }
+    if wire[0] != SCTP_CHUNK_DATA {
+        fail .Invalid { field: "net_transport.sctp.chunk_type" }
+    }
+    let flags = wire[1]
+    let declared = std.bytes.load_u16_be(wire, 2).to_u64()
+    if declared != wire.len() {
+        fail .Invalid { field: "net_transport.sctp.len" }
+    }
+    let tsn = std.bytes.load_u32_be(wire, 4)
+    let stream_id = std.bytes.load_u16_be(wire, 6)
+    let ppid = std.bytes.load_u32_be(wire, 12)
+    let expected_crc = std.bytes.load_u32_be(wire, 16)
+    let payload = wire[SCTP_FRAME_HEADER_BYTES..]
+    if std.hash.crc32c(payload) != expected_crc {
+        fail .Invalid { field: "net_transport.sctp.crc32c" }
+    }
+    (stream_id, tsn, ppid, flags, payload.to_vec())
+}
+
+/// WebRTC DataChannel unordered unreliable framing bridge for WebGPU/WASI multiplayer.
+pub struct WebRtcChannelTransport {
+    priv config: WebRtcChannelConfig
+    priv mac_key: Option<[u8; 32]>
+    priv next_tsn: u32 = 1
+    priv channel_open: bool = false
+    priv trackers: Map<u64, floki_netcode.SequenceAckTracker> = Map.new()
+    priv outbound_sctp: Vec<WebRtcSctpFrame> = []
+    priv inbound_packets: Vec<NetTransportPacket> = []
+    priv stats: NetTransportStats = NetTransportStats {}
+}
+
+priv fn webrtc_transport_new(
+    config: WebRtcChannelConfig,
+    mac_key: Option<[u8; 32]> = .None,
+) -> WebRtcChannelTransport fails { floki_core.FlokiError } {
+    webrtc_config_validate(config)?
+    WebRtcChannelTransport { config: config.clone(), mac_key }
+}
+
+priv fn webrtc_transport_is_open(t: WebRtcChannelTransport) -> bool { t.channel_open }
+
+/// Emit the initial RFC 8832 `DATA_CHANNEL_OPEN` SCTP control chunk (PPID 50).
+priv fn webrtc_transport_begin_handshake(
+    mut t: WebRtcChannelTransport,
+    peer_id: u64,
+) -> WebRtcSctpFrame fails { floki_core.FlokiError } {
+    let dcep = encode_dcep_open(t.config)?
+    let tsn = t.next_tsn
+    t.next_tsn = t.next_tsn.wrapping_add(1u32)
+    let raw = encode_sctp_data_chunk(t.config.stream_id, tsn, WEBRTC_PPID_DCEP, false, dcep.view_of())?
+    WebRtcSctpFrame {
+        peer_id,
+        stream_id: t.config.stream_id,
+        tsn,
+        ppid: WEBRTC_PPID_DCEP,
+        flags: SCTP_FLAG_BEGINNING | SCTP_FLAG_ENDING,
+        bytes: move raw,
+    }
+}
+
+/// Queue an authenticated `floki_netcode` message framed as an unordered unreliable
+/// WebRTC DataChannel binary SCTP DATA chunk (PPID 53).
+priv fn webrtc_transport_queue_send(
+    mut t: WebRtcChannelTransport,
+    peer_id: u64,
+    channel: u8,
+    payload: [u8],
+) -> u64 fails { floki_core.FlokiError } {
+    let now_ms = transport_now_ms()
+    let tracker = t.trackers.lookup(peer_id) ?? floki_netcode.SequenceAckTracker.new(0u16)
+    let seq = tracker.next_send_seq(now_ms)?
+    let (has_ack, ack, ack_bits) = match tracker.current_ack_state() {
+        .Some((a, bits)) => (true, a, bits),
+        .None => (false, 0u16, 0u64),
+    }
+    t.trackers.insert(peer_id, move tracker)
+
+    let env = floki_netcode.NetPacketEnvelope {
+        protocol_id: t.config.protocol_id,
+        seq,
+        has_ack,
+        ack,
+        ack_bits,
+        channel,
+        payload: payload.to_vec(),
+    }
+    let inner = transport_frame_encode(
+        t.config.local_peer_id,
+        now_ms,
+        env,
+        t.mac_key,
+        t.config.max_mtu - SCTP_FRAME_HEADER_BYTES,
+    )?
+    let tsn = t.next_tsn
+    t.next_tsn = t.next_tsn.wrapping_add(1u32)
+    let sctp = encode_sctp_data_chunk(
+        t.config.stream_id,
+        tsn,
+        WEBRTC_PPID_BINARY,
+        !t.config.ordered,
+        inner.view_of(),
+    )?
+    let n = sctp.len()
+    t.outbound_sctp.push(WebRtcSctpFrame {
+        peer_id,
+        stream_id: t.config.stream_id,
+        tsn,
+        ppid: WEBRTC_PPID_BINARY,
+        flags: SCTP_FLAG_BEGINNING | SCTP_FLAG_ENDING | (if !t.config.ordered { SCTP_FLAG_UNORDERED } else { 0u8 }),
+        bytes: move sctp,
+    })
+    t.stats.packets_sent += 1
+    t.stats.bytes_sent += n
+    n
+}
+
+/// Drain outbound SCTP DATA chunks for delivery across the browser/WASI bridge.
+priv fn webrtc_transport_drain_outbound_sctp(mut t: WebRtcChannelTransport) -> Vec<WebRtcSctpFrame> {
+    std.mem.take(mut t.outbound_sctp)
+}
+
+/// Ingest one inbound SCTP DATA chunk received from the browser WebRTC host.
+/// Handles DCEP open/ack handshakes (PPID 50) and verifies binary gameplay frames (PPID 53).
+priv fn webrtc_transport_ingest_inbound_sctp(
+    mut t: WebRtcChannelTransport,
+    peer_id: u64,
+    chunk_wire: [u8],
+) -> bool fails { floki_core.FlokiError } {
+    let decoded = try decode_sctp_data_chunk(chunk_wire)
+    let (stream_id, _tsn, ppid, _flags, data) = match decoded {
+        .Ok(parts) => parts,
+        .Err(_) => {
+            t.stats.malformed_dropped += 1
+            t.stats.crc_failed += 1
+            return false
+        },
+    }
+    if ppid == WEBRTC_PPID_DCEP {
+        if !data.is_empty() && data[0] == DCEP_MSG_DATA_CHANNEL_OPEN {
+            let _ = decode_dcep_open(data.view_of())?
+            t.channel_open = true
+            let tsn = t.next_tsn
+            t.next_tsn = t.next_tsn.wrapping_add(1u32)
+            let ack_raw = encode_sctp_data_chunk(stream_id, tsn, WEBRTC_PPID_DCEP, false, [DCEP_MSG_DATA_CHANNEL_ACK])?
+            t.outbound_sctp.push(WebRtcSctpFrame {
+                peer_id,
+                stream_id,
+                tsn,
+                ppid: WEBRTC_PPID_DCEP,
+                flags: SCTP_FLAG_BEGINNING | SCTP_FLAG_ENDING,
+                bytes: move ack_raw,
+            })
+            return true
+        }
+        if data.len() == 1 && data[0] == DCEP_MSG_DATA_CHANNEL_ACK {
+            t.channel_open = true
+            return true
+        }
+        t.stats.malformed_dropped += 1
+        return false
+    }
+    if ppid != WEBRTC_PPID_BINARY {
+        t.stats.malformed_dropped += 1
+        return false
+    }
+    let frame_res = try transport_frame_decode(data.view_of(), t.config.protocol_id, t.mac_key)
+    let frame = match frame_res {
+        .Ok(f) => f,
+        .Err(reason) => {
+            t.stats.malformed_dropped += 1
+            match reason {
+                .Malformed => {},
+                .CrcMismatch => t.stats.crc_failed += 1,
+                .MacOrProtocolFailed => t.stats.mac_failed += 1,
+            }
+            return false
+        },
+    }
+    let now_ms = transport_now_ms()
+    let tracker = t.trackers.lookup(frame.sender_peer_id) ?? floki_netcode.SequenceAckTracker.new(0u16)
+    let outcome = tracker.on_receive_packet(
+        frame.envelope.seq,
+        frame.envelope.ack,
+        frame.envelope.ack_bits,
+        frame.sent_ms,
+        now_ms,
+        frame.envelope.has_ack,
+    )?
+    t.stats.rtt_ms = tracker.rtt_ms()
+    t.stats.jitter_ms = tracker.jitter_ms()
+    t.stats.loss_ratio = tracker.packet_loss_ratio()
+    t.stats.estimated_lost = tracker.total_lost()
+    t.trackers.insert(frame.sender_peer_id, move tracker)
+
+    match outcome {
+        .Accepted => {
+            t.stats.packets_received += 1
+            t.stats.bytes_received += chunk_wire.len()
+            t.inbound_packets.push(NetTransportPacket {
+                peer_id: frame.sender_peer_id,
+                channel: frame.envelope.channel,
+                seq: frame.envelope.seq,
+                ack: frame.envelope.ack,
+                ack_bits: frame.envelope.ack_bits,
+                payload: move frame.envelope.payload,
+                source_addr: "webrtc://stream/$stream_id/peer/$peer_id",
+            })
+            true
+        },
+        .Duplicate => {
+            t.stats.duplicate_dropped += 1
+            false
+        },
+        .Stale => {
+            t.stats.stale_dropped += 1
+            false
+        },
+    }
+}
+
+/// Drain up to `max_packets` verified inbound packets.
+priv fn webrtc_transport_drain_inbound(
+    mut t: WebRtcChannelTransport,
+    max_packets: u64,
+) -> Vec<NetTransportPacket> {
+    let take_n = std.num.min(max_packets, t.inbound_packets.len())
+    let out = Vec.with_capacity<NetTransportPacket>(take_n)
+    let rest = Vec.with_capacity<NetTransportPacket>(t.inbound_packets.len() - take_n)
+    for i in 0u64..t.inbound_packets.len() {
+        if i < take_n {
+            out.push(t.inbound_packets[i].clone())
+        } else {
+            rest.push(t.inbound_packets[i].clone())
+        }
+    }
+    t.inbound_packets = move rest
+    move out
+}
+
+impl NetTransportAdapter for WebRtcChannelTransport {
+    fn transport_kind(t: WebRtcChannelTransport) -> floki_netcode.TransportKind {
+        let _ = t.channel_open
+        .WebRtcDataChannel
+    }
+    fn max_mtu(t: WebRtcChannelTransport) -> u64 { t.config.max_mtu }
+    fn stats(t: WebRtcChannelTransport) -> NetTransportStats { t.stats.clone() }
+}
+
+impl NetTransportQueue for WebRtcChannelTransport {
+    fn send_packet(mut t: WebRtcChannelTransport, peer_id: u64, channel: u8, payload: [u8])
+        -> u64 fails { floki_core.FlokiError } {
+        webrtc_transport_queue_send(mut t, peer_id, channel, payload)?
+    }
+    fn poll_packets(mut t: WebRtcChannelTransport, max_packets: u64) -> Vec<NetTransportPacket> {
+        webrtc_transport_drain_inbound(mut t, max_packets)
+    }
+}

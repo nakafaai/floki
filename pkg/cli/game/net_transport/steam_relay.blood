@@ -1,0 +1,303 @@
+/// SteamNetworkingSockets Relay Adapter (`SteamRelayTransport`) composing
+/// cleanly with `floki_steam` (`SteamFlatSession`, App ID, Rich Presence lobby
+/// invite strings) and `floki_netcode` (`TransportKind.SteamGameNetworkingSockets`,
+/// `NetPacketEnvelope`, `SequenceAckTracker`).
+namespace floki_cli
+
+pub const STEAM_SEND_UNRELIABLE_NO_NAGLE: u32 = 1u32
+pub const STEAM_SEND_RELIABLE: u32 = 8u32
+pub const STEAM_RELAY_MAGIC: u32 = 0x524D5453u32
+
+priv const STEAM_RELAY_HEADER_BYTES: u64 = 40
+
+/// Configuration binding a `SteamRelayTransport` to a verified Steam App ID,
+/// Lobby ID, local Steam64 identity, virtual port, and SDR relay POP code.
+@derive(Eq, std.Json)
+pub struct SteamRelayConfig {
+    pub app_id: u64
+    pub lobby_id: u64
+    pub local_steam_id: u64
+    pub virtual_port: i32 = 0
+    pub protocol_id: u32 = NET_TRANSPORT_DEFAULT_PROTOCOL
+    pub relay_pop: str = "fra"
+    pub max_mtu: u64 = 1200
+}
+
+priv fn steam_relay_config_validate(config: SteamRelayConfig) -> () fails { floki_core.FlokiError } {
+    if config.app_id == 0 || config.app_id >= 4_294_967_295 {
+        fail .Invalid { field: "net_transport.steam.app_id" }
+    }
+    if config.lobby_id == 0 || config.local_steam_id == 0 {
+        fail .Invalid { field: "net_transport.steam.identity" }
+    }
+    if config.relay_pop.is_empty() || config.relay_pop.len() > 8 {
+        fail .Invalid { field: "net_transport.steam.relay_pop" }
+    }
+    if config.max_mtu < 96 || config.max_mtu > floki_netcode.TransportKind.SteamGameNetworkingSockets.default_mtu() {
+        fail .Invalid { field: "net_transport.steam.mtu" }
+    }
+}
+
+/// SteamNetworkingSockets SDR relay envelope wrapping an authenticated
+/// `floki_netcode` transport frame with lobby and Steam64 routing metadata.
+@derive(Eq)
+pub struct SteamRelayDatagram {
+    pub app_id: u64
+    pub lobby_id: u64
+    pub sender_steam_id: u64
+    pub receiver_steam_id: u64
+    pub virtual_port: i32
+    pub send_flags: u32
+    pub lane: u16
+    pub wire: Vec<u8>
+}
+
+/// Encode a `SteamRelayDatagram` into canonical wire bytes.
+priv fn steam_relay_datagram_encode(d: SteamRelayDatagram) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(STEAM_RELAY_HEADER_BYTES + d.wire.len())
+    out.push_u32_le(STEAM_RELAY_MAGIC)
+    out.push_u32_le(d.app_id.to_u32())
+    out.push_u64_le(d.lobby_id)
+    out.push_u64_le(d.sender_steam_id)
+    out.push_u64_le(d.receiver_steam_id)
+    out.push_u32_le(d.virtual_port.cast_unsigned())
+    out.push_u16_le(d.lane)
+    out.push_u16_le((d.send_flags & 0xFFFFu32).to_u16())
+    out.push_bytes(d.wire.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode a `SteamRelayDatagram`, rejecting truncated or wrong-magic packets.
+priv fn steam_relay_datagram_decode(bytes: [u8]) -> SteamRelayDatagram fails { floki_core.FlokiError } {
+    if bytes.len() < STEAM_RELAY_HEADER_BYTES || std.bytes.load_u32_le(bytes, 0) != STEAM_RELAY_MAGIC {
+        fail .Invalid { field: "net_transport.steam.datagram" }
+    }
+    SteamRelayDatagram {
+        app_id: std.bytes.load_u32_le(bytes, 4).to_u64(),
+        lobby_id: std.bytes.load_u64_le(bytes, 8),
+        sender_steam_id: std.bytes.load_u64_le(bytes, 16),
+        receiver_steam_id: std.bytes.load_u64_le(bytes, 24),
+        virtual_port: std.bytes.load_u32_le(bytes, 32).cast_signed(),
+        lane: std.bytes.load_u16_le(bytes, 36),
+        send_flags: std.bytes.load_u16_le(bytes, 38).to_u32(),
+        wire: bytes[STEAM_RELAY_HEADER_BYTES..].to_vec(),
+    }
+}
+
+/// SteamNetworkingSockets relay adapter connecting `floki_netcode` sessions to
+/// Valve SDR relay datagrams and `floki_steam.SteamFlatSession` lobbies.
+pub struct SteamRelayTransport {
+    priv config: SteamRelayConfig
+    priv mac_key: Option<[u8; 32]>
+    priv session_bound: bool = false
+    priv peer_steam_ids: Map<u64, u64> = Map.new()
+    priv trackers: Map<u64, floki_netcode.SequenceAckTracker> = Map.new()
+    priv outbound_relays: Vec<SteamRelayDatagram> = []
+    priv inbound_packets: Vec<NetTransportPacket> = []
+    priv stats: NetTransportStats = NetTransportStats {}
+}
+
+priv fn steam_relay_transport_new(
+    config: SteamRelayConfig,
+    mac_key: Option<[u8; 32]> = .None,
+) -> SteamRelayTransport fails { floki_core.FlokiError } {
+    steam_relay_config_validate(config)?
+    SteamRelayTransport { config: config.clone(), mac_key }
+}
+
+priv fn steam_relay_transport_is_session_bound(t: SteamRelayTransport) -> bool { t.session_bound }
+
+/// Bind this relay adapter to an initialized `floki_steam.SteamFlatSession` and
+/// optionally advertise `+connect_lobby <lobby_id>` via Steam Rich Presence.
+priv fn steam_relay_transport_bind_steam_session(
+    mut t: SteamRelayTransport,
+    session: floki_steam.SteamFlatSession,
+    advertise_lobby: bool = true,
+) -> () needs { floki_steam.SteamFlatCalls } fails { floki_core.FlokiError, floki_verify.SteamError } {
+    if !session.initialized || session.app_id != t.config.app_id {
+        fail floki_core.FlokiError.Invalid { field: "net_transport.steam.session" }
+    }
+    if advertise_lobby {
+        session.set_rich_presence("connect", "+connect_lobby ${t.config.lobby_id}")?
+        session.set_rich_presence("floki_relay_pop", t.config.relay_pop)?
+    }
+    t.session_bound = true
+}
+
+/// Associate a logical netcode `peer_id` with its remote Steam64 user identity.
+priv fn steam_relay_transport_register_peer(
+    mut t: SteamRelayTransport,
+    peer_id: u64,
+    steam_id: u64,
+) fails { floki_core.FlokiError } {
+    if steam_id == 0 { fail .Invalid { field: "net_transport.steam.peer_id" } }
+    t.peer_steam_ids.insert(peer_id, steam_id)
+    if !t.trackers.contains(peer_id) {
+        t.trackers.insert(peer_id, floki_netcode.SequenceAckTracker.new(0u16))
+    }
+}
+
+/// Queue an authenticated `floki_netcode` packet wrapped in a Steam SDR relay datagram.
+priv fn steam_relay_transport_queue_send(
+    mut t: SteamRelayTransport,
+    peer_id: u64,
+    channel: u8,
+    payload: [u8],
+    send_flags: u32 = STEAM_SEND_UNRELIABLE_NO_NAGLE,
+) -> u64 fails { floki_core.FlokiError } {
+    let .Some(remote_steam_id) = t.peer_steam_ids.lookup(peer_id) else {
+        fail .Invalid { field: "net_transport.steam.unknown_peer" }
+    }
+    let now_ms = transport_now_ms()
+    let tracker = t.trackers.lookup(peer_id) ?? floki_netcode.SequenceAckTracker.new(0u16)
+    let seq = tracker.next_send_seq(now_ms)?
+    let (has_ack, ack, ack_bits) = match tracker.current_ack_state() {
+        .Some((a, bits)) => (true, a, bits),
+        .None => (false, 0u16, 0u64),
+    }
+    t.trackers.insert(peer_id, move tracker)
+
+    let env = floki_netcode.NetPacketEnvelope {
+        protocol_id: t.config.protocol_id,
+        seq,
+        has_ack,
+        ack,
+        ack_bits,
+        channel,
+        payload: payload.to_vec(),
+    }
+    let wire = transport_frame_encode(
+        t.config.local_steam_id,
+        now_ms,
+        env,
+        t.mac_key,
+        t.config.max_mtu - STEAM_RELAY_HEADER_BYTES,
+    )?
+    let bytes_len = STEAM_RELAY_HEADER_BYTES + wire.len()
+    t.outbound_relays.push(SteamRelayDatagram {
+        app_id: t.config.app_id,
+        lobby_id: t.config.lobby_id,
+        sender_steam_id: t.config.local_steam_id,
+        receiver_steam_id: remote_steam_id,
+        virtual_port: t.config.virtual_port,
+        send_flags,
+        lane: channel.to_u16(),
+        wire: move wire,
+    })
+    t.stats.packets_sent += 1
+    t.stats.bytes_sent += bytes_len
+    bytes_len
+}
+
+priv fn steam_relay_transport_drain_outbound(mut t: SteamRelayTransport) -> Vec<SteamRelayDatagram> {
+    std.mem.take(mut t.outbound_relays)
+}
+
+/// Ingest one inbound Steam SDR relay datagram, validating App ID, Lobby ID,
+/// recipient Steam64 identity, virtual port, CRC32, and BLAKE3 MAC.
+priv fn steam_relay_transport_ingest_datagram(
+    mut t: SteamRelayTransport,
+    datagram: SteamRelayDatagram,
+) -> bool fails { floki_core.FlokiError } {
+    if datagram.app_id != t.config.app_id ||
+        datagram.lobby_id != t.config.lobby_id ||
+        datagram.receiver_steam_id != t.config.local_steam_id ||
+        datagram.virtual_port != t.config.virtual_port {
+        t.stats.malformed_dropped += 1
+        return false
+    }
+    let decoded = try transport_frame_decode(datagram.wire.view_of(), t.config.protocol_id, t.mac_key)
+    let frame = match decoded {
+        .Ok(f) => f,
+        .Err(reason) => {
+            t.stats.malformed_dropped += 1
+            match reason {
+                .Malformed => {},
+                .CrcMismatch => t.stats.crc_failed += 1,
+                .MacOrProtocolFailed => t.stats.mac_failed += 1,
+            }
+            return false
+        },
+    }
+    if frame.sender_peer_id != datagram.sender_steam_id {
+        t.stats.malformed_dropped += 1
+        return false
+    }
+    let now_ms = transport_now_ms()
+    let tracker = t.trackers.lookup(datagram.sender_steam_id) ?? floki_netcode.SequenceAckTracker.new(0u16)
+    let outcome = tracker.on_receive_packet(
+        frame.envelope.seq,
+        frame.envelope.ack,
+        frame.envelope.ack_bits,
+        frame.sent_ms,
+        now_ms,
+        frame.envelope.has_ack,
+    )?
+    t.stats.rtt_ms = tracker.rtt_ms()
+    t.stats.jitter_ms = tracker.jitter_ms()
+    t.stats.loss_ratio = tracker.packet_loss_ratio()
+    t.stats.estimated_lost = tracker.total_lost()
+    t.trackers.insert(datagram.sender_steam_id, move tracker)
+
+    match outcome {
+        .Accepted => {
+            t.stats.packets_received += 1
+            t.stats.bytes_received += STEAM_RELAY_HEADER_BYTES + datagram.wire.len()
+            t.inbound_packets.push(NetTransportPacket {
+                peer_id: datagram.sender_steam_id,
+                channel: frame.envelope.channel,
+                seq: frame.envelope.seq,
+                ack: frame.envelope.ack,
+                ack_bits: frame.envelope.ack_bits,
+                payload: move frame.envelope.payload,
+                source_addr: "steam-sdr://${t.config.relay_pop}/lobby/${t.config.lobby_id}/${datagram.sender_steam_id}",
+            })
+            true
+        },
+        .Duplicate => {
+            t.stats.duplicate_dropped += 1
+            false
+        },
+        .Stale => {
+            t.stats.stale_dropped += 1
+            false
+        },
+    }
+}
+
+priv fn steam_relay_transport_drain_inbound(
+    mut t: SteamRelayTransport,
+    max_packets: u64,
+) -> Vec<NetTransportPacket> {
+    let take_n = std.num.min(max_packets, t.inbound_packets.len())
+    let out = Vec.with_capacity<NetTransportPacket>(take_n)
+    let rest = Vec.with_capacity<NetTransportPacket>(t.inbound_packets.len() - take_n)
+    for i in 0u64..t.inbound_packets.len() {
+        if i < take_n {
+            out.push(t.inbound_packets[i].clone())
+        } else {
+            rest.push(t.inbound_packets[i].clone())
+        }
+    }
+    t.inbound_packets = move rest
+    move out
+}
+
+impl NetTransportAdapter for SteamRelayTransport {
+    fn transport_kind(t: SteamRelayTransport) -> floki_netcode.TransportKind {
+        let _ = t.session_bound
+        .SteamGameNetworkingSockets
+    }
+    fn max_mtu(t: SteamRelayTransport) -> u64 { t.config.max_mtu }
+    fn stats(t: SteamRelayTransport) -> NetTransportStats { t.stats.clone() }
+}
+
+impl NetTransportQueue for SteamRelayTransport {
+    fn send_packet(mut t: SteamRelayTransport, peer_id: u64, channel: u8, payload: [u8])
+        -> u64 fails { floki_core.FlokiError } {
+        steam_relay_transport_queue_send(mut t, peer_id, channel, payload)?
+    }
+    fn poll_packets(mut t: SteamRelayTransport, max_packets: u64) -> Vec<NetTransportPacket> {
+        steam_relay_transport_drain_inbound(mut t, max_packets)
+    }
+}
