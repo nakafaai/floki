@@ -1,0 +1,332 @@
+/// Metal 3 compute translation unit for `floki_continuum`.
+namespace floki_continuum
+
+/// Complete Metal 3 compute translation unit containing all four continuum
+/// compute kernels (`floki_continuum_p2g`, `floki_continuum_grid_step`,
+/// `floki_continuum_g2p`, and `floki_pyro_advect`).
+pub const MSL_CONTINUUM_SRC: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct ContinuumParticle {
+    float px;
+    float py;
+    float pz;
+    float mass;
+    float vx;
+    float vy;
+    float vz;
+    float volume0;
+    float jp;
+    float stress_trace;
+    float plastic_strain;
+    float temperature;
+    uint material_kind;
+    uint flags;
+    uint particle_id;
+    uint cell_hash;
+};
+
+struct SparseBrickHeader {
+    int bx;
+    int by;
+    int bz;
+    uint active_voxels;
+    uint data_offset;
+    uint hash_slot;
+    uint flags;
+    uint generation;
+};
+
+struct PyroVoxelCell {
+    float vx;
+    float vy;
+    float vz;
+    float density;
+    float temperature;
+    float fuel;
+    float pressure;
+    float divergence;
+};
+
+struct ContinuumDispatchParams {
+    uint particle_count;
+    uint brick_count;
+    uint voxel_count;
+    uint substeps;
+    float dt;
+    float dx;
+    float inv_dx;
+    float flip_ratio;
+    float grav_x;
+    float grav_y;
+    float grav_z;
+    uint flags;
+};
+
+static inline uint msl_hash_brick(int bx, int by, int bz, uint count) {
+    uint h = (uint)bx * 73856093u ^ (uint)by * 19349663u ^ (uint)bz * 83492791u;
+    return (count > 0u) ? (h % count) : 0u;
+}
+
+static inline int msl_floor_div8(int v) {
+    return (v >= 0) ? (int)((uint)v >> 3u) : -(int)(((uint)(-v - 1) >> 3u) + 1u);
+}
+
+kernel void floki_continuum_p2g(
+    device const ContinuumParticle *in_particles [[buffer(0)]],
+    device const SparseBrickHeader *in_bricks [[buffer(1)]],
+    device atomic_int *rw_grid_fixed [[buffer(2)]],
+    constant ContinuumDispatchParams &params [[buffer(3)]],
+    uint pid [[thread_position_in_grid]]
+) {
+    if (pid >= params.particle_count || params.brick_count == 0u || params.voxel_count == 0u) return;
+    ContinuumParticle p = in_particles[pid];
+    if ((p.flags & 1u) == 0u) return;
+
+    float3 xp = float3(p.px, p.py, p.pz) * params.inv_dx;
+    int3 base_node = int3(floor(xp - float3(0.5f)));
+    float3 fx = xp - float3(base_node);
+
+    float3 w0 = 0.5f * (float3(1.5f) - fx) * (float3(1.5f) - fx);
+    float3 w1 = float3(0.75f) - (fx - float3(1.0f)) * (fx - float3(1.0f));
+    float3 w2 = 0.5f * (fx - float3(0.5f)) * (fx - float3(0.5f));
+    float wx[3] = { w0.x, w1.x, w2.x };
+    float wy[3] = { w0.y, w1.y, w2.y };
+    float wz[3] = { w0.z, w1.z, w2.z };
+
+    float3 vel = float3(p.vx, p.vy, p.vz);
+    float stress_diag = -p.volume0 * 4.0f * params.inv_dx * params.inv_dx * params.dt * p.stress_trace;
+    float fixed_scale = 65536.0f;
+
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            for (int k = 0; k < 3; ++k) {
+                float weight = wx[i] * wy[j] * wz[k];
+                int3 node = base_node + int3(i, j, k);
+                int bx = msl_floor_div8(node.x);
+                int by = msl_floor_div8(node.y);
+                int bz = msl_floor_div8(node.z);
+                uint slot = msl_hash_brick(bx, by, bz, params.brick_count);
+                SparseBrickHeader bh = in_bricks[slot];
+                if (bh.bx != bx || bh.by != by || bh.bz != bz) continue;
+
+                uint lx = (uint)(node.x - bx * 8);
+                uint ly = (uint)(node.y - by * 8);
+                uint lz = (uint)(node.z - bz * 8);
+                uint vidx = bh.data_offset + lx + 8u * (ly + 8u * lz);
+                if (vidx >= params.voxel_count) continue;
+
+                float3 dpos = (float3(i, j, k) - fx) * params.dx;
+                float3 mom = p.mass * vel + stress_diag * dpos;
+                uint base4 = vidx * 4u;
+                atomic_fetch_add_explicit(&rw_grid_fixed[base4 + 0u], (int)rint(weight * p.mass * fixed_scale), memory_order_relaxed);
+                atomic_fetch_add_explicit(&rw_grid_fixed[base4 + 1u], (int)rint(weight * mom.x * fixed_scale), memory_order_relaxed);
+                atomic_fetch_add_explicit(&rw_grid_fixed[base4 + 2u], (int)rint(weight * mom.y * fixed_scale), memory_order_relaxed);
+                atomic_fetch_add_explicit(&rw_grid_fixed[base4 + 3u], (int)rint(weight * mom.z * fixed_scale), memory_order_relaxed);
+            }
+        }
+    }
+}
+
+kernel void floki_continuum_grid_step(
+    device const int *in_grid_fixed [[buffer(0)]],
+    device PyroVoxelCell *rw_grid_cells [[buffer(1)]],
+    constant ContinuumDispatchParams &params [[buffer(2)]],
+    uint vidx [[thread_position_in_grid]]
+) {
+    if (vidx >= params.voxel_count) return;
+    uint base4 = vidx * 4u;
+    float inv_scale = 1.0f / 65536.0f;
+    float mass = (float)in_grid_fixed[base4 + 0u] * inv_scale;
+    PyroVoxelCell cell = rw_grid_cells[vidx];
+    if (mass > 1.0e-7f) {
+        float inv_m = 1.0f / mass;
+        float vx = ((float)in_grid_fixed[base4 + 1u] * inv_scale) * inv_m + params.grav_x * params.dt;
+        float vy = ((float)in_grid_fixed[base4 + 2u] * inv_scale) * inv_m + params.grav_y * params.dt;
+        float vz = ((float)in_grid_fixed[base4 + 3u] * inv_scale) * inv_m + params.grav_z * params.dt;
+        float damp = 1.0f / (1.0f + 0.01f * params.flip_ratio * params.dt);
+        cell.vx = vx * damp;
+        cell.vy = vy * damp;
+        cell.vz = vz * damp;
+        cell.density = mass * (params.inv_dx * params.inv_dx * params.inv_dx);
+    } else {
+        cell.vx = 0.0f;
+        cell.vy = 0.0f;
+        cell.vz = 0.0f;
+        cell.density = 0.0f;
+    }
+    rw_grid_cells[vidx] = cell;
+}
+
+kernel void floki_continuum_g2p(
+    device const SparseBrickHeader *in_bricks [[buffer(0)]],
+    device const PyroVoxelCell *in_grid_cells [[buffer(1)]],
+    device ContinuumParticle *rw_particles [[buffer(2)]],
+    constant ContinuumDispatchParams &params [[buffer(3)]],
+    uint pid [[thread_position_in_grid]]
+) {
+    if (pid >= params.particle_count || params.brick_count == 0u || params.voxel_count == 0u) return;
+    ContinuumParticle p = rw_particles[pid];
+    if ((p.flags & 1u) == 0u) return;
+
+    float3 xp = float3(p.px, p.py, p.pz) * params.inv_dx;
+    int3 base_node = int3(floor(xp - float3(0.5f)));
+    float3 fx = xp - float3(base_node);
+
+    float3 w0 = 0.5f * (float3(1.5f) - fx) * (float3(1.5f) - fx);
+    float3 w1 = float3(0.75f) - (fx - float3(1.0f)) * (fx - float3(1.0f));
+    float3 w2 = 0.5f * (fx - float3(0.5f)) * (fx - float3(0.5f));
+    float wx[3] = { w0.x, w1.x, w2.x };
+    float wy[3] = { w0.y, w1.y, w2.y };
+    float wz[3] = { w0.z, w1.z, w2.z };
+
+    float3 new_v = float3(0.0f);
+    float div_c = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            for (int k = 0; k < 3; ++k) {
+                float weight = wx[i] * wy[j] * wz[k];
+                int3 node = base_node + int3(i, j, k);
+                int bx = msl_floor_div8(node.x);
+                int by = msl_floor_div8(node.y);
+                int bz = msl_floor_div8(node.z);
+                uint slot = msl_hash_brick(bx, by, bz, params.brick_count);
+                SparseBrickHeader bh = in_bricks[slot];
+                if (bh.bx != bx || bh.by != by || bh.bz != bz) continue;
+
+                uint lx = (uint)(node.x - bx * 8);
+                uint ly = (uint)(node.y - by * 8);
+                uint lz = (uint)(node.z - bz * 8);
+                uint vidx = bh.data_offset + lx + 8u * (ly + 8u * lz);
+                if (vidx >= params.voxel_count) continue;
+
+                PyroVoxelCell cell = in_grid_cells[vidx];
+                float3 gv = float3(cell.vx, cell.vy, cell.vz);
+                float3 dpos = (float3(i, j, k) - fx) * params.dx;
+                new_v += weight * gv;
+                div_c += weight * 4.0f * params.inv_dx * params.inv_dx * dot(gv, dpos);
+            }
+        }
+    }
+
+    float3 old_v = float3(p.vx, p.vy, p.vz);
+    float3 blended = mix(new_v, old_v + (new_v - old_v), params.flip_ratio);
+    p.vx = blended.x;
+    p.vy = blended.y;
+    p.vz = blended.z;
+    p.px += params.dt * blended.x;
+    p.py += params.dt * blended.y;
+    p.pz += params.dt * blended.z;
+    p.jp = clamp(p.jp * (1.0f + params.dt * div_c), 0.1f, 4.0f);
+    rw_particles[pid] = p;
+}
+
+static inline PyroVoxelCell msl_fetch_voxel(
+    int3 coord,
+    device const SparseBrickHeader *in_bricks,
+    device const PyroVoxelCell *in_cells,
+    constant ContinuumDispatchParams &params
+) {
+    PyroVoxelCell empty;
+    empty.vx = 0.0f;
+    empty.vy = 0.0f;
+    empty.vz = 0.0f;
+    empty.density = 0.0f;
+    empty.temperature = 300.0f;
+    empty.fuel = 0.0f;
+    empty.pressure = 0.0f;
+    empty.divergence = 0.0f;
+
+    if (params.brick_count == 0u || params.voxel_count == 0u) return empty;
+    int bx = msl_floor_div8(coord.x);
+    int by = msl_floor_div8(coord.y);
+    int bz = msl_floor_div8(coord.z);
+    uint slot = msl_hash_brick(bx, by, bz, params.brick_count);
+    SparseBrickHeader bh = in_bricks[slot];
+    if (bh.bx != bx || bh.by != by || bh.bz != bz) return empty;
+
+    uint lx = (uint)(coord.x - bx * 8);
+    uint ly = (uint)(coord.y - by * 8);
+    uint lz = (uint)(coord.z - bz * 8);
+    uint idx = bh.data_offset + lx + 8u * (ly + 8u * lz);
+    if (idx >= params.voxel_count) return empty;
+    return in_cells[idx];
+}
+
+kernel void floki_pyro_advect(
+    device const SparseBrickHeader *in_bricks [[buffer(0)]],
+    device const PyroVoxelCell *in_cells [[buffer(1)]],
+    device PyroVoxelCell *out_cells [[buffer(2)]],
+    constant ContinuumDispatchParams &params [[buffer(3)]],
+    uint vidx [[thread_position_in_grid]]
+) {
+    if (vidx >= params.voxel_count || params.brick_count == 0u) return;
+    uint brick_idx = vidx / 512u;
+    if (brick_idx >= params.brick_count) return;
+    uint local_idx = vidx - brick_idx * 512u;
+    uint lx = local_idx & 7u;
+    uint ly = (local_idx >> 3u) & 7u;
+    uint lz = (local_idx >> 6u) & 7u;
+
+    SparseBrickHeader bh = in_bricks[brick_idx];
+    int3 coord = int3(bh.bx * 8 + (int)lx, bh.by * 8 + (int)ly, bh.bz * 8 + (int)lz);
+    PyroVoxelCell cur = in_cells[vidx];
+
+    float3 back = float3(coord) - float3(cur.vx, cur.vy, cur.vz) * (params.dt * params.inv_dx);
+    int3 c0 = int3(floor(back));
+    float3 f = back - float3(c0);
+
+    PyroVoxelCell c000 = msl_fetch_voxel(c0 + int3(0, 0, 0), in_bricks, in_cells, params);
+    PyroVoxelCell c100 = msl_fetch_voxel(c0 + int3(1, 0, 0), in_bricks, in_cells, params);
+    PyroVoxelCell c010 = msl_fetch_voxel(c0 + int3(0, 1, 0), in_bricks, in_cells, params);
+    PyroVoxelCell c110 = msl_fetch_voxel(c0 + int3(1, 1, 0), in_bricks, in_cells, params);
+    PyroVoxelCell c001 = msl_fetch_voxel(c0 + int3(0, 0, 1), in_bricks, in_cells, params);
+    PyroVoxelCell c101 = msl_fetch_voxel(c0 + int3(1, 0, 1), in_bricks, in_cells, params);
+    PyroVoxelCell c011 = msl_fetch_voxel(c0 + int3(0, 1, 1), in_bricks, in_cells, params);
+    PyroVoxelCell c111 = msl_fetch_voxel(c0 + int3(1, 1, 1), in_bricks, in_cells, params);
+
+    float3 v00 = mix(float3(c000.vx, c000.vy, c000.vz), float3(c100.vx, c100.vy, c100.vz), f.x);
+    float3 v10 = mix(float3(c010.vx, c010.vy, c010.vz), float3(c110.vx, c110.vy, c110.vz), f.x);
+    float3 v01 = mix(float3(c001.vx, c001.vy, c001.vz), float3(c101.vx, c101.vy, c101.vz), f.x);
+    float3 v11 = mix(float3(c011.vx, c011.vy, c011.vz), float3(c111.vx, c111.vy, c111.vz), f.x);
+    float3 vel = mix(mix(v00, v10, f.y), mix(v01, v11, f.y), f.z);
+
+    float d00 = mix(c000.density, c100.density, f.x);
+    float d10 = mix(c010.density, c110.density, f.x);
+    float d01 = mix(c001.density, c101.density, f.x);
+    float d11 = mix(c011.density, c111.density, f.x);
+    float density = max(mix(mix(d00, d10, f.y), mix(d01, d11, f.y), f.z), 0.0f);
+
+    float t00 = mix(c000.temperature, c100.temperature, f.x);
+    float t10 = mix(c010.temperature, c110.temperature, f.x);
+    float t01 = mix(c001.temperature, c101.temperature, f.x);
+    float t11 = mix(c011.temperature, c111.temperature, f.x);
+    float temp = max(mix(mix(t00, t10, f.y), mix(t01, t11, f.y), f.z), 300.0f);
+
+    float f00 = mix(c000.fuel, c100.fuel, f.x);
+    float f10 = mix(c010.fuel, c110.fuel, f.x);
+    float f01 = mix(c001.fuel, c101.fuel, f.x);
+    float f11 = mix(c011.fuel, c111.fuel, f.x);
+    float fuel = max(mix(mix(f00, f10, f.y), mix(f01, f11, f.y), f.z), 0.0f);
+
+    float burn = (temp >= 450.0f && fuel > 0.0f) ? min(fuel, fuel * 4.0f * params.dt) : 0.0f;
+    fuel -= burn;
+    temp += 1200.0f * burn;
+    density += 0.35f * burn;
+    vel.y += (0.015f * (temp - 300.0f) - 0.1f * density) * params.dt;
+    temp = 300.0f + (temp - 300.0f) * exp(-0.4f * params.dt);
+    density *= exp(-0.08f * params.dt);
+
+    PyroVoxelCell dst;
+    dst.vx = vel.x;
+    dst.vy = vel.y;
+    dst.vz = vel.z;
+    dst.density = density;
+    dst.temperature = temp;
+    dst.fuel = fuel;
+    dst.pressure = cur.pressure;
+    dst.divergence = cur.divergence;
+    out_cells[vidx] = dst;
+}
+"""

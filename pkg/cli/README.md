@@ -1197,7 +1197,7 @@ The [delivery path](showcase_delivery.blood) checks the [ordered frame list](sho
 
 ## Follow a dam break and rising plume
 
-[E01 and E02](torture_continuum.blood) advance for 1,200 ticks at 240 Hz. E01 releases a 384 kg column under gravity and records the first crossing of 1.2 m. E02 heats the lower boundary of a gas volume and tracks the first hot soot at 0.4 m. The [transport checks](torture_continuum_metrics.blood) account for particle mass and grid transfers separately from fuel, smoke and venting. Keep the [resident state](../continuum/effect_kernels.blood) at each step for exact comparisons.
+[E01 and E02](torture_continuum.blood) advance for 1,200 ticks at 240 Hz. E01 releases a 384 kg column under gravity and records the first crossing of 1.2 m. E02 heats the lower boundary of a gas volume and tracks the first hot soot at 0.4 m. The [transport checks](torture_continuum_metrics.blood) account for particle mass and grid transfers separately from fuel, smoke and venting. Keep the [resident state](../continuum/effects/kernels.blood) at each step for exact comparisons.
 
 ## Inspect an Apple device
 
@@ -1246,6 +1246,8 @@ Structured JSON error responses include an additive, deterministic `"fix"` strin
 [S01 through S59](torture_soft.blood) run for 1,200 ticks at 240 Hz. Moving tools, bending forces, torque, paired contact and thin strata load tetrahedral meshes of up to 41,000 nodes. The [measurements](torture_soft_metrics.blood) include signed volume in m³, minimum deformation determinant, elastic plus kinetic energy in joules, peak displacement so far and current maximum distance from rest in millimetres. Each [state record](torture_soft_record.blood) stores one 32-byte little-endian row per node. Seven binary32 values give XYZ displacement in metres, normal impulse in N·s and XYZ velocity in metres per second. A `u32` tick closes the row.
 
 Run `blood --frozen --read-only-store test --release --engine native pkg/cli/torture_soft_loads_tests.blood` after the frozen check to repeat the [full CPU sweep](torture_soft_loads_tests.blood). The tests check the state size at every tick and require one measured event per case. At tick 1,200 the farthest node must have recovered more than half of the largest displacement reached during the run.
+
+Both [torture_soft_mesh.blood](torture_soft_mesh.blood) and [torture_soft_metrics.blood](torture_soft_metrics.blood) share `floki_math.Mat3` with `pkg/deformable` and `pkg/continuum`, and retiring the four legacy ceilings for `pkg/continuum` (`mpm_apic`, `pyro`, `shaders`) and `pkg/physics` (60 root files) decomposed those solvers into acyclic domain subfolders under the regular limits.
 
 ## Inspect an offline asset pack
 
