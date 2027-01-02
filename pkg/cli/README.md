@@ -827,6 +827,8 @@ For a [live production still on Windows](../companion/README.md#review-a-product
 
 The optional TLS profile requires `--tls-chain PEM --tls-key PEM --grant-file NEW_FILE`. Choose a `--grant-role` of `viewer`, `reviewer` or `playtester` and a `--grant-profile` of `ed25519` or `hs256`. The [host adapter](session_cli.blood) opens separately requested `--control-port` and `--media-port` listeners for WebSocket and HTTP/2. All ports are loopback-only. Keep Blood's pre-alpha, unaudited cryptography private and experimental.
 
+The [Live Companion](../companion/README.md#module-layout) package organizes its HTTP framing (`http/framing.blood`), control lease (`control/lease.blood`), session state (`state.blood`), WebSocket control stream (`websocket.blood`), and loopback listener (`server/loopback.blood`) in acyclic domain folders, retiring the `pkg/companion/server.blood` ceiling from [limits.blood](standards/limits.blood).
+
 Use the package-private [two-camera sharding helpers](../../docs/shards.md) inside `floki_cli` to assign frozen frame ranges, recover interrupted leases and reconcile cached observations before ordered assembly.
 
 ## Stop the ferry winch

@@ -1,0 +1,306 @@
+namespace floki_companion
+
+priv const CONN_POLL_TOKEN: u64 = 1
+
+/// Route one parsed loopback HTTP request for the static dashboard and
+/// readiness probe only. Versioned session, event, media and control routes
+/// belong to the native `CompanionExchange` reactor.
+pub fn route_request(
+    mut state: CompanionState, mut host: PreviewHost, _ledger_path: str, bound_port: u16, req: HttpRequest,
+) -> HttpResponse {
+    // Enforce RFC 9112 section 3.2 Host authority on HTTP/1.1; explicit HTTP/1.0
+    // exception permits empty Host while still rejecting any non-loopback Host.
+    if req.http_version == "HTTP/1.1" {
+        if req.host.is_empty() {
+            return json_response(400, "Bad Request",
+                "{\"ok\":false,\"error\":\"missing HTTP/1.1 Host header\",\"fix\":\"Include exactly one loopback Host header such as 127.0.0.1.\"}")
+        }
+        if !validate_host_header(req.host, bound_port) {
+            return json_response(403, "Forbidden",
+                "{\"ok\":false,\"error\":\"non-loopback Host header rejected\",\"fix\":\"Connect strictly through 127.0.0.1, localhost, or [::1].\"}")
+        }
+    } else if !req.host.is_empty() && !validate_host_header(req.host, bound_port) {
+        return json_response(403, "Forbidden",
+            "{\"ok\":false,\"error\":\"non-loopback Host header rejected\",\"fix\":\"Connect strictly through 127.0.0.1, localhost, or [::1].\"}")
+    }
+
+    match req.path {
+        "/" => {
+            if req.method != "GET" {
+                return json_response(405, "Method Not Allowed",
+                    "{\"ok\":false,\"error\":\"method not allowed\",\"fix\":\"Use GET / to load the Live Inspector Dashboard.\"}")
+            }
+            HttpResponse {
+                status: 200,
+                reason: "OK",
+                content_type: "text/html; charset=utf-8",
+                body: render_dashboard(state, host),
+                cache_control: "no-store",
+            }
+        },
+        "/health" => {
+            if req.method != "GET" {
+                return json_response(405, "Method Not Allowed",
+                    "{\"ok\":false,\"error\":\"method not allowed\",\"fix\":\"Use GET /health to inspect companion status.\"}")
+            }
+            let status = state.health(host.config.mode, bound_port)
+            json_response(200, "OK", std.json.encode(status))
+        },
+        _ => json_response(404, "Not Found",
+            "{\"ok\":false,\"error\":\"route not found\",\"fix\":\"Use GET / for the dashboard or GET /health for readiness; use the native /v1/s/ reactor for session data.\"}"),
+    }
+}
+
+/// Bind a TCP listener strictly on 127.0.0.1 (rejects non-loopback fail-closed).
+/// Pass port 0 to let the OS assign an ephemeral loopback port.
+pub fn bind_loopback(bind_host: str, port: u16)
+    -> (std.os.Fd, u16) needs { std.sys.Net } fails { floki_core.FlokiError, std.sys.IoError } {
+    validate_bind_host(bind_host)?
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let actual_port = std.sys.Net.local_port(listener)?
+    (move listener, actual_port)
+}
+
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { CompanionClock } {
+    let now = CompanionClock.now_ns()
+    let span = if timeout_ms > std.u64.MAX / NS_PER_MS {
+        std.u64.MAX
+    } else {
+        timeout_ms * NS_PER_MS
+    }
+    if std.u64.MAX - now < span { std.u64.MAX } else { now + span }
+}
+
+priv fn poll_wait_ready(
+    conn: std.os.Fd, flag: std.sys.InterestFlag, deadline_ns: u64,
+) -> bool needs { std.sys.Poll, CompanionClock } fails { std.sys.IoError } {
+    let now = CompanionClock.now_ns()
+    if now >= deadline_ns { return false }
+    let poller = std.sys.Poll.open()?
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let token = std.sys.Token { raw: CONN_POLL_TOKEN }
+    std.sys.Poll.register_fd(mut poller, conn.borrow(), token, std.sys.Interest.of(flag))?
+    let events = Vec.with_capacity<std.sys.PollEvent>(4)
+    loop {
+        let cur = CompanionClock.now_ns()
+        if cur >= deadline_ns { return false }
+        let rem = deadline_ns - cur
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(rem))?
+        if ready > 0 { return true }
+        if !poller.was_interrupted() {
+            if CompanionClock.now_ns() >= deadline_ns { return false }
+            // Mocked Poll layers can return 0 without advancing wall time:
+            // re-check clock after yielding once; if still no progress, treat as timed out.
+            return false
+        }
+    }
+}
+
+@derive(Eq)
+priv enum HttpReadOutcome {
+    Ready { req: HttpRequest },
+    Fault { fault: HttpFrameFault },
+    TimedOut,
+    Disconnected,
+}
+
+priv fn read_http_request_deadline(conn: std.os.Fd, read_timeout_ms: u64)
+    -> HttpReadOutcome needs { std.sys.Net, std.sys.Poll, CompanionClock } {
+    match try std.sys.Net.set_nonblocking(conn, true) {
+        .Ok(()) => {},
+        .Err(_) => return .Disconnected,
+    }
+    let deadline_ns = deadline_from_ms(read_timeout_ms)
+    let reader = HttpFrameReader.new()
+    loop {
+        let cap = reader.next_read_cap()
+        if cap == 0 {
+            return .Fault { fault: .HeadersTooLarge }
+        }
+        if CompanionClock.now_ns() >= deadline_ns {
+            return .TimedOut
+        }
+        match try std.sys.Net.recv_upto(conn, mut reader.buf, cap) {
+            .Ok(0) => {
+                if reader.buffered_len() == 0 {
+                    return .Disconnected
+                }
+                match try reader.finish_eof() {
+                    .Ok(req) => return .Ready { req },
+                    .Err(fault) => return .Fault { fault },
+                }
+            },
+            .Ok(_) => {
+                match try reader_advance(mut reader) {
+                    .Ok(.Some(req)) => return .Ready { req },
+                    .Ok(.None) => {},
+                    .Err(fault) => return .Fault { fault },
+                }
+            },
+            .Err(err) => {
+                if err.kind == .WouldBlock {
+                    match try poll_wait_ready(conn, .Readable, deadline_ns) {
+                        .Ok(true) => {},
+                        .Ok(false) => return .TimedOut,
+                        .Err(_) => return .Disconnected,
+                    }
+                } else if err.kind == .TimedOut {
+                    return .TimedOut
+                } else {
+                    return .Disconnected
+                }
+            },
+        }
+    }
+}
+
+priv fn send_all_deadline(conn: std.os.Fd, wire: Vec<u8>, write_timeout_ms: u64)
+    -> bool needs { std.sys.Net, std.sys.Poll, CompanionClock } {
+    if wire.is_empty() { return true }
+    let tx = std.bytes.Bytes.with_capacity(wire.len())
+    tx.push_bytes(wire.view_of())
+    let deadline_ns = deadline_from_ms(write_timeout_ms)
+    let sent: u64 = 0
+    while sent < tx.len() {
+        if CompanionClock.now_ns() >= deadline_ns { return false }
+        match try std.sys.Net.send_from(conn, tx, sent) {
+            .Ok(0) => return false,
+            .Ok(n) => sent += n,
+            .Err(err) => {
+                if err.kind == .WouldBlock {
+                    match try poll_wait_ready(conn, .Writable, deadline_ns) {
+                        .Ok(true) => {},
+                        .Ok(false) | .Err(_) => return false,
+                    }
+                } else {
+                    return false
+                }
+            },
+        }
+    }
+    true
+}
+
+/// Process one already-accepted client connection with bounded read/write
+/// deadlines, isolating connection-local I/O errors so they never crash the
+/// listener loop.
+pub fn serve_connection_with_io(
+    conn: std.os.Fd, bound_port: u16, mut state: CompanionState, mut host: PreviewHost,
+    ledger_path: str, read_timeout_ms: u64, write_timeout_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, CompanionClock } {
+    match read_http_request_deadline(conn, read_timeout_ms) {
+        .Disconnected => false,
+        .TimedOut => {
+            let resp = json_response(408, "Request Timeout",
+                "{\"ok\":false,\"error\":\"request timed out\",\"fix\":\"Send complete HTTP headers and body within the companion read timeout.\"}")
+            let _ = send_all_deadline(conn, encode_http_response(resp), write_timeout_ms)
+            false
+        },
+        .Fault { fault } => {
+            let resp = fault_to_http_response(fault)
+            let _ = send_all_deadline(conn, encode_http_response(resp), write_timeout_ms)
+            true
+        },
+        .Ready { req } => {
+            let resp = route_request(mut state, mut host, ledger_path, bound_port, req)
+            send_all_deadline(conn, encode_http_response(resp), write_timeout_ms)
+        },
+    }
+}
+
+/// Accept and process one connection using caller-provided `Net`, `Poll`, and
+/// `CompanionClock` layers (enabling deterministic simulated-time tests).
+pub fn serve_once_with_io(
+    listener: std.os.Fd, bound_port: u16, mut state: CompanionState, mut host: PreviewHost,
+    ledger_path: str, read_timeout_ms: u64, write_timeout_ms: u64,
+) -> () needs { std.sys.Net, std.sys.Poll, CompanionClock } fails { std.sys.IoError, floki_core.FlokiError } {
+    if bound_port == 0 { fail .Invalid { field: "companion.port" } }
+    let conn = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let _ = serve_connection_with_io(
+        conn, bound_port, mut state, mut host, ledger_path, read_timeout_ms, write_timeout_ms,
+    )
+}
+
+/// Accept and process exactly one HTTP/1.1 connection on an already bound loopback listener.
+/// Connection-local I/O faults (client disconnects, short reads, timeouts) are handled
+/// per connection and never terminate the caller's accept loop.
+pub fn serve_once(
+    listener: std.os.Fd, bound_port: u16, mut state: CompanionState, mut host: PreviewHost, ledger_path: str,
+) -> () needs { std.sys.Net } fails { std.sys.IoError, floki_core.FlokiError } {
+    provide { std.sys.Poll.Live, CompanionClock.Live } {
+        serve_once_with_io(
+            listener, bound_port, mut state, mut host, ledger_path,
+            DEFAULT_READ_TIMEOUT_MS, DEFAULT_WRITE_TIMEOUT_MS,
+        )?
+    }
+}
+
+/// Emit one deterministic JSON readiness line on stdout and serve requests on
+/// an already-bound loopback listener until max_requests (if nonzero) is reached.
+/// Fails closed before opening or loading a ledger if `config.read_only != state.read_only`.
+pub fn serve_listener(
+    listener: std.os.Fd, bound_port: u16, config: CompanionServerConfig,
+    mut state: CompanionState, mut host: PreviewHost,
+) -> CompanionServerReceipt needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, floki_core.FlokiError } {
+    validate_server_config(config, state)?
+    if !config.ledger_path.is_empty() {
+        let _ = state.load_pin_ledger(config.ledger_path)?
+    }
+    let _ = host.start()
+    let url = "http://${config.bind_host}:$bound_port"
+    let ready = "{\"ok\":true,\"event\":\"companion.ready\",\"url\":${std.json.encode(url)},\"port\":$bound_port,\"mode\":${std.json.encode(preview_mode_label(host.config.mode))},\"session\":${std.json.encode(state.session)},\"revision\":${state.revision},\"read_only\":${state.read_only}}\n"
+    std.sys.Stdio.write_out(ready)?
+    let handled: u64 = 0
+    provide { std.sys.Poll.Live, CompanionClock.Live } {
+        loop {
+            if config.max_requests > 0 && handled >= config.max_requests { break }
+            match try std.sys.Net.accept(listener) {
+                .Ok(conn) => {
+                    defer std.sys.Net.close_quiet(move conn)
+                    let _ = serve_connection_with_io(
+                        conn, bound_port, mut state, mut host, config.ledger_path,
+                        config.read_timeout_ms, config.write_timeout_ms,
+                    )
+                    handled += 1
+                },
+                .Err(err) => {
+                    // Survive transient peer resets during accept; fail only on fatal listener errors.
+                    if err.kind == .WouldBlock || err.kind == .TimedOut || err.kind == .BrokenPipe {
+                        continue
+                    }
+                    let _ = host.stop()
+                    fail err
+                },
+            }
+        }
+    }
+    let _ = host.stop()
+    CompanionServerReceipt {
+        ok: true,
+        bind_host: config.bind_host.clone(),
+        port: bound_port,
+        url,
+        mode: preview_mode_label(host.config.mode),
+        session: state.session.clone(),
+        handled_requests: handled,
+        pins_recorded: state.pins.len(),
+        read_only: state.read_only,
+    }
+}
+
+/// Bind 127.0.0.1, emit one deterministic JSON readiness line on stdout,
+/// serve companion HTTP/1.1 + SSE + JSON-RPC requests, and shut down cleanly.
+/// Fails closed before binding if `config.read_only != state.read_only`.
+pub fn serve_loopback(
+    config: CompanionServerConfig, mut state: CompanionState, mut host: PreviewHost,
+) -> CompanionServerReceipt needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, floki_core.FlokiError } {
+    validate_server_config(config, state)?
+    let (listener, bound_port) = bind_loopback(config.bind_host, config.port)?
+    defer std.sys.Net.close_quiet(move listener)
+    serve_listener(listener, bound_port, config, mut state, mut host)?
+}
