@@ -1,0 +1,173 @@
+namespace floki_gpu.sampling
+
+pub const WIDTH: u64 = 128
+pub const HEIGHT: u64 = 128
+pub const DEPTH: u64 = 64
+
+@derive(Copy, Eq)
+pub enum Format { R8Unorm, R16Unorm, Rg8Unorm }
+
+@derive(Copy, Eq)
+pub enum Layout { Packed, D3D12, Metal { alignment: u64 } }
+
+@derive(Copy, Eq)
+pub enum Language { Hlsl, Metal }
+
+@derive(Copy, Eq)
+pub enum Binding { Texture, Words }
+
+/// Upload geometry for one mip. A structured view contains little-endian
+/// uint32 words, including any padding in the upload.
+@derive(Copy, Eq)
+pub struct BlueNoiseVolumeDesc {
+    priv format: Format
+    priv row_pitch: u64
+    priv offset_alignment: u64
+}
+
+priv fn Format.stride(format: Format) -> u64 {
+    if format == .R8Unorm { 1 } else { 2 }
+}
+
+/// Pass the device alignment for Metal. D3D12 placed footprints require
+/// 512-byte offsets independently of the 256-byte pitch constraint.
+pub fn BlueNoiseVolumeDesc.new(format: Format, layout: Layout) -> BlueNoiseVolumeDesc
+    fails { floki_core.FlokiError } {
+    let (row, offset): (u64, u64) = match layout {
+        .Packed => (4, 4),
+        .D3D12 => (256, 512),
+        .Metal { alignment } => {
+            if alignment == 0 || alignment > 4096 || (alignment & (alignment - 1)) != 0 {
+                fail .Invalid { field: "blue_noise.alignment" }
+            }
+            let bytes = std.num.max(4, alignment)
+            (bytes, bytes)
+        },
+    }
+    let pitch = std.num.max(WIDTH * format.stride(), row)
+    BlueNoiseVolumeDesc { format, row_pitch: pitch, offset_alignment: offset }
+}
+
+pub fn BlueNoiseVolumeDesc.format(d: BlueNoiseVolumeDesc) -> Format { d.format }
+
+pub fn BlueNoiseVolumeDesc.row_pitch(d: BlueNoiseVolumeDesc) -> u64 { d.row_pitch }
+
+pub fn BlueNoiseVolumeDesc.slice_pitch(d: BlueNoiseVolumeDesc) -> u64 { d.row_pitch * HEIGHT }
+
+pub fn BlueNoiseVolumeDesc.offset_alignment(d: BlueNoiseVolumeDesc) -> u64 { d.offset_alignment }
+
+pub fn BlueNoiseVolumeDesc.byte_length(d: BlueNoiseVolumeDesc) -> u64 { d.slice_pitch() * DEPTH }
+
+/// Accept only a complete dense volume. Initialize padding even on the last row.
+pub fn BlueNoiseVolumeDesc.upload(d: BlueNoiseVolumeDesc, packed: [u8]) -> Vec<u8>
+    fails { floki_core.FlokiError } {
+    let width = WIDTH * d.format.stride()
+    if packed.len() != width * HEIGHT * DEPTH { fail .Invalid { field: "blue_noise.packed" } }
+    let out = std.bytes.Bytes.with_capacity(d.byte_length())
+    let padding = Vec.filled<u8>(d.row_pitch - width, 0)
+    for row in 0..HEIGHT * DEPTH {
+        out.push_bytes(packed[row * width..(row + 1) * width])
+        out.push_bytes(padding)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Repeat dimensions as toroidal translations. RG components at the same
+/// pixel form one pair. Keep the temporal coordinate independent of sample ID.
+@derive(Copy, Eq)
+pub struct Pixel {
+    pub x: u32
+    pub y: u32
+    pub frame: u32
+}
+
+/// Left-align the integer rank so a digital shift acts on the most
+/// significant Sobol digits. Read bytes independently of shader word loads.
+pub fn BlueNoiseVolumeDesc.fetch_bits(d: BlueNoiseVolumeDesc, upload: [u8], pixel: Pixel, dim: u32) -> u32
+    fails { floki_core.FlokiError } {
+    if upload.len() != d.byte_length() { fail .Invalid { field: "blue_noise.upload" } }
+    let layer = if d.format == .Rg8Unorm { dim >> 1 } else { dim }
+    let x = (pixel.x.to_u64() + layer.to_u64() * 47) & 127
+    let y = (pixel.y.to_u64() + layer.to_u64() * 73) & 127
+    let frame = pixel.frame.to_u64() & 63
+    let at = frame * d.slice_pitch() + y * d.row_pitch + x * d.format.stride()
+    match d.format {
+        .R8Unorm => upload[at].to_u32() << 24,
+        .R16Unorm => (upload[at].to_u32() << 16) | (upload[at + 1].to_u32() << 24),
+        .Rg8Unorm => upload[at + (dim & 1).to_u64()].to_u32() << 24,
+    }
+}
+
+pub fn BlueNoiseVolumeDesc.sample_bits(d: BlueNoiseVolumeDesc, upload: [u8], pixel: Pixel,
+    index: u32, dim: u32, seed: u32) -> u32 fails { floki_core.FlokiError } {
+    let shift = d.fetch_bits(upload, pixel, dim)?
+    owen_sobol_bits(index, dim, seed) ^ shift
+}
+
+/// Retain exactly 24 bits. Converting all 32 before scaling can round up to one.
+pub fn unit_sample(bits: u32) -> f32 { (bits >> 8).to_f32() * (1.0 / 16777216.0) }
+
+priv fn sampling_resource(language: Language, binding: Binding, format: Format) -> str {
+    if binding == .Words {
+        return if language == .Metal { "device const uint *volume" } else { "StructuredBuffer<uint> volume" }
+    }
+    if language == .Metal { return "texture3d<float, access::read> volume" }
+    if format == .Rg8Unorm { "Texture3D<float2> volume" } else { "Texture3D<float> volume" }
+}
+
+priv fn emit_texture_load(format: Format, language: Language) -> str {
+    let component = if format == .Rg8Unorm { "[dim & 1u]" }
+        else if language == .Metal { ".x" } else { "" }
+    let read = if language == .Metal { "volume.read(uint3(x, y, z))" }
+        else { "volume.Load(int4(x, y, z, 0))" }
+    let scale = if format == .R16Unorm { "65535.0f" } else { "255.0f" }
+    "        uint rank = uint($read$component * $scale + 0.5f);\n"
+}
+
+priv fn emit_word_load(d: BlueNoiseVolumeDesc) -> str {
+    let channel = if d.format == .Rg8Unorm { " + (dim & 1u)" } else { "" }
+    let mask = if d.format == .R16Unorm { "65535u" } else { "255u" }
+    let code = "        uint at = z * ${d.slice_pitch()}u + y * ${d.row_pitch}u + x * ${d.format.stride()}u$channel;\n"
+    code.push("        uint rank = (volume[at >> 2u] >> ((at & 3u) * 8u)) & $mask;\n")
+    code
+}
+
+/// Append after the target's standard imports. The caller owns the binding
+/// slots and constructs FlokiSampling with its resource and frame_index.
+pub fn BlueNoiseVolumeDesc.prelude(d: BlueNoiseVolumeDesc, language: Language, binding: Binding) -> str {
+    let code = emit_sobol(language)
+    let resource = sampling_resource(language, binding, d.format)
+    let layer = if d.format == .Rg8Unorm { "dim >> 1u" } else { "dim" }
+    let shift = if d.format == .R16Unorm { "16u" } else { "24u" }
+    code.push("""
+struct FlokiSampling {
+    $resource;
+    uint frame_index;
+    uint floki_stbn_bits(uint2 px, uint frame, uint dim) {
+        uint layer = $layer;
+        uint x = (px.x + layer * 47u) & 127u;
+        uint y = (px.y + layer * 73u) & 127u;
+        uint z = frame & 63u;
+""")
+    code.push("\n")
+    code.push(match binding {
+        .Texture => emit_texture_load(d.format, language),
+        .Words => emit_word_load(d),
+    })
+    code.push("""
+        return rank << $shift;
+    }
+    float floki_stbn_fetch(uint2 px, uint frame, uint dim) {
+        return float(floki_stbn_bits(px, frame, dim) >> 8u) * (1.0f / 16777216.0f);
+    }
+    uint floki_owen_sobol_bits(uint2 px, uint sample_idx, uint dim, uint seed) {
+        return floki_owen_bits(sample_idx, dim, seed) ^ floki_stbn_bits(px, frame_index, dim);
+    }
+    float floki_owen_sobol_sample(uint2 px, uint sample_idx, uint dim, uint seed) {
+        return float(floki_owen_sobol_bits(px, sample_idx, dim, seed) >> 8u) * (1.0f / 16777216.0f);
+    }
+};
+""")
+    code.push("\n")
+    code
+}
