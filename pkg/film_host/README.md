@@ -12,7 +12,8 @@ The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmE
 | --- | --- |
 | `device.blood` | The runtime device service and completed exposure counters. |
 | `host.blood` | DXR cache label, default device budget and timeout. |
-| `layout.blood` | CPU-only `--lint`, `--params` and `--dump-layout` reports with scene cards, frame plans, cache keys and `floki_gpu.film_transfer` lower bounds. |
+| [layout.blood](layout.blood) | CPU-only `--params` and `--dump-layout` reports with scene cards, frame plans, cache keys and `floki_gpu.film_transfer` lower bounds. |
+| [continuity.blood](continuity.blood) and [programme.blood](programme.blood) | Frame, overlay and mixed audio checks for [`lint_report`](verify.blood). |
 | `painter.blood` | `Painter` concrete `impl floki_gpu.FilmSequence`: precomputed per-phase scenes, strip validation, weighted sensor accumulation, optional CPU `floki_render.resolve_film` and GPU `FilmDevelopment` print. |
 | `capture.blood` | Offline optics admission, Windows DXR `expose_shutter_windows` capture, development receipt, PNG write with immediate decode readback. |
 | `still.blood` | `--still`, `--stills`, `--preview`, `--crop` and `--pick` operations and report types. |
@@ -28,6 +29,18 @@ The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmE
 | [`movie.blood`](movie.blood) | Bounded MOV readback, file identity, replay comparison, SHA-256 pins and per-frame PCM checks. |
 | `deliver_verify.blood` | Offline `--verify --deliver DIR`: directory digests, manifest/ledger/receipt contract, delivery record, MOV container, stream metadata, video/audio and clock alignment checks. |
 | `cli.blood` | Film binary argv parser, dispatch, JSON reports and exit codes 0 success, 1 findings or failure, 2 usage. |
+
+## Lint before rendering
+
+Run `floki film --lint DIR` or invoke the built film directly with `--lint [--preset P] [--set K=V ...]`. The command exits 0 on success, 1 for findings or evaluation failure and 2 for usage errors. It requires no optics, hardware opt-in, rendered pictures or audio files.
+
+1. The host resolves the show, manifest, reels, scene cards and overrides once. A failed plan returns its indexed issues immediately.
+2. The host requests every shutter phase of every frame, validates the physical scene and tracks the lens and [authored subjects](../film_show/README.md#describe-motion-and-overlays) through a [four-frame continuity check](../verify/README.md#check-continuity-before-rendering). Each phase has a separate history. A new shot resets motion. With no authored scene luminance, the camera flash check uses linear sky luminance and the shutter fraction. Only supplied overlays receive the WCAG check.
+3. The host streams the exact 48 kHz mono or stereo spans from `FilmShow.audio` through the BS.1770-4 meter. Integrated loudness must be between -24 and -12 LUFS inclusive, true peak at most -1 dBTP and clipped sample count zero. Silence and programmes shorter than one 400 ms block cannot pass loudness admission. The mixed bus is checked for abrupt drops and periods longer than 250 ms below -50 dBFS. Separate score and voice stems require their own audit.
+
+The schema 2 `film_lint` JSON retains the plan identity and counts. Check `ok`, total `errors`, `exposures`, `entity_samples`, `overlay_samples` and the complete `audio` meter result. The first 1,024 issues include severity, source, code, zero-based frame, metric, threshold and a suggested `fix`. Phase and entity ID identify local picture findings. Programme-wide findings use frame zero. Missing loudness reports the number of admitted blocks. Audio break times map to the exact owning picture even at fractional rates.
+
+Run `blood --frozen --read-only-store test pkg/verify/kinematic pkg/film_host/lint_gate_tests.blood pkg/film_host/cli_tests.blood --engine native` after the workspace check. The [offline fixtures](lint_gate_tests.blood) exercise both exit paths without device access.
 
 ## Export a raw linear candidate
 
@@ -62,6 +75,10 @@ let pins = floki_film_host.export_glass_reference(directory, reviewed_inputs_sha
 The host uses frame 12, tick 96, seed 1101 and the full 1920 × 1080 raster. Each top-left row-major pixel uses absolute sample indices 0 through 4095 across the four static shutter strata. The [transport](../render/transport/glass.blood) accumulates scene-linear AP1 in binary64. The host writes little-endian RGB binary32 in blocks of at most 4096 pixels. It verifies all 24,883,200 bytes of the closed `reference.f32` before writing `reference.json`, then verifies the manifest and both file identities before renaming the directory. On failure it removes its own staging directory if the identity still matches. Inspect any staging directory left by a process interruption before retrying.
 
 Retain the returned `LinearChartExport` with the reviewed inputs. Its `inputs_sha256` binds the review to `reference_sha256`, the digest of the exact [schema 2 manifest](../film/linear.blood). The manifest identifies `Workload { scene: .CoatedGlass }` and keeps the original 64-sample candidate path digest. It contains no chart pin. Have the reviewer approve the finished manifest before using [linear-compare coated-glass](../cli/README.md#compare-a-linear-film-frame) with the independent raw receipt pin. A pixel slice, sample prefix or calibration export cannot serve as this reference.
+
+## Publish a skin and wax comparison
+
+Pass the reviewed `SkinWaxInputs.digest()` to [export_skin_wax_reference](reference.blood) for the full CPU image. On an authorized device host, [capture_skin_wax](skin_wax_capture.blood) records the first frame and checks a second capture for exact replay. Follow the [comparison guide](../../docs/skin-wax.md) to verify the image, timing and memory records together.
 
 ## Publish a CPU calibration reference
 
@@ -102,7 +119,7 @@ The native Windows implementation still needs raw access in `floki_gpu`. Blood 0
 
 The film binary owns all runtime commands. Exit codes are 0 success, 1 findings or failure, and 2 usage.
 
-- `--lint [--preset P] [--set K=V ...]`: CPU only; validates the show contract and prints a JSON lint report.
+- `--lint [--preset P] [--set K=V ...]` runs the [offline timeline and programme checks](#lint-before-rendering).
 - `--params [--preset P] [--set K=V ...]`: effective parameters and digests. Valid keys are `samples`, `strata` (`auto` or 1..16), `seed`, `stock`, `denoise`, `view`, `preview_width` and `preview_samples`. Invalid keys or values exit 2.
 - `--dump-layout [--frames FIRST COUNT] [--preset P] [--set K=V ...]` returns the complete shot and scene catalog and one page of detailed frame plans. Schema 2 uses absolute frame indices. The default page starts at zero and contains up to 256 frames. For subsequent pages use `next_frame` as FIRST and request at most the smaller of 256 and the remaining frame count. A null cursor marks the final page. Transfer estimates still cover the first frame of every shot.
 - `--still FRAME [--width W] [--out FILE] [--optics DIR] --enable-hardware INDEX`: persist one PNG at the delivery aspect plus a sibling receipt JSON and print a still report. The sample budget comes from `--set samples`.
@@ -182,4 +199,4 @@ blood --frozen test pkg/film_host/deliver_tests.blood -k "deliver rejects" -k "d
 
 [`movie_tests.blood`](movie_tests.blood) checks bounded reads across NAL and PCM boundaries, reordered track interleave, malformed offsets, replacement and short reads. [`publication_tests.blood`](publication_tests.blood) exercises staged publication in `MemFs` with part corruption, short writes, extra bytes, I/O failures, post-mux edits, conflicting paths and a failed final rename. [`master_delivery_tests.blood`](master_delivery_tests.blood) checks slow-picture cache admission, fractional stereo boundaries, WAV damage, file replacement, sample count limits and bit-exact PCM in both published codecs. [The CPU encoder fixture](encode_tests.blood) drains the real frame source with diagnostic packet data, tests GOP-local failures and checks both original Annex B hashes and complete MOVs against the owned muxer. It exercises a short final GOP on a real temporary filesystem, late picture replacement and nonzero source origins. Its 4096 by 4096, 10,000-picture case tests refusal before the first read with a zero-allocation budget. It does not encode those pictures.
 
-The direction and host tests cover frame rates 24, 25, 30, 24000/1001 and 30000/1001, shutter angles 180000 and 360000, strata 1, 2, 4 and 16, exact tick and sample projection, parameter validation and overrides, planning validation order, a billion-frame selection with a zero-allocation budget, cached mismatch detection, offline lint/params/layout reports and CLI exit codes. `deliver_tests.blood` adds CPU checks for source validation failures (missing or edited PNGs, ledger mismatch, wrong preset/params, bad WAV, audio alignment, existing output, invalid codec/GOP/QP, unsupported extent), offline delivery manifest/receipt/container verification and tamper rejection, typed unsupported-device errors, CLI usage and the generic mux/container contracts. Its Windows-only hardware test (`@target(os: "windows")`) renders a verified synthetic render directory fixture and runs real NVENC encode, mux and offline verify end to end for `h264`, `hevc` and `both`, checks GOP/QP stream metadata, and then corrupts a delivered movie to assert verification fails. Device still, render and capture verification paths need explicit hardware opt-in and compiled optics artifacts.
+The direction and host tests cover frame rates 24, 25, 30, 24000/1001 and 30000/1001, shutter angles 180000 and 360000, strata 1, 2, 4 and 16, exact tick and sample projection, parameter validation and overrides, planning validation order, a billion-frame selection with a zero-allocation budget, cached mismatch detection, offline lint/params/layout reports and CLI exit codes. `deliver_tests.blood` adds CPU checks for source validation failures (missing or edited PNGs, ledger mismatch, wrong preset/params, bad WAV, audio alignment, existing output, invalid codec/GOP/QP, unsupported extent), offline delivery manifest/receipt/container verification and tamper rejection, typed unsupported-device errors, CLI usage and the generic mux/container contracts. The separate [Windows hardware test](deliver_device_tests.blood) tagged `hardware` renders a verified synthetic render directory fixture and runs real NVENC encode, mux and offline verify end to end for `h264`, `hevc` and `both`, checks GOP/QP stream metadata, and then corrupts a delivered movie to assert verification fails. Device still, render and capture verification paths need explicit hardware opt-in and compiled optics artifacts.

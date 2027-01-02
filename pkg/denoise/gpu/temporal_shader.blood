@@ -255,3 +255,123 @@ void denoise_reset(uint index, DenoiseAovRecord rec, float3 current, float2 mome
 }
 """)
 }
+
+priv fn svgf_temporal_lines(mut lines: Vec<str>, dialect: DenoiseGpuDialect) {
+    lines.push("""
+bool matches_path(uint lobe, LobeAov s, LobeGuide old) {
+    LobeGuide g = s.guide;
+    if (!same_path(g, old)) return false;
+    float width = lobe_width(lobe, g);
+    if (lobe != 0u && abs(g.normal_alpha.w - old.normal_alpha.w) > 0.01f + 0.1f * width) return false;
+    if (lobe == 2u && relative_error(g.ior, old.ior) > 0.001f + 0.01f * width) return false;
+    if (normal_error(g.normal_alpha.xyz, old.normal_alpha.xyz) > 0.0005f + 0.1f * width * width) return false;
+    if (relative_error(s.previous_hit.w, old.position_depth.w) > 0.002f + 0.04f * width) return false;
+    float radius = s.footprint * (1.0f + 2.0f * width);
+    float3 delta = s.previous_hit.xyz - old.position_depth.xyz;
+    return dot(delta, delta) <= radius * radius;
+}
+
+float2 blend_moments(float2 a, float2 b, float t) {
+    float2 value = a + t * (b - a);
+    value.y = max(value.y, value.x * value.x);
+    return value;
+}
+
+float3 blend_radiance(float3 a, float3 b, float t) {
+    return clamp(a + t * (b - a), 0.0f, 1e8f);
+}
+
+bool gather_history(uint3 tid, LobeAov s, inout LobeHistory estimate) {
+    if (header.reuse == 0u || s.motion_valid == 0u) return false;
+    float2 p = float2(tid.xy) + s.motion;
+    if (any(p < 0.0f) || p.x > float(header.width - 1u) || p.y > float(header.height - 1u)) return false;
+    uint2 base = uint2(p);
+    float2 f = p - float2(base);
+    float total = 0.0f;
+    estimate.samples = 65536u;
+    for (uint corner = 0u; corner < 4u; ++corner) {
+        uint2 offset = uint2(corner & 1u, corner >> 1u);
+        float w = (offset.x == 0u ? 1.0f - f.x : f.x) * (offset.y == 0u ? 1.0f - f.y : f.y);
+        if (w == 0.0f) continue;
+        LobeHistory h = prior[plane_index(uint3(base + offset, tid.z))];
+        if (!matches_path(tid.z, s, h.guide)) continue;
+        if (total == 0.0f) {
+            estimate.radiance = h.radiance;
+            estimate.moments = h.moments;
+        } else {
+            float t = w / (total + w);
+            estimate.radiance.rgb = blend_radiance(estimate.radiance.rgb, h.radiance.rgb, t);
+            estimate.moments = blend_moments(estimate.moments, h.moments, t);
+        }
+        total += w;
+        estimate.samples = min(estimate.samples, h.samples);
+    }
+    return total >= 0.25f;
+}
+
+float lobe_luma(float3 c) {
+    return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+float3 clip_lobe(uint3 tid, LobeAov s, float3 old, float variance, out float scale) {
+    float3 mean = float3(0.0f, 0.0f, 0.0f);
+    float3 squared = mean;
+    float count = 0.0f;
+    float peak = lobe_luma(old);
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            int2 p = int2(tid.xy) + int2(dx, dy);
+            if (any(p < 0) || p.x >= int(header.width) || p.y >= int(header.height)) continue;
+            LobeAov tap = aov[plane_index(uint3(uint2(p), tid.z))];
+            if (!same_path(s.guide, tap.guide)) continue;
+            if (dx != 0 || dy != 0) peak = max(peak, lobe_luma(tap.radiance_mean.rgb));
+            count += 1.0f;
+            float3 delta = tap.radiance_mean.rgb - mean;
+            mean += delta / count;
+            squared += delta * (tap.radiance_mean.rgb - mean);
+        }
+    }
+    float y_now = lobe_luma(s.radiance_mean.rgb);
+    if (lobe_width(tid.z, s.guide) >= 0.03f && count >= 4.0f &&
+        y_now > 8.0f * peak && variance >= 0.0625f * y_now * y_now) {
+        scale = peak / y_now;
+        return old;
+    }
+    scale = 1.0f;
+    float3 span = 2.0f * sqrt(max(squared / count, variance));
+    return clamp(old, min(s.radiance_mean.rgb, mean - span), max(s.radiance_mean.rgb, mean + span));
+}
+""")
+    push_shader_entry_head(mut lines, dialect, DenoiseGpuStage.Temporal.svgf_entry())
+    lines.push("""
+    if (!svgf_inside(tid) || tid.z >= 3u) return;
+    uint i = plane_index(tid);
+    LobeAov s = aov[i];
+    uint limit = 4u + uint(60.0f * lobe_width(tid.z, s.guide));
+    LobeHistory next;
+    next.guide = s.guide;
+    next.radiance = float4(s.radiance_mean.rgb, 0.0f);
+    next.moments = float2(s.radiance_mean.w, s.modulation_second.w);
+    next.samples = min(header.samples, limit);
+    next.padding = 0u;
+    LobeHistory old = next;
+    if (gather_history(tid, s, old)) {
+        float variance = sample_variance(next.moments, header.samples);
+        float scale;
+        float3 clipped = clip_lobe(tid, s, old.radiance.rgb, variance, scale);
+        uint previous = min(old.samples, limit);
+        uint total = next.samples + previous;
+        float t = float(previous) / float(total);
+        next.radiance.rgb = blend_radiance(next.radiance.rgb * scale, clipped, t);
+        if (all(clipped == old.radiance.rgb)) {
+            next.moments *= scale;
+            next.moments.y *= scale;
+            next.moments = blend_moments(next.moments, old.moments, t);
+        }
+        next.samples = min(total, limit);
+    }
+    history_out[i] = next;
+    wave_out[i] = float4(next.radiance.rgb, sample_variance(next.moments, next.samples));
+}
+""")
+}

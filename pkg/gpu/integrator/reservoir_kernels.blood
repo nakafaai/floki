@@ -1,0 +1,233 @@
+namespace floki_gpu.integrator
+
+priv fn sampling_functions(metal: bool) -> str {
+    let offsets = Vec.new<str>()
+    for i in 0..16 { offsets.push("int2(${DISK_X[i]}, ${DISK_Y[i]})") }
+    let qualifier = if metal { "constant" } else { "static const" }
+    """
+    $qualifier int2 diskOffsets[16] = { ${std.text.join(offsets, ", ")} };
+
+    uint mixBits(uint x) {
+        x ^= x >> 16u;
+        x *= 0x7feb352du;
+        x ^= x >> 15u;
+        x *= 0x846ca68bu;
+        return x ^ (x >> 16u);
+    }
+    float uniform01(uint counter) {
+        return float(mixBits(counter) >> 8u) * (1.0f / 16777216.0f);
+    }
+    bool compatible(Surface a, Surface b) {
+        return a.depth > 0.0f && b.depth > 0.0f && isfinite(a.depth) && isfinite(b.depth)
+            && abs(a.depth - b.depth) <= 0.05f * a.depth && dot(normalOf(a), normalOf(b)) >= 0.9f;
+    }
+    float neighborShare(float own, float remote, float j, uint ownCount, uint m, uint pairs) {
+        if (j <= 0.0f || remote <= 0.0f || m == 0u) return 0.0f;
+        float a = own * j * float(ownCount);
+        float b = remote * float(m) * float(pairs);
+        return positiveValue(b / (a + b));
+    }
+    """
+}
+
+@derive(Copy, Eq)
+priv enum Lighting { Direct, Indirect }
+
+@derive(Copy, Eq)
+priv enum Reuse { Temporal, Spatial }
+
+priv fn reservoir_entry(metal: bool, name: str, lighting: Lighting) -> str {
+    if !metal {
+        return """
+        [numthreads(64, 1, 1)]
+        void $name(uint3 threadId : SV_DispatchThreadID) {
+            uint pixel = threadId.x;
+        """
+    }
+    let bindings = if lighting == .Indirect {
+        """
+        device const GiReservoir* giLocal [[buffer(6)]],
+        device const GiReservoir* giSources [[buffer(7)]],
+        device GiReservoir* giOutput [[buffer(8)]],
+        """
+    } else {
+        """
+        device const DiReservoir* diLocal [[buffer(6)]],
+        device const DiReservoir* diSources [[buffer(7)]],
+        device DiReservoir* diOutput [[buffer(8)]],
+        device const Emitter* emitters [[buffer(9)]],
+        """
+    }
+    """
+    kernel void $name(
+        constant Frame& frame [[buffer(0)]],
+        SCENE scene [[buffer(1)]],
+        device const Surface* receivers [[buffer(2)]],
+        device const Surface* origins [[buffer(3)]],
+        device const float2* motion [[buffer(4)]],
+        $bindings
+        uint pixel [[thread_position_in_grid]]) {
+    """
+}
+
+priv fn initial_kernel(metal: bool) -> str {
+    """
+    ${reservoir_entry(metal, "diInitial", .Direct)}
+        if (pixel >= frame.width * frame.height) return;
+        Surface r = receivers[pixel];
+        DiReservoir d = {0u, 0.0f, 0.0f, 0.0f, 0.0f, 0u, 0.0f, 0u};
+        if (frame.lights > 0u) {
+            d.mCount = 32u;
+            uint base = mixBits(mixBits(pixel) ^ frame.seed);
+            for (uint i = 0u; i < 32u; ++i) {
+                uint counter = base + 4u * i;
+                DiReservoir candidate = d;
+                candidate.lightIdx = min(uint(uniform01(counter) * float(frame.lights)), frame.lights - 1u);
+                candidate.u = uniform01(counter + 1u);
+                candidate.v = uniform01(counter + 2u);
+                float t = directTarget(scene, r, candidate, emitters[candidate.lightIdx]);
+                float weight = t * float(frame.lights);
+                if (!(weight > 0.0f) || !isfinite(d.weightSum + weight)) continue;
+                d.weightSum += weight;
+                if (uniform01(counter + 3u) * d.weightSum < weight) {
+                    d.lightIdx = candidate.lightIdx;
+                    d.u = candidate.u;
+                    d.v = candidate.v;
+                    d.targetPdf = t;
+                }
+            }
+            if (d.targetPdf > 0.0f) d.finalWeight = positiveValue((d.weightSum / 32.0f) / d.targetPdf);
+        }
+        diOutput[pixel] = d;
+    }
+    """
+}
+
+priv fn gather(history: bool) -> str {
+    let taps = if history {
+        """
+        float2 motionVector = motion[pixel];
+        if (all(abs(motionVector) <= float2(float(frame.width), float(frame.height)))) {
+            int2 pos = center + int2(floor(motionVector + 0.5f));
+            if (all(pos >= int2(0, 0)) && all(pos < extent)) {
+                uint id = uint(pos.y) * frame.width + uint(pos.x);
+                if (compatible(r, origins[id])) ids[pairs++] = id;
+            }
+        }
+        """
+    } else {
+        """
+        uint rotation = mixBits(base ^ 0x8acacf51u) & 15u;
+        for (uint i = 0u; i < clamp(frame.taps, 3u, 5u); ++i) {
+            int2 pos = center + diskOffsets[(rotation + 5u * i) & 15u];
+            if (any(pos < int2(0, 0)) || any(pos >= extent)) continue;
+            uint id = uint(pos.y) * frame.width + uint(pos.x);
+            if (compatible(r, origins[id])) ids[pairs++] = id;
+        }
+        """
+    }
+    """
+    int2 extent = int2(frame.width, frame.height);
+    int2 center = int2(pixel % frame.width, pixel / frame.width);
+    uint ids[5] = {0u, 0u, 0u, 0u, 0u};
+    uint pairs = 0u;
+    $taps
+    """
+}
+
+priv fn direct_pair() -> str {
+    """
+    float reverseTarget = 0.0f;
+    if (own > 0.0f) reverseTarget = directTarget(scene, q, current, emitters[current.lightIdx]);
+    canonical += 1.0f - neighborShare(own, reverseTarget, 1.0f, current.mCount, m, pairs);
+    if (other.finalWeight <= 0.0f || other.lightIdx >= frame.lights) continue;
+    float targetValue = directTarget(scene, r, other, emitters[other.lightIdx]);
+    float share = neighborShare(targetValue, other.targetPdf, 1.0f, current.mCount, m, pairs);
+    float weight = targetValue * other.finalWeight * (share / float(pairs));
+    """
+}
+
+priv fn indirect_pair() -> str {
+    """
+    float reverseTarget = 0.0f;
+    if (own > 0.0f) reverseTarget = indirectTarget(scene, q, current);
+    float back = jacobian(positionOf(q), positionOf(r), current);
+    canonical += 1.0f - neighborShare(own, reverseTarget, back, current.mCount, m, pairs);
+    if (other.finalWeight <= 0.0f) continue;
+    float j = jacobian(float3(other.vx, other.vy, other.vz), positionOf(r), other);
+    if (j <= 0.0f) continue;
+    float targetValue = indirectTarget(scene, r, other);
+    float remote = indirectTarget(scene, q, other);
+    float share = neighborShare(targetValue, remote, j, current.mCount, m, pairs);
+    float weight = targetValue * other.finalWeight * j * (share / float(pairs));
+    """
+}
+
+// Specialize a shared streaming update. Entry points never read their
+// destination, so neighboring threads cannot observe a partial pass.
+priv fn reuse_kernel(metal: bool, lighting: Lighting, reuse: Reuse) -> str {
+    let indirect = lighting == .Indirect
+    let history = reuse == .Temporal
+    let prefix = if indirect { "gi" } else { "di" }
+    let record = if indirect { "GiReservoir" } else { "DiReservoir" }
+    let stage = if history { "Temporal" } else { "Spatial" }
+    let name = "$prefix$stage"
+    let salt = if history { "0x3676a3b1u" } else { "0x1742f165u" }
+    let own = if indirect {
+        "current.finalWeight > 0.0f ? indirectTarget(scene, r, current) : 0.0f"
+    } else { "current.lightIdx < frame.lights ? current.targetPdf : 0.0f" }
+    let pair = if indirect { indirect_pair() } else { direct_pair() }
+    let count = if history { "min(other.mCount, 20u)" } else { "other.mCount" }
+    let output_count = if history { "min(confidence, 20u)" } else { "confidence" }
+    let age = if history && !indirect { "if (result.age < 0xffffffffu) ++result.age;" } else { "" }
+    let finish = if indirect {
+        """
+        result.vx = r.x; result.vy = r.y; result.vz = r.z;
+        result.normalOct = current.normalOct;
+        """
+    } else { "result.targetPdf = selected;" }
+    """
+    ${reservoir_entry(metal, name, lighting)}
+        if (pixel >= frame.width * frame.height) return;
+        Surface r = receivers[pixel];
+        $record current = ${prefix}Local[pixel];
+        uint base = mixBits(mixBits(pixel) ^ frame.seed ^ $salt);
+        ${gather(history)}
+        if (pairs == 0u) { ${prefix}Output[pixel] = current; return; }
+        $record result = current;
+        uint confidence = current.mCount;
+        float own = $own;
+        float canonical = 0.0f;
+        float selected = 0.0f;
+        float total = 0.0f;
+        for (uint i = 0u; i < pairs; ++i) {
+            uint id = ids[i];
+            Surface q = origins[id];
+            $record other = ${prefix}Sources[id];
+            uint m = $count;
+            confidence += min(m, 0xffffffffu - confidence);
+            $pair
+            if (!(weight > 0.0f) || !isfinite(total + weight)) continue;
+            total += weight;
+            if (uniform01(base + i) * total < weight) {
+                result = other;
+                $age
+                selected = targetValue;
+            }
+        }
+        float selfWeight = own * current.finalWeight * (canonical / float(pairs));
+        if (selfWeight > 0.0f && isfinite(total + selfWeight)) {
+            total += selfWeight;
+            if (uniform01(base + pairs) * total < selfWeight) {
+                result = current;
+                selected = own;
+            }
+        }
+        $finish
+        result.weightSum = total;
+        result.mCount = $output_count;
+        result.finalWeight = selected > 0.0f ? positiveValue(total / selected) : 0.0f;
+        ${prefix}Output[pixel] = result;
+    }
+    """
+}

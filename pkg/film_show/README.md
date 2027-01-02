@@ -35,6 +35,16 @@ Call `film.select_paired(other, start, end, samples)` with two loaded plans for 
 
 Pass absolute `floki_core.RationalTime` endpoints on frame boundaries and the expected half-open `floki_core.IndexRange` in 48 kHz sample frames. The exclusive end may equal the source end. A shifted interval fails even if the sample count matches. At 30000/1001 fps, [frames 3 through 5](plan_tests.blood) occupy samples `[4804, 9609)` because each absolute boundary rounds down independently. This checks timing before rendering. The show and host still verify the actual audio and picture.
 
+## Describe motion and overlays
+
+The [film host](../film_host/README.md#lint-before-rendering) visits each exact shutter instant during `--lint`. The [exposure contract](show.blood) accepts the following data alongside the scene.
+
+- Set `entities` to the subjects evaluated by the same blocking and simulation that built the scene. Give each `FilmEntity` a stable numeric `id`, a position in metres, a forward direction, velocity in metres per second and a bounding `diameter` in metres. Include visibility and opacity in the range 0 to 1. An omitted subject becomes hidden. A change of triangle order has no effect on identity.
+- Supply visible `FilmOverlay` pairs in `overlays`. Use the foreground and background sRGB display colours after compositing, each with three channels from 0 to 1. Set `large_or_ui` only for large text and UI components.
+- Set `luminance` to the scene's linear luminance relative to white before the shutter. An entity can supply its own linear `luminance` and multiplicative `exposure` gain.
+
+The arrays default to empty. Existing shows still get camera and scene checks. The host cannot recover actor identities or text colours from a triangle stream. Check the report's sample counts for coverage. `FilmPlan.inspect` returns the plan and indexed admission diagnostics from one resolution without sampling the show.
+
 ## Write a show
 
 1. Return a `floki_film.FilmSpec`, contiguous reel assignments and one scene card per shot.
