@@ -1,0 +1,165 @@
+namespace floki_denoise
+
+/// A and B alternate between SRV and UAV bindings. History is always
+/// written by the temporal stage, before any spatial filtering.
+@derive(Copy, Eq)
+pub enum SvgfBuffer {
+    Aov,
+    Previous,
+    Emission,
+    History,
+    A,
+    B,
+    Composite,
+}
+
+@derive(Copy, Eq)
+pub struct SvgfBinding {
+    pub slot: u32
+    pub buffer: SvgfBuffer
+}
+
+pub struct SvgfDispatch {
+    pub stage: DenoiseGpuStage
+    pub groups: [u32; 3]
+    pub uniforms: Vec<u8>
+    pub bindings: Vec<SvgfBinding>
+}
+
+/// Three uploads, two scratch planes and two terminal outputs. The shared
+/// host history decision is carried in b0. No GPU key comparison is needed.
+pub struct SvgfPlan {
+    pub frame: DenoiseFrame
+    pub key: HistoryKey
+    pub aov: Vec<u8>
+    pub previous: Vec<u8>
+    pub emission: Vec<u8>
+    pub dispatches: Vec<SvgfDispatch>
+}
+
+pub fn SvgfPlan.buffer_bytes(plan: SvgfPlan, buffer: SvgfBuffer) -> u64 {
+    let count = plan.frame.width.to_u64() * plan.frame.height.to_u64()
+    let records = count * SVGF_PLANES.to_u64()
+    match buffer {
+        .Aov => records * SVGF_AOV_BYTES,
+        .Previous | .History => records * SVGF_HISTORY_BYTES,
+        .A | .B => records * DENOISE_GPU_COLOR_BYTES,
+        .Composite | .Emission => count * DENOISE_GPU_COLOR_BYTES,
+    }
+}
+
+priv fn svgf_dispatch(frame: DenoiseFrame, groups: [u32; 3], stage: DenoiseGpuStage,
+    reuse: bool, step: u32, move bindings: Vec<SvgfBinding>) -> SvgfDispatch {
+    let uniforms = Vec.with_capacity<u8>(SVGF_HEADER_BYTES)
+    uniforms.push_u32_le(frame.width)
+    uniforms.push_u32_le(frame.height)
+    uniforms.push_u32_le(frame.samples)
+    uniforms.push_u32_le(if reuse { 1u32 } else { 0u32 })
+    uniforms.push_u32_le(step)
+    uniforms.push_u32_le(SVGF_GPU_SCHEMA)
+    push_zero_words(mut uniforms, 2)
+    SvgfDispatch { stage, groups, uniforms, bindings }
+}
+
+/// Binding zero always carries the dispatch header. Insert a write-to-read
+/// dependency after each dispatch before rebinding the scratch buffers.
+pub fn svgf_plan(input: SvgfInput, previous: Option<SvgfHistory>) -> SvgfPlan fails { floki_core.FlokiError } {
+    let reuse = reuse_svgf(input, previous)?
+    let .Some(grid) = input.frame.gpu_groups() else { fail .Invalid { field: "denoise.extent" } }
+    let planes = [grid[0], grid[1], SVGF_PLANES]
+    let records = input.emission.len() * SVGF_PLANES.to_u64()
+    let aov = Vec.with_capacity<u8>(records * SVGF_AOV_BYTES)
+    push_lobe_samples(mut aov, input.diffuse.view_of())
+    push_lobe_samples(mut aov, input.reflection.view_of())
+    push_lobe_samples(mut aov, input.transmission.view_of())
+    let prior = Vec.with_capacity<u8>(records * SVGF_HISTORY_BYTES)
+    if reuse && previous is .Some(old) {
+        push_lobe_history(mut prior, old.diffuse.view_of())
+        push_lobe_history(mut prior, old.reflection.view_of())
+        push_lobe_history(mut prior, old.transmission.view_of())
+    } else {
+        push_zero_words(mut prior, records * (SVGF_HISTORY_BYTES / 4))
+    }
+    let emission = Vec.with_capacity<u8>(input.emission.len() * DENOISE_GPU_COLOR_BYTES)
+    for c in input.emission { push_linear(mut emission, c) }
+    let dispatches = Vec.with_capacity<SvgfDispatch>(SVGF_PASSES.to_u64() + 2)
+    let samples = SvgfBinding { slot: 1, buffer: .Aov }
+    let src = SvgfBuffer.A
+    dispatches.push(svgf_dispatch(input.frame, planes, .Temporal, reuse, 0, [
+        samples, SvgfBinding { slot: 2, buffer: .Previous },
+        SvgfBinding { slot: 4, buffer: src }, SvgfBinding { slot: 5, buffer: .History },
+    ]))
+    for pass in 0..SVGF_PASSES {
+        let dst: SvgfBuffer = if src == .A { .B } else { .A }
+        dispatches.push(svgf_dispatch(input.frame, planes, .Spatial, reuse, 1u32 << pass, [
+            samples, SvgfBinding { slot: 3, buffer: src }, SvgfBinding { slot: 4, buffer: dst },
+        ]))
+        src = dst
+    }
+    dispatches.push(svgf_dispatch(input.frame, grid, .Resolve, reuse, 0, [
+        samples, SvgfBinding { slot: 3, buffer: src }, SvgfBinding { slot: 4, buffer: .Composite },
+        SvgfBinding { slot: 6, buffer: .Emission },
+    ]))
+    SvgfPlan { frame: input.frame, key: input.key, aov, previous: prior, emission, dispatches }
+}
+
+priv fn read_position(bytes: [u8], offset: u64) -> floki_math.Vec3 {
+    floki_math.vec3(read_f32_bits(bytes, offset).to_f64(), read_f32_bits(bytes, offset + 4).to_f64(),
+        read_f32_bits(bytes, offset + 8).to_f64())
+}
+
+priv fn read_lobe_color(bytes: [u8], offset: u64) -> floki_core.LinearRgb fails { floki_core.FlokiError } {
+    if std.bytes.load_u32_le(bytes, offset + 12) != 0 { fail .Invalid { field: "denoise.gpu.padding" } }
+    floki_core.LinearRgb {
+        r: read_f32_bits(bytes, offset), g: read_f32_bits(bytes, offset + 4), b: read_f32_bits(bytes, offset + 8),
+    }
+}
+
+priv fn decode_lobe(data: [u8], aov: [u8], start: u64, count: u64) -> Vec<LobeHistory>
+    fails { floki_core.FlokiError } {
+    let history = Vec.with_capacity<LobeHistory>(count)
+    for i in start..start + count {
+        let p = i * SVGF_HISTORY_BYTES
+        let q = i * SVGF_AOV_BYTES
+        if data[p..p + 48] != aov[q..q + 48] || std.bytes.load_u32_le(data, p + 76) != 0 {
+            fail .Invalid { field: "denoise.gpu.history" }
+        }
+        let guide = LobeGuide {
+            point: HitPoint { position: read_position(data, p), distance: read_f32_bits(data, p + 12) },
+            normal: read_position(data, p + 16), alpha: read_f32_bits(data, p + 28),
+            ior: read_f32_bits(data, p + 32), surface_id: std.bytes.load_u32_le(data, p + 36),
+            object_id: std.bytes.load_u32_le(data, p + 40),
+        }
+        history.push(LobeHistory {
+            guide, radiance: read_lobe_color(data, p + 48)?,
+            moments: DenoiseMoments { mean: read_f32_bits(data, p + 64), second: read_f32_bits(data, p + 68) },
+            samples: std.bytes.load_u32_le(data, p + 72),
+        })
+    }
+    history
+}
+
+/// Decode the composite and the persistent temporal output separately.
+/// Verify each copied hit guide against the exact upload bytes.
+pub fn SvgfPlan.decode(plan: SvgfPlan, composite: [u8], temporal: [u8]) -> SvgfResult fails { floki_core.FlokiError } {
+    let pixels = temporal_frame_pixels(plan.frame)?
+    if composite.len() != plan.buffer_bytes(.Composite) || temporal.len() != plan.buffer_bytes(.History) ||
+        plan.aov.len() != plan.buffer_bytes(.Aov) { fail .Invalid { field: "denoise.gpu.readback.length" } }
+    let color = Vec.with_capacity<floki_core.LinearRgb>(pixels)
+    let bound = 4.0 * DENOISE_MAX_COLOR
+    for i in 0..pixels {
+        let c = read_lobe_color(composite, i * DENOISE_GPU_COLOR_BYTES)?
+        if !valid_channel(c.r, bound) || !valid_channel(c.g, bound) || !valid_channel(c.b, bound) {
+            fail .Invalid { field: "denoise.gpu.color" }
+        }
+        color.push(c)
+    }
+    let history = SvgfHistory {
+        frame: plan.frame, key: plan.key,
+        diffuse: decode_lobe(temporal, plan.aov.view_of(), 0, pixels)?,
+        reflection: decode_lobe(temporal, plan.aov.view_of(), pixels, pixels)?,
+        transmission: decode_lobe(temporal, plan.aov.view_of(), 2 * pixels, pixels)?,
+    }
+    history.validate()?
+    SvgfResult { color, history }
+}

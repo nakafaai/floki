@@ -243,6 +243,10 @@ Run `blood --frozen --read-only-store test --release --engine native pkg/render/
 
 Call `chart.mean(pixel, samples)?` with a zero-based raster index and a positive sample count divisible by the shutter stratum count. The static lens and mesh use one continuous sequence across equal strata. The [CPU controls](transport/chart_tests.blood) check thin-lens projection, subpixel coverage, emission and admission errors. This is a calibration path. It establishes no approval or measurement for the four ADR 0006 rendering scenes.
 
+## Compare skin and wax
+
+Use [SkinWax](transport/skin_wax.blood) to trace a pair of tapered solids under the same white lights. Inspect the thin edges for transmission and the bases for warm scattering. The [walkthrough](../../docs/skin-wax.md) covers individual CPU samples, material controls and a full comparison.
+
 ## Trace coated glass and dispersion on the CPU
 
 [CoatedGlass](transport/glass.blood) builds the [ADR 0006](../../docs/adr/0006-cinema-core-pure-blood.md) prism from the [benchmark schedule](../film/benchmark.blood). The camera looks along negative Z at eight outward-wound triangles. A white disk behind the prism lights its transmission edge. A second disk behind the camera appears in reflection. Every facet is nonemissive. The chart adapter rejects optical scenes, including those with a black environment.

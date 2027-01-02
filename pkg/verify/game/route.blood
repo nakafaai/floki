@@ -1,0 +1,407 @@
+/// E04 two-player deterministic replication authority, replica reconciliation,
+/// and full 180-second (43,200 sim ticks / 8,640,000 stereo PCM frames)
+/// title-independent route verification.
+namespace floki_verify
+
+priv const PARITY_SYNC_MAGIC: str = "FLKPSYN1"
+
+@derive(Copy, Eq)
+pub struct ParityPacket {
+    pub epoch: u64
+    pub seat: ParitySeat
+    pub sequence: u64
+    pub event: ParityEvent
+}
+
+priv fn parity_seat_owner(input: ParityInput) -> Option<ParitySeat> {
+    match input {
+        .Move | .Stick | .Pad(_) | .Recover => .Some(.Primary),
+        .Look | .Interact => .Some(.Secondary),
+        .Focus(_) | .Resize | .PauseToggle | .DeviceLost | .DeviceRestored => .None,
+    }
+}
+
+priv struct ParityChannel {
+    priv seat: ParitySeat
+    priv committed: Vec<ParityEvent> = []
+    priv waiting: Vec<ParityPacket> = []
+}
+
+priv struct ParityBatch {
+    priv ready: Vec<ParityEvent> = []
+    priv waiting: Vec<ParityPacket> = []
+}
+
+priv fn parity_collect_batch(
+    ch: ParityChannel, epoch: u64, base_ns: u64, until_ns: u64, packets: [ParityPacket],
+) -> ParityBatch fails { floki_core.FlokiError } {
+    if packets.len() > PARITY_REORDER_WINDOW { fail .OutOfRange }
+    let base = ch.committed.len()
+    let pending = ch.waiting.clone()
+    for pkt in packets {
+        if pkt.epoch != epoch || pkt.seat != ch.seat || pkt.event.at_ns < base_ns ||
+            !parity_valid_input(pkt.event.input) || parity_seat_owner(pkt.event.input) != .Some(ch.seat) {
+            fail .Invalid { field: "parity.packet" }
+        }
+        if pkt.sequence < base {
+            if ch.committed[pkt.sequence] != pkt.event { fail .Invalid { field: "parity.retry_conflict" } }
+            continue
+        }
+        if pkt.sequence - base >= PARITY_REORDER_WINDOW { fail .OutOfRange }
+        pending.push(pkt)
+    }
+    pending.sort_by { a, b => a.sequence.cmp(b.sequence) }
+    let out = ParityBatch {}
+    let prior = if base == 0 { base_ns } else { ch.committed[base - 1].at_ns }
+    for i in 0..pending.len() {
+        let p = pending[i]
+        if i > 0 && p.sequence == pending[i - 1].sequence {
+            if p != pending[i - 1] { fail .Invalid { field: "parity.retry_conflict" } }
+            continue
+        }
+        if p.event.at_ns < prior { fail .Invalid { field: "parity.sequence_time" } }
+        prior = p.event.at_ns
+        if p.sequence == base + out.ready.len() && p.event.at_ns <= until_ns {
+            out.ready.push(p.event)
+        } else {
+            out.waiting.push(p)
+        }
+    }
+    out
+}
+
+pub struct ParityAuthority {
+    priv epoch: u64
+    priv base: u64
+    priv start_ns: u64
+    priv world: ParityWorld
+    priv primary: ParityChannel = ParityChannel { seat: .Primary }
+    priv secondary: ParityChannel = ParityChannel { seat: .Secondary }
+}
+
+pub fn ParityAuthority.new(epoch: u64, move world: ParityWorld)
+    -> ParityAuthority fails { floki_core.FlokiError } {
+    if epoch == 0 { fail .Invalid { field: "parity.epoch" } }
+    ParityAuthority { epoch, base: world.events.len(), start_ns: world.wall_ns, world: move world }
+}
+
+pub fn ParityAuthority.world(auth: ParityAuthority) -> view ParityWorld { auth.world }
+
+pub fn ParityAuthority.advance(
+    mut auth: ParityAuthority, to_ns: u64, primary: [ParityPacket], secondary: [ParityPacket],
+) -> u64 fails { floki_core.FlokiError } {
+    if to_ns < auth.world.wall_ns { fail .OutOfRange }
+    let a = parity_collect_batch(auth.primary, auth.epoch, auth.start_ns, to_ns, primary)?
+    let b = parity_collect_batch(auth.secondary, auth.epoch, auth.start_ns, to_ns, secondary)?
+    let merged = Vec.with_capacity<ParityEvent>(a.ready.len() + b.ready.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.ready.len() || j < b.ready.len() {
+        let ev = if j == b.ready.len() || (i < a.ready.len() && a.ready[i].at_ns <= b.ready[j].at_ns) {
+            i += 1
+            a.ready[i - 1]
+        } else {
+            j += 1
+            b.ready[j - 1]
+        }
+        ev.at_ns = std.num.max(ev.at_ns, auth.world.wall_ns)
+        merged.push(ev)
+    }
+    let ticks = auth.world.advance(to_ns, merged.view_of())?
+    for ev in a.ready { auth.primary.committed.push(ev) }
+    auth.primary.waiting = move a.waiting
+    for ev in b.ready { auth.secondary.committed.push(ev) }
+    auth.secondary.waiting = move b.waiting
+    ticks
+}
+
+pub fn ParityAuthority.cut(auth: ParityAuthority) -> Vec<u8> fails { floki_core.FlokiError } {
+    let save = auth.world.save(PARITY_SAVE_SCHEMA)?
+    let out = std.bytes.Bytes.with_capacity(save.len() + 64)
+    out.push_str(PARITY_SYNC_MAGIC)
+    out.push_u64_le(auth.epoch)
+    out.push_u64_le(auth.base)
+    out.push_bytes(save.view_of())
+    parity_seal(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub struct ParityReplica {
+    priv seat: ParitySeat
+    priv epoch: u64
+    priv base: u64
+    priv confirmed_ns: u64
+    priv prefix: u64
+    priv acknowledged: u64
+    priv pending: Vec<ParityPacket> = []
+    priv world: ParityWorld
+}
+
+pub fn ParityReplica.join(seat: ParitySeat, title_id: str, cut: [u8])
+    -> ParityReplica fails { floki_core.FlokiError } {
+    let raw = parity_unseal(cut, PARITY_SYNC_MAGIC)?
+    if raw.len() < 16 { fail .Invalid { field: "parity.cut" } }
+    let epoch = std.bytes.load_u64_le(raw, 0)
+    let base = std.bytes.load_u64_le(raw, 8)
+    if epoch == 0 { fail .Invalid { field: "parity.epoch" } }
+    let world = ParityWorld.load(raw[16..raw.len()], title_id)?
+    let prefix = world.events.len()
+    if base > prefix { fail .Invalid { field: "parity.prefix" } }
+    let ack: u64 = 0
+    for i in base..prefix {
+        let .Some(owner) = parity_seat_owner(world.events[i].input) else {
+            fail .Invalid { field: "parity.peer_event" }
+        }
+        if owner == seat { ack += 1 }
+    }
+    ParityReplica { seat, epoch, base, confirmed_ns: world.wall_ns, prefix, acknowledged: ack, world: move world }
+}
+
+pub fn ParityReplica.world(rep: ParityReplica) -> view ParityWorld { rep.world }
+pub fn ParityReplica.outbox(rep: ParityReplica) -> [ParityPacket] { rep.pending.view_of() }
+pub fn ParityReplica.confirmed_ns(rep: ParityReplica) -> u64 { rep.confirmed_ns }
+
+pub fn ParityReplica.send(mut rep: ParityReplica, event: ParityEvent)
+    -> ParityPacket fails { floki_core.FlokiError } {
+    if rep.pending.len() >= PARITY_REORDER_WINDOW { fail .OutOfRange }
+    if parity_seat_owner(event.input) != .Some(rep.seat) { fail .Invalid { field: "parity.seat" } }
+    let pkt = ParityPacket {
+        epoch: rep.epoch, seat: rep.seat, sequence: rep.acknowledged + rep.pending.len(), event,
+    }
+    let _ = rep.world.advance(event.at_ns, [event])?
+    rep.pending.push(pkt)
+    pkt
+}
+
+pub fn ParityReplica.reconcile(mut rep: ParityReplica, cut: [u8]) -> u64 fails { floki_core.FlokiError } {
+    let fresh = ParityReplica.join(rep.seat, rep.world.title_id, cut)?
+    if fresh.epoch != rep.epoch || fresh.base != rep.base ||
+        fresh.confirmed_ns < rep.confirmed_ns || fresh.prefix < rep.prefix ||
+        fresh.world.events.view_of()[0..rep.prefix] != rep.world.events.view_of()[0..rep.prefix] {
+        fail .Invalid { field: "parity.reconcile" }
+    }
+    let accepted: u64 = 0
+    for i in rep.prefix..fresh.prefix {
+        let ev = fresh.world.events[i]
+        if ev.at_ns < rep.confirmed_ns { fail .Invalid { field: "parity.history" } }
+        if parity_seat_owner(ev.input) != .Some(rep.seat) { continue }
+        if accepted >= rep.pending.len() { fail .Invalid { field: "parity.ack" } }
+        let expected = rep.pending[accepted].event
+        if expected.input != ev.input || ev.at_ns < expected.at_ns { fail .Invalid { field: "parity.ack" } }
+        accepted += 1
+    }
+    for i in accepted..rep.pending.len() {
+        let pkt = rep.pending[i]
+        let ev = pkt.event
+        ev.at_ns = std.num.max(ev.at_ns, fresh.confirmed_ns)
+        let _ = fresh.world.advance(ev.at_ns, [ev])?
+        fresh.pending.push(pkt)
+    }
+    let target = std.num.max(rep.world.wall_ns, fresh.confirmed_ns)
+    let _ = fresh.world.advance(target, [])?
+    rep = move fresh
+    accepted
+}
+
+@derive(Eq, std.Json)
+pub struct ParityRouteReport {
+    pub title_id: str
+    pub seed: u64
+    pub logic_ticks: u64
+    pub sim_ticks: u64
+    pub audio_frames: u64
+    pub respawns: u64
+    pub completions: u64
+    pub state_sha256: str
+    pub input_sha256: str
+    pub frame_sha256: str
+    pub pcm_sha256: str
+    pub max_abs_pcm16: u64
+}
+
+/// Deterministic 180-second two-player route exercising movement, pad axes,
+/// aiming, two recoveries, tied timestamps and four objective interactions.
+pub fn parity_reference_route() -> Vec<ParityEvent> {
+    [
+        ParityEvent { at_ns: 1_000_000_000, input: .Move { key_bit: 2, down: true } },
+        ParityEvent { at_ns: 1_000_000_000, input: .Look { dx: 12, dy: -4 } },
+        ParityEvent { at_ns: 12_000_000_000, input: .Interact },
+        ParityEvent { at_ns: 25_000_000_000, input: .Move { key_bit: 2, down: false } },
+        ParityEvent { at_ns: 30_000_000_000, input: .Pad(true) },
+        ParityEvent { at_ns: 35_000_000_000, input: .Stick { x: 16384, y: 24576 } },
+        ParityEvent { at_ns: 48_000_000_000, input: .Recover },
+        ParityEvent { at_ns: 60_000_000_000, input: .Interact },
+        ParityEvent { at_ns: 80_000_000_000, input: .Stick { x: 0, y: 0 } },
+        ParityEvent { at_ns: 85_000_000_000, input: .Pad(false) },
+        ParityEvent { at_ns: 95_000_000_000, input: .Move { key_bit: 1, down: true } },
+        ParityEvent { at_ns: 110_000_000_000, input: .Interact },
+        ParityEvent { at_ns: 125_000_000_000, input: .Recover },
+        ParityEvent { at_ns: 145_000_000_000, input: .Look { dx: -8, dy: 2 } },
+        ParityEvent { at_ns: 160_000_000_000, input: .Move { key_bit: 1, down: false } },
+        ParityEvent { at_ns: 170_000_000_000, input: .Interact },
+    ]
+}
+
+@overflow(wrap)
+priv fn parity_mix_block(
+    w: ParityWorld,
+    block_index: u64,
+    mut pcm: [u8; 3200],
+    mut pcm_hash: std.crypto.Sha256,
+    mut peak: u64,
+) {
+    let step_u64: u64 = 160 + (w.stage * 56) + (w.respawns * 24)
+    let step: u32 = step_u64.to_u32() & 0xFFFFu32
+    let mod_l: i32 = ((w.x_mm / 500) % 256).to_i32()
+    let mod_r: i32 = ((w.z_mm / 500) % 256).to_i32()
+    let p0: u32 = ((block_index * PARITY_AUDIO_PER_LOGIC_TICK * step_u64) & 0xFFFF).to_u32()
+    let p1: u32 = (p0 + step) & 0xFFFFu32
+    let p2: u32 = (p1 + step) & 0xFFFFu32
+    let p3: u32 = (p2 + step) & 0xFFFFu32
+
+    let phase_v = std.simd.u32x4.from_array([p0, p1, p2, p3])
+    let step4_v = std.simd.u32x4.splat((step * 4u32) & 0xFFFFu32)
+    let mask_ffff = std.simd.u32x4.splat(0xFFFFu32)
+    let mask_7fff = std.simd.u32x4.splat(0x7FFFu32)
+    let half_turn = std.simd.u32x4.splat(0x8000u32)
+    let shift3 = std.simd.u32x4.splat(3u32)
+    let shift16 = std.simd.u32x4.splat(16u32)
+    let bias_v = std.simd.i32x4.splat(2048i32)
+    let mod_l_v = std.simd.i32x4.splat(mod_l)
+    let mod_r_v = std.simd.i32x4.splat(mod_r)
+    let zero_i = std.simd.i32x4.splat(0i32)
+    let peak_v = std.simd.i32x4.splat(peak.to_i32())
+
+    let i: u64 = 0
+    while i < PARITY_AUDIO_PER_LOGIC_TICK {
+        let q_u = (phase_v & mask_7fff) >> shift3
+        let q_i = std.simd.i32x4.from_u8_bits(std.simd.u32x4.to_u8_bits(q_u))
+        let up = std.simd.i32x4.wrapping_sub(q_i, bias_v)
+        let dn = std.simd.i32x4.wrapping_sub(bias_v, q_i)
+        let tri = std.simd.i32x4.select(phase_v < half_turn, up, dn)
+        let l = std.simd.i32x4.wrapping_add(tri, mod_l_v)
+        let r = std.simd.i32x4.wrapping_sub(mod_r_v, tri)
+        let al = std.simd.i32x4.max(l, std.simd.i32x4.wrapping_sub(zero_i, l))
+        let ar = std.simd.i32x4.max(r, std.simd.i32x4.wrapping_sub(zero_i, r))
+        peak_v = std.simd.i32x4.max(peak_v, std.simd.i32x4.max(al, ar))
+        let lu = std.simd.u32x4.from_u8_bits(std.simd.i32x4.to_u8_bits(l)) & mask_ffff
+        let ru = std.simd.u32x4.from_u8_bits(std.simd.i32x4.to_u8_bits(r)) & mask_ffff
+        let packed = lu | (ru << shift16)
+        std.simd.u32x4.store(packed, mut pcm, i * 4)
+        phase_v = std.simd.u32x4.wrapping_add(phase_v, step4_v) & mask_ffff
+        i += 4
+    }
+    let pk = std.simd.i32x4.to_array(peak_v)
+    let block_peak = std.num.max(std.num.max(pk[0], pk[1]), std.num.max(pk[2], pk[3])).to_u64()
+    if block_peak > peak { peak = block_peak }
+    pcm_hash.update(pcm)
+}
+
+priv fn parity_record_frame(w: ParityWorld, tick_index: u64, mut frame_buf: [u8; 48], mut frame_hash: std.crypto.Sha256) {
+    std.bytes.store_u64_le_slice(mut frame_buf, 0, tick_index)
+    std.bytes.store_u64_le_slice(mut frame_buf, 8, w.x_mm.to_u64())
+    std.bytes.store_u64_le_slice(mut frame_buf, 16, w.z_mm.to_u64())
+    std.bytes.store_u64_le_slice(mut frame_buf, 24, w.yaw_mdeg.to_u64())
+    std.bytes.store_u64_le_slice(mut frame_buf, 32, w.stage)
+    std.bytes.store_u64_le_slice(mut frame_buf, 40, w.respawns)
+    frame_hash.update(frame_buf)
+}
+
+priv fn parity_run_cadence(title_id: str, seed: u64, deltas: [u64])
+    -> ParityRouteReport fails { floki_core.FlokiError } {
+    let world = ParityWorld.new(title_id, seed)?
+    let route = parity_reference_route()
+    let frame_hash = std.crypto.Sha256.new()
+    let pcm_hash = std.crypto.Sha256.new()
+    let pcm_buf: [u8; 3200] = [0; 3200]
+    let frame_buf: [u8; 48] = [0; 48]
+    let peak: u64 = 0
+    let cursor: u64 = 0
+    let step_idx: u64 = 0
+    let rendered_blocks: u64 = 0
+
+    while world.wall_ns < PARITY_ROUTE_END_NS {
+        let dt = deltas[step_idx % deltas.len()]
+        let cut = std.num.min(world.wall_ns + dt, PARITY_ROUTE_END_NS)
+        let first = cursor
+        while cursor < route.len() && route[cursor].at_ns <= cut { cursor += 1 }
+        let before = world.logic_ticks
+        let _ = world.advance_with(cut, route.view_of()[first..cursor], { snap, tick_idx =>
+            parity_record_frame(snap, tick_idx, mut frame_buf, mut frame_hash)
+            parity_mix_block(snap, tick_idx, mut pcm_buf, mut pcm_hash, mut peak)
+            rendered_blocks += 1
+        })?
+        if world.logic_ticks < before { fail .Invalid { field: "parity.clock_regress" } }
+        step_idx += 1
+    }
+
+    if world.logic_ticks != PARITY_ROUTE_LOGIC_TICKS ||
+        world.sim_ticks != PARITY_ROUTE_SIM_TICKS ||
+        world.audio_frames != PARITY_ROUTE_AUDIO_FRAMES ||
+        rendered_blocks != PARITY_ROUTE_LOGIC_TICKS ||
+        world.respawns != 2 || world.completions != 1 {
+        fail .Invalid { field: "parity.route_counts" }
+    }
+
+    ParityRouteReport {
+        title_id: title_id.clone(), seed,
+        logic_ticks: world.logic_ticks, sim_ticks: world.sim_ticks, audio_frames: world.audio_frames,
+        respawns: world.respawns, completions: world.completions,
+        state_sha256: origin_digest(world.state_bytes().view_of()),
+        input_sha256: origin_digest(world.input_bytes().view_of()),
+        frame_sha256: std.enc.hex_32(frame_hash.finish()),
+        pcm_sha256: std.enc.hex_32(pcm_hash.finish()),
+        max_abs_pcm16: peak,
+    }
+}
+
+/// Verify the full 180-second route across uniform, irregular, 144 Hz and NTSC
+/// 30000/1001 cadences, two-player replica convergence, and schema-2 save round-trip.
+pub fn verify_parity_route_180s(title_id: str, seed: u64)
+    -> ParityRouteReport fails { floki_core.FlokiError } {
+    let uniform = parity_run_cadence(title_id, seed, [100_000_000])?
+    let irregular = parity_run_cadence(
+        title_id, seed, [9_000_000, 34_000_000, 7_000_000, 50_000_000],
+    )?
+    let rate_144hz = parity_run_cadence(
+        title_id, seed, [6_944_444, 6_944_444, 6_944_445],
+    )?
+    let rate_ntsc = parity_run_cadence(
+        title_id, seed, [33_366_667, 33_366_667, 33_366_666],
+    )?
+    if uniform != irregular || uniform != rate_144hz || uniform != rate_ntsc {
+        fail .Invalid { field: "parity.cadence_drift" }
+    }
+
+    let auth = ParityAuthority.new(1, ParityWorld.new(title_id, seed)?)?
+    let start_cut = auth.cut()?
+    let p1 = ParityReplica.join(.Primary, title_id, start_cut.view_of())?
+    let p2 = ParityReplica.join(.Secondary, title_id, start_cut.view_of())?
+    for ev in parity_reference_route() {
+        match parity_seat_owner(ev.input) {
+            .Some(.Primary) => { let _ = p1.send(ev)? },
+            .Some(.Secondary) => { let _ = p2.send(ev)? },
+            .None => fail .Invalid { field: "parity.route_seat" },
+        }
+    }
+    let m1 = p1.outbox().len()
+    let m2 = p2.outbox().len()
+    let ticks = auth.advance(PARITY_ROUTE_END_NS, p1.outbox(), p2.outbox())?
+    let end_cut = auth.cut()?
+    if ticks != PARITY_ROUTE_LOGIC_TICKS ||
+        p1.reconcile(end_cut.view_of())? != m1 || p2.reconcile(end_cut.view_of())? != m2 ||
+        !p1.outbox().is_empty() || !p2.outbox().is_empty() ||
+        origin_digest(auth.world().state_bytes().view_of()) != uniform.state_sha256 ||
+        p1.world().state_bytes() != auth.world().state_bytes() ||
+        p2.world().state_bytes() != auth.world().state_bytes() {
+        fail .Invalid { field: "parity.two_player_convergence" }
+    }
+
+    let saved = auth.world().save(PARITY_SAVE_SCHEMA)?
+    let reloaded = ParityWorld.load(saved.view_of(), title_id)?
+    if reloaded.state_bytes() != auth.world().state_bytes() ||
+        reloaded.input_bytes() != auth.world().input_bytes() {
+        fail .Invalid { field: "parity.save_roundtrip" }
+    }
+    uniform
+}

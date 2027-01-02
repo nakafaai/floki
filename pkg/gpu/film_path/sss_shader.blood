@@ -1,0 +1,107 @@
+namespace floki_gpu
+
+// PBRT v4 ch. 11, 14.2 and 15 (volume scattering and GPU transport).
+// Christensen & Burley, Approximate Reflectance Profiles for Efficient
+// Subsurface Scattering (2015), and Chiang, Kutz & Burley, Practical and
+// Controllable Subsurface Scattering for Production Path Tracing (2016),
+// eqs. 1-3. Use their normalized diffusion controls, then trace the actual
+// finite solid. One independent walk per band needs no spectral MIS.
+priv fn film_path_sss_source() -> str {
+    """
+    // GGX visible normal in the local frame (Heitz 2018), matching
+    // floki_render.sample_ggx_vndf. Only the entry surface is rough.
+    float3 filmEntryNormal(float3 n, float3 view, float roughness, float2 uv) {
+        float3 up = abs(n.z) < 0.9f ? float3(0,0,1) : float3(0,1,0);
+        float3 x = normalize(cross(up, n));
+        float3 y = cross(n, x);
+        float alpha = max(0.001f, roughness * roughness);
+        float3 v = normalize(float3(alpha * dot(view, x), alpha * dot(view, y), dot(view, n)));
+        float3 t = dot(v.xy, v.xy) > 0.0f ? normalize(float3(-v.y, v.x, 0)) : float3(1,0,0);
+        float phi = 6.28318530718f * uv.y;
+        float2 p = sqrt(uv.x) * float2(cos(phi), sin(phi));
+        p.y = lerp(sqrt(saturate(1.0f - p.x * p.x)), p.y, 0.5f * (1.0f + v.z));
+        float3 h = t * p.x + cross(v, t) * p.y + v * sqrt(saturate(1.0f - dot(p, p)));
+        return normalize(alpha * (x * h.x + y * h.y) + n * max(0.0f, h.z));
+    }
+
+    // One-object transport. An intervening solid occludes the emitter.
+    float3 filmEmitter(float3 start, float3 axis, uint optics) {
+        FilmHit light = filmTrace(start, axis, 0.0f, optics);
+        return light.row == 0u ? light.radiance : float3(0.0f);
+    }
+
+    float filmSubsurfaceBand(float3 start, float3 axis, uint material, uint optics,
+        uint band, float albedo, float mfp, float ior, uint scramble, uint sequence, out float diffuse) {
+        float weight = 1.0f;
+        bool scattered = false;
+        diffuse = 0.0f;
+        [loop] for (uint eventIndex = 0u; eventIndex < ${FILM_PATH_SSS_EVENTS}u; ++eventIndex) {
+            uint dim = 7u + 4u * eventIndex;
+            FilmHit hit = filmTrace(start, axis, 0.0f, optics);
+            if (hit.row == 0u || source[hit.row].x != material) return 0.0f;
+            float flight = -mfp * log(1.0f - filmRand(scramble, sequence, dim));
+            if (flight < hit.distance) {
+                start += flight * axis;
+                weight *= albedo;
+                if (weight == 0.0f) return 0.0f;
+                scattered = true;
+                float z = 2.0f * filmRand(scramble, sequence, dim + 1u) - 1.0f;
+                float phi = 6.28318530718f * filmRand(scramble, sequence, dim + 2u);
+                float r = sqrt(saturate(1.0f - z * z));
+                axis = float3(r * cos(phi), r * sin(phi), z);
+                continue;
+            }
+            float3 n = normalize(asfloat(source[hit.row].yzw));
+            float c = dot(axis, n);
+            if (c <= 0.0f) return 0.0f;
+            float air2 = 1.0f - ior * ior * saturate(1.0f - c * c);
+            float air = sqrt(saturate(air2));
+            float power = filmPower(air, ior, 1.0f, 0.0f, 1.0f);
+            if (air2 <= 0.0f || filmRand(scramble, sequence, dim + 3u) < power) {
+                axis = normalize(reflect(axis, n));
+                start = filmSurfaceOrigin(hit, -n);
+                continue;
+            }
+            // Air on both ends cancels the two radiance index factors.
+            axis = normalize(ior * axis + (air - ior * c) * n);
+            float value = weight * filmEmitter(filmSurfaceOrigin(hit, n), axis, optics)[band];
+            diffuse = scattered ? value : 0.0f;
+            return value;
+        }
+        // Unresolved throughput is never counted as escaped light.
+        return 0.0f;
+    }
+
+    void filmSubsurface(inout FilmSample s, FilmHit hit, float3 axis,
+        uint base, uint optics, uint scramble, uint sequence) {
+        uint material = source[hit.row].x;
+        uint row = base + material * ${FILM_PATH_MATERIAL_ROWS}u;
+        float4 paint = asfloat(source[row]);
+        float4 medium = asfloat(source[row + 1u]);
+        float3 a = paint.xyz;
+        s.albedo = a;
+        float3 n = s.normal;
+        if (dot(axis, n) >= 0.0f) return;
+        float2 uv = float2(filmRand(scramble, sequence, 4u), filmRand(scramble, sequence, 5u));
+        float3 h = filmEntryNormal(n, -axis, paint.w, uv);
+        float cosH = saturate(-dot(axis, h));
+        float ior = medium.w;
+        if (filmRand(scramble, sequence, 6u) < filmPower(cosH, ior, 1.0f, 0.0f, 1.0f)) {
+            float3 reflected = normalize(reflect(axis, h));
+            if (dot(reflected, n) > 0.0f) s.beauty = filmEmitter(filmSurfaceOrigin(hit, n), reflected, optics);
+            return;
+        }
+        float3 inward = normalize(refract(axis, h, 1.0f / ior));
+        if (dot(inward, n) >= 0.0f) return;
+        float3 albedo = 1.0f - exp(a * (-5.09406f + a * (2.61188f - 4.31805f * a)));
+        float3 mfp = medium.xyz * (1.9f - a + 3.5f * (a - 0.8f) * (a - 0.8f));
+        float3 start = filmSurfaceOrigin(hit, -n);
+        [loop] for (uint band = 0u; band < 3u; ++band) {
+            float diffuse;
+            s.beauty[band] = filmSubsurfaceBand(start, inward, material, optics, band,
+                albedo[band], mfp[band], ior, scramble, sequence, diffuse);
+            s.diffuse[band] = diffuse;
+        }
+    }
+    """
+}

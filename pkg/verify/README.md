@@ -16,6 +16,28 @@ Use [preflight](preflight.blood) to inspect a scene before producing media. The 
 
 Use [After Rain](../../docs/after-rain.md#check-the-take-and-a-later-delivery) to check solver drift, missing presentation intervals and differences from the continuous stereo reference.
 
+## Check continuity before rendering
+
+The [film host lint pass](../film_host/README.md#lint-before-rendering) runs on the CPU. For a direct check, create one [`floki_verify.kinematic.Track`](kinematic/continuity.blood) per stable entity and shutter phase with its ID and display rate in frames per second. Feed `step` consecutive absolute frame numbers, including hidden samples. Each callback receives the ID, frame, defect, measurement and threshold. Resolve `code.name()` and `code.fix()` when writing the report.
+
+The four-slot ring compares positions in metres, forward directions on the unit sphere and effective opacity. A shot cut belongs to its incoming frame and restarts the motion history. Invalid inputs and gaps discard stale history. The following limits are editorial defaults.
+
+| Finding | Measurement and trigger |
+| --- | --- |
+| `PopIn`, `PopOut` | Effective opacity goes between zero and at least 0.95 in one frame outside a cut. |
+| `FadeCut` | A partial fade changes at a cut or jumps by more than 0.5 in a frame. |
+| `Teleport` | Speed exceeds 120 m/s. |
+| `Jump` | Constant-acceleration prediction misses by more than a quarter of the larger adjacent bounding diameter plus 120 m/s³ times the cubed frame duration. |
+| `Snap` | The forward-vector angle exceeds π/3 radians in one frame. |
+| `Jiggle` | Successive displacements reverse twice and all three lengths exceed both 1 mm and 1% of the larger adjacent diameter. |
+| `ShutterStrobe` | Three alternating brightness changes of at least 0.10 from a darker level below 0.80 span a cycle of at least 3 Hz. Holds count toward the period. Rapid cuts can also flash. |
+| `NonFinite`, `InvalidSample` | A non-finite value or invalid input domain counts as one error against a zero allowance. |
+| `WcagContrast` | The [overlay check](kinematic/wcag.blood) linearizes display sRGB and compares the unrounded [WCAG 2.1 ratio](https://www.w3.org/TR/WCAG21/#contrast-minimum) against 4.5 for normal text or 3 for large text and UI. |
+
+The flash check screens authored luminance. It cannot certify final pixels, flashing area or red flashes. The [native tests](kinematic/continuity_tests.blood) cover cuts, exact thresholds, generated trajectories and a zero-allocation budget for ring steps and overlay checks.
+
+The host also applies [`AudioGate`](verify.blood) to the complete [BS.1770-4 meter](../audio/meter.blood) result. The inclusive limits are -24 through -12 LUFS, at most -1 dBTP and zero clipped samples. The [signal checks](../audio/signal/breaks.blood) inspect a continuous 10 ms RMS envelope for breaks and silence holes.
+
 ## Check the edit clock
 
 Run `blood --frozen --read-only-store test pkg/verify/clock_properties_tests.blood` after the workspace check. The [clock properties](clock_properties_tests.blood) use the upstream `verify` test dependency. They compare 30000/1001 fps against exact 48 kHz sample boundaries, join adjacent partitions at fractional rates and recover sample offsets from Rainlight's speed ramps. Each test has a fixed seed and 512 trials.
@@ -77,3 +99,12 @@ Supply CPU and GPU timestamps on a common calibrated nanosecond clock. `record_g
 The bounded frame history (`FrameProfileSnapshot`) supports exact integer nearest-rank percentiles and floating-point means via `zone_stats` and `frame_stats`. Use `detect_budget_violations` for 120 FPS, 60 FPS or per-zone limits. `export_chrome_trace_json` writes Chrome Trace Event Format JSON with a `u64` thread ID so worker IDs plus one remain distinct from the main thread (zero).
 
 Run `blood --frozen test pkg/verify/profiler_tests.blood` to verify nested self-time invariants, stack error rejection, percentile accuracy, budget alerts, ring-buffer wraparound and Chrome Trace JSON decoding.
+
+## Game benchmarks and title-independent parity
+
+The `pkg/verify/game/` subfolder keeps generic game performance and parity verification decoupled from Tide Tower while staying within `pkg/verify`'s folder ceiling.
+
+- **H02 ABBA game benchmark harness and hardware physics roofline** ([bench.blood](game/bench.blood), [roofline.blood](game/roofline.blood), [workloads.blood](game/workloads.blood), [bench_tests.blood](game/bench_tests.blood), [roofline_tests.blood](game/roofline_tests.blood)): Implements PresentMon/FrameView-style nearest-rank frametime percentiles (`first_frame_ns`, `p50_ns`, `p95_ns`, `p99_ns`, `max_ns`), memory footprints (`ram_bytes`, `vram_bytes`), streaming hitches (`load_hitch_ns`), edit-to-play latency (`edit_to_play_ns`), hot-path allocation and buffer-copy counters, theoretical hardware physics bounds (`HardwareBound`, `RooflineMetrics`, `GameAbbaRooflineReport` covering 240 Hz 4,166,667 ns tick, 120 Hz 8,333,333 ns frame, 60 Hz 16,666,667 ns frame, memory bandwidth utilization, bytes per tick, cycles per entity, and strict zero-allocation `@budget(max_heap_allocs: 0)` checks), and strict `A1-B1-B2-A2` ABBA drift/regression evaluation across the three H01 gameplay archetypes (`Grid2D`, `RoomDoor3D`, `Fleet32`), 48 kHz stereo audio mixing (`AudioMix48k`), and cooked asset streaming (`CookedAssetStream`). CPU runs report `vram_bytes = 0` explicitly and touch no GPU device.
+- **E04 title-independent parity suite** ([parity.blood](game/parity.blood), [route.blood](game/route.blood), [bundle.blood](game/bundle.blood), [parity_tests.blood](game/parity_tests.blood)): Verifies every functional contract previously tied to Tide Tower without referencing any Tide title, map, recording or executable: two-player authority/replica ordering, epoch/seat/host-only rejection and convergence, schema-2 `IdentitySnapshot` save round-trip and tamper/forged-state/version/cross-title rejection, focus/resize/controller/pause/device-loss (`DeviceLost` and `DeviceRestored`) and reload control-release transitions, full 180-second (43,200 ticks at 240 Hz and 8,640,000 stereo sample frames at 48 kHz) cadence-invariant route/frame/PCM digests across uniform, irregular, 144 Hz and NTSC 30000/1001 pumps with zero-alloc tick/audio hot-path budgets, and distribution bundle launch identity plus fail-safe five-phase atomic update/rollback cycles.
+
+Run `blood --frozen --read-only-store test pkg/verify/game --engine native` for CPU-only verification. Hardware GPU ABBA measurements remain separate.

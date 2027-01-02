@@ -45,6 +45,118 @@ The [report checks](encode_receipt.blood) bind each completed pair to its reques
 
 The [GPU manifest](package.blood) compiles zero C or Objective-C sources (`only_blood_sources: true`), uses the Blood `abi` package to derive HLSL declarations for the scalar scene, surface and light records, and imports [`floki_visibility`](../visibility/README.md) for the Pass 1 3D per-pixel visibility ABI ([visibility bridge](visibility_bridge.blood) and [parity checks](visibility_parity_tests.blood)). The [active Pure Blood driver](driver.blood) (`GpuSession` and `GpuHost`) dispatches directly to Pure Blood D3D12/NVENC (`DxFrameRenderer` and `DxFrameEncoder`), Apple Metal/VideoToolbox (`apple_probe.Renderer` and `apple_probe.FrameEncoder`), and Vulkan 1.4 (`vk_probe.VkFrameRenderer`). The [Vulkan backend guide](vulkan/README.md) describes offline SPIR-V shader preparation and runtime requirements. The APIs below generate new programs offline. Device execution requires a separate integration test.
 
+## Reorder a bounce and resample lighting
+
+The [integrator](integrator/shaders.blood) exposes standalone compute programs
+and CPU reference operations in `floki_gpu.integrator`. The film renderer
+does not dispatch them automatically. Run
+`blood --frozen test pkg/gpu/integrator --engine native --show-output`
+for deterministic measurements without opening an adapter.
+
+### Coherent ray batches
+
+Use [`Bounce.key`](integrator/ser_reorder.blood) with a 16-bit material,
+4-bit BSDF, 3-bit lobe, 8-bit roughness bucket, nonzero direction and
+two 8-bit screen cell coordinates. The hit bit separates the environment.
+Directions use octahedral projection and cells use Morton order. Call
+`reorder` with two distinct, equal-length index buffers. Keep payloads
+and random streams indexed by the original ray ID. The CPU sort makes
+eight stable byte passes and needs 8 bytes of key and 8 bytes of index
+storage per ray, plus a 1,024-byte histogram. [Warp tests](integrator/ser_reorder_tests.blood)
+count distinct shader tuples per 32 active lanes. That metric cannot
+predict device occupancy or execution time.
+
+For the [portable GPU sort](integrator/radix_kernels.blood), start with
+`serEncode` or supply keys directly. Encoding reads a 32-byte record
+with four uint fields (material, BSDF, lobe, roughness), three direction
+floats and one uint with cell X and Y in the lowest two bytes and hit
+in bit 31. It writes one 8-byte key. Bind this output as the keys input
+after a barrier. For each radix digit dispatch
+`serHistogram`, `serPrefix`, then `serScatter` for shifts 0 through 60
+in increments of four. Use 128 lanes and round up to full groups. Prefix
+uses **one** group. Insert a buffer barrier between dispatches, then swap
+index buffers after each scatter. Shift zero uses identity order. Reserve
+64 bytes of bin storage per group. For each digit the two ray passes read
+two keys, read two indices (zero on the first digit), read one bin offset
+and write one index per ray. That is 504 logical bytes per ray over 16
+digits plus 256 bytes per group per digit for histogram and prefix traffic.
+Actual cache and DRAM traffic depends on the device.
+
+On DXR 1.2 with Shader Model 6.9, [`dxr_ser_library()`](integrator/radix_kernels.blood)
+emits a separate ray-generation shader with a hit object and a coherence
+hint. Bind the acceleration structure, rays and low/high keys at t0 to t2,
+and radiance at u0. Supply matching hit and miss shaders with a float4
+payload. The driver may ignore the reorder hint.
+
+### Direct and indirect reservoirs
+
+1. For [direct light](integrator/restir_di.blood), call `DiReservoir.initial`
+   with the light count and a visible target evaluator. It draws 32 uniform
+   light and UV proposals and retains one sample. For [indirect light](integrator/restir_gi.blood),
+   initialize `GiReservoir` from one traced bounce and its solid-angle PDF.
+   The secondary radiance must be valid in each reconnected direction.
+2. Select [`Neighborhood.temporal`](integrator/neighborhood.blood) with
+   previous minus current motion in pixels, then call `reuse` on the fresh
+   reservoir. Use unit geometric normals and positive linear depth. A
+   normal dot product below 0.9 or relative depth change above 5% rejects
+   history. Temporal confidence saturates at 20. Retain the temporal result
+   as next frame's history.
+3. Use `Neighborhood.spatial` with three to five rotated disk taps and
+   immutable temporal buffers for both local and neighboring inputs.
+   Write to a separate destination. Multiply the selected RGB integrand
+   by `final_weight`. A zero weight denotes no usable sample.
+
+Pairwise MIS averages one balance estimate per accepted neighbor. At
+sample x, the two densities are proportional to `M_r p_r(x) J` and
+`K M_q p_q(x)` for K pairs. Evaluate both directions, including occlusion.
+Black draws retain confidence. Invalid shifts give the receiver the entire
+pair weight at that point. The GI determinant is the receiver-to-source
+ratio of projected solid angle per unit secondary area, accepted in
+[1/32, 32]. Reset history on changes to light identities, occluders or
+secondary radiance unless the evaluator can reconstruct both domains.
+Keep the canonical proposal's support complete.
+
+| Structured record | Stride | Temporal read + write | Spatial read + write, K = 4 |
+| --- | ---: | ---: | ---: |
+| SerRayKey | 8 B | n/a | n/a |
+| DiReservoir | 32 B | 96 B | 192 B |
+| GiReservoir | 64 B | 192 B | 384 B |
+
+Use 64-byte-aligned buffer starts. These scalar layouts have 4-byte ABI
+alignment. Including the initial write gives 320 and 640 logical reservoir
+bytes per pixel respectively, excluding surfaces, light data, visibility
+queries and final shading. The [ABI tests](integrator/shaders_tests.blood)
+check scalar order and array strides.
+
+### Compile and bind the compute passes
+
+Use `shaders(.Hlsl)` with Shader Model 6.6 and DXR 1.1 inline queries or
+`shaders(.Metal)` with Metal 3.1. The [lighting kernels](integrator/reservoir_kernels.blood)
+use 64 lanes, one pixel per thread. Dispatch `diInitial`, `diTemporal` and
+`diSpatial` in order. Supply first-bounce records for `giTemporal`, then run
+`giSpatial`. Synchronize each producer before its consumers. Use a fresh
+frame seed and stable opaque triangle geometry. These kernels use unit
+Lambertian reflectance. Emitters have a corner position, scalar power and
+two spanning vectors. Zero vectors denote a point intensity. Otherwise
+power is emitted radiance and the cross product gives oriented area.
+
+| Inputs | HLSL | Metal buffer |
+| --- | --- | --- |
+| Frame words (width, height, seed, taps, lights, rays, shift, reserved) | b0 | 0 |
+| SER features, encoded keys | t11, u4 | 1, 2 |
+| SER keys, input indices, output indices, bins | t0, t1, u0, u1 | 1, 2, 3, 4 |
+| Scene, receivers, source surfaces, backward motion | t2 to t5 | 1 to 4 |
+| Emitters | t6 | 9 |
+| DI local, sources, output | t7, t8, u2 | 6, 7, 8 |
+| GI local, sources, output | t9, t10, u3 | 6, 7, 8 |
+
+[Direct tests](integrator/restir_di_tests.blood) enumerate disjoint visibility
+and compare 128 point lights with uniform, power and mixture sampling.
+[Indirect tests](integrator/restir_gi_tests.blood) compare cosine path tracing
+with reuse against a half-disk integral. One retained sample still costs
+multiple proposals and visibility queries. Report MSE independently of
+frame time and compare initial RIS as well as the one-draw baselines.
+
 ## Run a solver on Direct3D 12
 
 On Win64, pass a sealed DXIL [solver plan](solver/dispatch.blood) and a [`DxQueryRequest`](dx_query.blood) to [`solver_windows(request, plan)`](solver/direct3d/dispatch.blood). Select the reserved hardware adapter by index, set a buffer budget and a timeout from 1 to 60,000 milliseconds, and explicitly set `allow_hardware`. The default request refuses execution. The compute device must support Shader Model 6.6.
@@ -189,9 +301,13 @@ The [shader](film_path/transport.blood) shares the primary hit and random draws 
 
 See the [small prism tests](film_path/optics_tests.blood) for procedural inputs and a Snell-law check on the packed exit facet. Run `blood --frozen test pkg/gpu/film_path/optics_tests.blood --engine native` offline. This checks inputs and the predicted separation at the disk. Device execution, high-sample comparison and benchmark acceptance require separate evidence.
 
+## Plan subsurface scattering on DXR
+
+Give each closed convex solid a separate `FilmPathSubsurface` material with a diffusion distance in metres and the interface IOR. Use the base color for apparent albedo. Keep the bounding boxes separated along at least one axis. The [skin and wax guide](../../docs/skin-wax.md) explains how the [shader](film_path/sss_shader.blood) traces light through each solid and how to inspect the results.
+
 ## Admit film path shader artifacts offline
 
-The [film path](film_path) folder defines the generic DXR and Vulkan ray-query film path contracts and their reviewed offline compiler artifacts. [artifact.blood](film_path/artifact.blood) pins the Slang 2026.24.2 (dxil, `sm_6_6`, precise row-major) reflection JSON (6,884 bytes, BLAKE3 `ce945b45f22ccdb4017ac82a190ab8dfe9329fc8b6f7b738954a76881627f9b5`) and DXIL (18,528 bytes, BLAKE3 `d98b306aad87e31fd4ae6209a62db7dea2f86b7275e5c73d903da31180c957d9`) for `film_path_slang()`. The function `inspect_film_path(reflection, dxil)` checks the emitted source digest, exact reflection bytes and schema, container structure, and exact DXIL length and digest before returning a `FilmPathShader` receipt, failing with `FilmPathShaderFault` (`SourceMismatch`, `InvalidDxil`, `InvalidReflection`).
+Use [film_path_dxr_identity](film_path/artifact.blood) to check which DXIL build the engine accepts. `inspect_film_path(reflection, dxil)` checks the [generated Slang source](film_path/shader.blood), the complete reflection record and the DXIL container against that build. Compile with Slang 2026.24.2 using the arguments from `film_path_dxr_emission()`.
 
 [vulkan_artifact.blood](film_path/vulkan_artifact.blood) pins the Slang 2026.24.2 SPIR-V 1.6 ray-query module (11,540 bytes, BLAKE3 `a36d5408e23b9df42dee89bd799eb2554f46a4073b4cd2de564f17099cca64b7`) and reflection JSON (13,726 bytes, BLAKE3 `7bcac7800f32cfed2bdea294dd03f05245795d7cbd120a4baebe1df3905387fe`). `inspect_vulkan_film(source, reflection, spirv)` checks the generated source, reflection, exact module bytes and a closed SPIR-V envelope: version 1.6, one `flokiCompute` GLCompute entry with LocalSize 8 by 8 by 1, `SPV_KHR_ray_query`, capability 4472, ray query init and proceed instructions, and exactly one descriptor set zero binding for each of the seven slots; it returns a `ShaderReceipt` and `check_vulkan_film_artifact` delegates to it.
 
@@ -315,6 +431,51 @@ The [surface program](film_relief_program.blood) interpolates this chart on prim
 Add up to twelve [local lights](../film/scene.blood) to `FilmScene.lamps`. Give each source a position, radius and linear intensity. Aim its unit direction from the lamp into the scene. The beam fades from the inner direction cosine out to the smaller outer cosine. Both default to -1 for a bare bulb. [Camera rays](film_practical.blood) also sample scattered light along the visible segment for lamps with positive `scatter`. The finite shadow ray ends one radius before the source. Keep the luminous housing inside that radius and opaque shades outside it.
 
 An optional [cloud bank](film_clouds.blood) uses a base altitude, depth, horizontal scale and wind displacement in metres. Advect the displacement with the shutter clock. The eight density samples estimate single scattering with a sunward density probe. The local volume still supplies nearby mist, spray and smoke.
+
+## Layered optics and heterogeneous volumes
+
+These procedural Blood APIs are independent of film scene serialization and the film path integrator. The caller supplies unit directions pointing away from the shading point, in the local frame with positive view z. Run `blood --frozen test pkg/gpu/optics --engine native` for the CPU physics and shader source checks.
+
+Build [GgxLut.new()](optics/ggx_multiscatter.blood) once and share it across materials. The GGX slope width is `max(0.001, roughness²)`. The first 257 rows of the float buffer store directional single-scatter albedo. Column and row coordinates are the cube roots of the view cosine and normalized slope width. The final row contains cosine-weighted averages. Use the Turquin gain or the reciprocal Kulla-Conty lobe for a given interface. The latter takes the channel's hemispherical Fresnel average.
+
+Call [OpenPbrMaterial.prepare()](optics/openpbr.blood) when authoring parameters change. This isotropic [OpenPBR 1.0](https://github.com/AcademySoftwareFoundation/OpenPBR/tree/v1.0) closure combines [Zeltner LTC fuzz](https://github.com/tizian/ltc-sheen), an absorbing GGX coat, metal, dielectric reflection, energy-preserving Oren-Nayar diffuse and thin-wall transmission. It uses exact conductor Fresnel with n fixed at one and k derived from normal reflectance. The ideal reflector uses Kulla-Conty. Finite conductors use the smaller of the two directional Turquin gains for reciprocity. A conservative Fresnel envelope reserves energy for each interface, so a layered white surface can return less than unity. The local subsurface exit contribution is included in `value` and also exposed in `subsurface` for replacement by spatial transport.
+
+[OpenPbr.sample](optics/importance.blood) takes three independent uniform variates in [0, 1). Multiply the returned value by `abs(wi.z) / pdf` for a nonzero density. Use `OpenPbr.evaluate` for a supplied direction. The PDF covers both hemispheres and includes both preimages of folded visible-normal reflections.
+
+[ThinFilm.reflectance](optics/thin_film.blood) takes exterior cosine and wavelength in nm. Set `k_base` to zero for a dielectric or supply the positive extinction coefficient of a conductor. `acescg` integrates the unpolarized Airy sum from 380 through 780 nm. The [observer](optics/observer.blood) uses the [CIE 1931 two-degree functions](https://doi.org/10.25039/CIE.DS.xvudnb9b) at 1 nm, linearly interpolated D60 at 5 nm, trapezoidal endpoints and the [XYZ to AP1 matrix](../color/spaces.blood). Each channel is normalized by its response to a perfect reflector. The prepared surface stores 1,025 incidence samples and their reverse cumulative maxima.
+
+[MajorantGrid3D.new](optics/air3d_volume.blood) accepts the lower corner, cell widths, dimensions and x-fastest cells. Bound the world-space density callback everywhere in each cell by `sigma_max` in inverse world units. A zero bound means vacuum. `free_flight` returns the distance from the first endpoint or a miss. `transmittance` supports ordinary ratio tracking, residual tracking with constant `sigma_c`, and the leave-one-out U-statistic. Keep estimates above one when the control overshoots. Clipping them biases the mean. For `Air3DPhase`, use asymmetries strictly between -1 and 1 and a backward mixture fraction in [0, 1].
+
+[optics_shader](optics/shaders.blood) emits a library for Slang SM 6.6 or Metal 3.1. Supply an entry point and bind the following buffers. Compilation alone does not establish device parity.
+
+| Producer | Buffer layout | Device use |
+| --- | --- | --- |
+| `GgxLut.upload` | 257 × 258 floats | `opEnergy`, `opEvaluate` |
+| `OpenPbr.upload` | Eight float4 lanes, 128 bytes | `opSample`, `opEvaluate` |
+| `OpenPbr.angles` | 2 × 1,025 float4, dielectric RGB and coat | `opEvaluate` |
+| `airy_observer` | 401 float4, signed weights and wavelength | `opAiryRgb` |
+| `MajorantGrid3D.upload` | One float2 per cell, bound and control | `opAir3D` |
+
+For [opAir3D](optics/volume_program.blood) also supply one float per vertex of the x-fastest grid with one extra sample along each axis. The shader interpolates the field trilinearly. Modes 0, 1 and 2 select ratio, residual and U-statistic tracking. A negative result indicates a sampled bound violation or insufficient distance precision.
+
+<details>
+<summary>Observer data attribution and redistribution terms</summary>
+
+The transformed observer weights use the [Colour datasets](https://github.com/colour-science/colour/tree/837c4e3ca73ab0ada5f84003d4bcf48a215b4e5a/colour/colorimetry/datasets) for CIE XYZ and D60.
+
+Copyright 2013 Colour Developers
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS “AS IS” AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE
+
+</details>
 
 ## Sunlight through water
 
