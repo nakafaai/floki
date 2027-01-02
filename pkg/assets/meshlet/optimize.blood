@@ -1,0 +1,629 @@
+/// Meshoptimizer-grade geometry conditioning: vertex deduplication/welding,
+/// Tom Forsyth (2006) linear-speed post-transform vertex cache optimizer,
+/// cluster-aware overdraw optimizer, vertex fetch cache locality remap, and
+/// tight 64-vertex / 124-triangle GPU meshlet clustering.
+namespace floki_assets
+
+pub const TIGHT_MESHLET_MAX_VERTICES: u16 = 64
+pub const TIGHT_MESHLET_MAX_TRIANGLES: u16 = 124
+priv const FORSYTH_CACHE_SIZE: u64 = 16
+
+/// Metrics collected before and after mesh conditioning.
+@derive(Copy, Eq)
+pub struct MeshOptimizeStats {
+    pub vertices_before: u64
+    pub vertices_after: u64
+    pub triangles_before: u64
+    pub triangles_after: u64
+    pub acmr_before: f64
+    pub acmr_after: f64
+    pub atvr_before: f64
+    pub atvr_after: f64
+}
+
+/// Measure post-transform vertex cache Average Cache Miss Ratio (ACMR = misses / tris)
+/// and Average Transform-to-Vertex Ratio (ATVR = misses / unique_verts) using a
+/// FIFO vertex cache of `cache_size` entries (typically `16` or `32`).
+pub fn measure_vertex_cache(indices: [u32], vertex_count: u64, cache_size: u64) -> (f64, f64) {
+    let tri_count = indices.len() / 3
+    if tri_count == 0 || vertex_count == 0 || cache_size == 0 {
+        return (0.0, 0.0)
+    }
+    let timestamp = Vec.filled<u64>(vertex_count, 0)
+    let seen = Vec.filled<bool>(vertex_count, false)
+    let unique_verts: u64 = 0
+    let cur_time: u64 = cache_size + 1
+    let misses: u64 = 0
+    for idx in indices {
+        let v = idx.to_u64()
+        if v >= vertex_count { continue }
+        if !seen[v] {
+            seen[v] = true
+            unique_verts += 1
+        }
+        if cur_time - timestamp[v] > cache_size {
+            timestamp[v] = cur_time
+            cur_time += 1
+            misses += 1
+        }
+    }
+    let acmr = misses.to_f64() / tri_count.to_f64()
+    let atvr = if unique_verts > 0 { misses.to_f64() / unique_verts.to_f64() } else { 0.0 }
+    (acmr, atvr)
+}
+
+@overflow(wrap)
+priv fn opt_hash_u32(h: u64, v: u32) -> u64 {
+    (h ^ v.to_u64()) * 0x100000001b3u64
+}
+
+priv fn opt_canon_bits(v: f32) -> u32 {
+    if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+}
+
+priv fn opt_vertex_hash(mesh: RawMesh, v: u64) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let p = mesh.positions[v]
+    h = opt_hash_u32(h, opt_canon_bits(p.x))
+    h = opt_hash_u32(h, opt_canon_bits(p.y))
+    h = opt_hash_u32(h, opt_canon_bits(p.z))
+    if !mesh.normals.is_empty() {
+        let n = mesh.normals[v]
+        h = opt_hash_u32(h, opt_canon_bits(n.x))
+        h = opt_hash_u32(h, opt_canon_bits(n.y))
+        h = opt_hash_u32(h, opt_canon_bits(n.z))
+    }
+    if !mesh.uvs.is_empty() {
+        h = opt_hash_u32(h, opt_canon_bits(mesh.uvs[v][0]))
+        h = opt_hash_u32(h, opt_canon_bits(mesh.uvs[v][1]))
+    }
+    if !mesh.tangents.is_empty() {
+        for c in 0u64..4 { h = opt_hash_u32(h, opt_canon_bits(mesh.tangents[v][c])) }
+    }
+    if !mesh.joints.is_empty() {
+        for c in 0u64..4 { h = opt_hash_u32(h, mesh.joints[v][c].to_u32()) }
+    }
+    if !mesh.weights.is_empty() {
+        for c in 0u64..4 { h = opt_hash_u32(h, mesh.weights[v][c].to_u32()) }
+    }
+    h
+}
+
+priv fn opt_vertex_equal(mesh: RawMesh, a: u64, b: u64) -> bool {
+    if mesh.positions[a] != mesh.positions[b] { return false }
+    if !mesh.normals.is_empty() && mesh.normals[a] != mesh.normals[b] { return false }
+    if !mesh.uvs.is_empty() && mesh.uvs[a] != mesh.uvs[b] { return false }
+    if !mesh.tangents.is_empty() && mesh.tangents[a] != mesh.tangents[b] { return false }
+    if !mesh.joints.is_empty() && mesh.joints[a] != mesh.joints[b] { return false }
+    if !mesh.weights.is_empty() && mesh.weights[a] != mesh.weights[b] { return false }
+    true
+}
+
+/// Deduplicate identical vertices (across all present attribute channels),
+/// remove degenerate triangles, and compact unreferenced vertices.
+pub fn weld_mesh_vertices(mesh: RawMesh) -> RawMesh fails { Error } {
+    let vcount = mesh.positions.len()
+    if vcount == 0 || mesh.indices.is_empty() { return mesh.clone() }
+    if (mesh.indices.len() % 3) != 0 { fail .InvalidParam { field: "weld.indices" } }
+    for idx in mesh.indices {
+        if idx.to_u64() >= vcount {
+            fail .IndexOutOfBounds { index: idx, vertex_count: vcount }
+        }
+    }
+
+    let buckets = Map.new<u64, Vec<u64>>()
+    let remap = Vec.filled<u32>(vcount, 0)
+    let out_pos = Vec.new<Vec3f>()
+    let out_nrm = Vec.new<Vec3f>()
+    let out_uvs = Vec.new<[f32; 2]>()
+    let out_tan = Vec.new<[f32; 4]>()
+    let out_joints = Vec.new<[u16; 4]>()
+    let out_weights = Vec.new<[u8; 4]>()
+    let rep_orig = Vec.new<u64>()
+
+    let has_nrm = !mesh.normals.is_empty()
+    let has_uvs = !mesh.uvs.is_empty()
+    let has_tan = !mesh.tangents.is_empty()
+    let has_skin = !mesh.joints.is_empty() && !mesh.weights.is_empty()
+
+    let assigned = Vec.filled<bool>(vcount, false)
+    let out_indices = Vec.with_capacity<u32>(mesh.indices.len())
+    let tri_count = mesh.indices.len() / 3
+
+    for t in 0u64..tri_count {
+        let raw_i: [u64; 3] = [
+            mesh.indices[t * 3].to_u64(),
+            mesh.indices[t * 3 + 1].to_u64(),
+            mesh.indices[t * 3 + 2].to_u64(),
+        ]
+        let mapped: [u32; 3] = [0; 3]
+        for k in 0u64..3 {
+            let v = raw_i[k]
+            if assigned[v] {
+                mapped[k] = remap[v]
+                continue
+            }
+            let h = opt_vertex_hash(mesh, v)
+            let found: Option<u32> = .None
+            if buckets.get_view(h) is .Some(cands) {
+                for new_id in cands {
+                    if opt_vertex_equal(mesh, rep_orig[new_id], v) {
+                        found = .Some(new_id.to_u32())
+                        break
+                    }
+                }
+            }
+            let nid: u32 = match found {
+                .Some(id) => id,
+                .None => {
+                    let id = out_pos.len()
+                    out_pos.push(mesh.positions[v])
+                    if has_nrm { out_nrm.push(mesh.normals[v]) }
+                    if has_uvs { out_uvs.push(mesh.uvs[v]) }
+                    if has_tan { out_tan.push(mesh.tangents[v]) }
+                    if has_skin {
+                        out_joints.push(mesh.joints[v])
+                        out_weights.push(mesh.weights[v])
+                    }
+                    rep_orig.push(v)
+                    if buckets.lookup(h) is .Some(lst) {
+                        lst.push(id)
+                        buckets.insert(h, move lst)
+                    } else {
+                        buckets.insert(h, [id])
+                    }
+                    id.to_u32()
+                },
+            }
+            remap[v] = nid
+            assigned[v] = true
+            mapped[k] = nid
+        }
+        if mapped[0] != mapped[1] && mapped[1] != mapped[2] && mapped[2] != mapped[0] {
+            out_indices.push(mapped[0])
+            out_indices.push(mapped[1])
+            out_indices.push(mapped[2])
+        }
+    }
+
+    RawMesh {
+        positions: move out_pos,
+        normals: move out_nrm,
+        indices: move out_indices,
+        uvs: move out_uvs,
+        tangents: move out_tan,
+        joints: move out_joints,
+        weights: move out_weights,
+    }
+}
+
+priv fn forsyth_cache_table() -> [f32; 16] {
+    let tab: [f32; 16] = [0.0; 16]
+    for pos in 0u64..16 {
+        if pos < 3 {
+            tab[pos] = 0.75f32
+        } else {
+            let s = 1.0 - (pos - 3).to_f64() / 13.0
+            tab[pos] = std.f64.pow(s, 1.5).to_f32()
+        }
+    }
+    tab
+}
+
+priv fn forsyth_valence_table() -> [f32; 32] {
+    let tab: [f32; 32] = [0.0; 32]
+    for v in 1u64..32 {
+        tab[v] = (2.0 * std.f64.pow(v.to_f64(), -0.5)).to_f32()
+    }
+    tab
+}
+
+priv fn forsyth_vertex_score(
+    cache_pos: i32,
+    live_tris: u32,
+    cache_tab: [f32; 16],
+    val_tab: [f32; 32],
+) -> f32 {
+    if live_tris == 0 { return -1.0f32 }
+    let score: f32 = if cache_pos < 0 || cache_pos >= 16 {
+        0.0f32
+    } else {
+        cache_tab[cache_pos.to_u64()]
+    }
+    let v_boost: f32 = if live_tris < 32 {
+        val_tab[live_tris.to_u64()]
+    } else {
+        (2.0 * std.f64.pow(live_tris.to_f64(), -0.5)).to_f32()
+    }
+    score + v_boost
+}
+
+/// Tom Forsyth (2006) linear-speed post-transform vertex cache optimizer.
+/// Reorders triangle indices to minimize post-transform vertex shader invocations (ACMR).
+pub fn optimize_vertex_cache_forsyth(indices: [u32], vertex_count: u64) -> Vec<u32> fails { Error } {
+    if indices.is_empty() || vertex_count == 0 { return [] }
+    if (indices.len() % 3) != 0 { fail .InvalidParam { field: "forsyth.indices" } }
+    let tri_count = indices.len() / 3
+    for idx in indices {
+        if idx.to_u64() >= vertex_count {
+            fail .IndexOutOfBounds { index: idx, vertex_count }
+        }
+    }
+
+    // Build compact CSR vertex-to-triangle adjacency for O(V + T) cache-friendly scans.
+    let valence = Vec.filled<u32>(vertex_count, 0)
+    for idx in indices { valence[idx.to_u64()] += 1 }
+    let offsets = Vec.with_capacity<u64>(vertex_count + 1)
+    let running: u64 = 0
+    for v in 0u64..vertex_count {
+        offsets.push(running)
+        running += valence[v].to_u64()
+    }
+    offsets.push(running)
+
+    let adj = Vec.filled<u64>(running, 0)
+    let fill = offsets.clone()
+    for t in 0u64..tri_count {
+        for k in 0u64..3 {
+            let v = indices[t * 3 + k].to_u64()
+            adj[fill[v]] = t
+            fill[v] += 1
+        }
+    }
+
+    let cache_tab = forsyth_cache_table()
+    let val_tab = forsyth_valence_table()
+    let live_tris = valence.clone()
+    let v_score = Vec.with_capacity<f32>(vertex_count)
+    for v in 0u64..vertex_count {
+        v_score.push(forsyth_vertex_score(-1, live_tris[v], cache_tab, val_tab))
+    }
+
+    let tri_emitted = Vec.filled<bool>(tri_count, false)
+    let tri_score = Vec.with_capacity<f32>(tri_count)
+    let best_tri: u64 = 0
+    let best_score: f32 = -1.0e9f32
+    for t in 0u64..tri_count {
+        let s = v_score[indices[t * 3].to_u64()] +
+            v_score[indices[t * 3 + 1].to_u64()] +
+            v_score[indices[t * 3 + 2].to_u64()]
+        tri_score.push(s)
+        if s > best_score {
+            best_score = s
+            best_tri = t
+        }
+    }
+
+    // 19-slot working LRU buffer (16 active + up to 3 evicted per triangle).
+    let cache: [u64; 19] = [0; 19]
+    let cache_len: u64 = 0
+    let out = Vec.with_capacity<u32>(indices.len())
+    let scan_cursor: u64 = 0
+    let has_best = true
+
+    for _ in 0u64..tri_count {
+        if !has_best {
+            let found_s: f32 = -1.0e9f32
+            let found_t: u64 = 0
+            while scan_cursor < tri_count && tri_emitted[scan_cursor] {
+                scan_cursor += 1
+            }
+            if scan_cursor < tri_count {
+                found_t = scan_cursor
+                found_s = tri_score[scan_cursor]
+                // Check a short window ahead for higher-valence seeds while keeping O(T) amortized.
+                let win_end = std.num.min(tri_count, scan_cursor + 32)
+                for wt in (scan_cursor + 1)..win_end {
+                    if !tri_emitted[wt] && tri_score[wt] > found_s {
+                        found_s = tri_score[wt]
+                        found_t = wt
+                    }
+                }
+            }
+            best_tri = found_t
+        }
+
+        let t = best_tri
+        tri_emitted[t] = true
+        let tv: [u64; 3] = [
+            indices[t * 3].to_u64(),
+            indices[t * 3 + 1].to_u64(),
+            indices[t * 3 + 2].to_u64(),
+        ]
+        out.push(tv[0].to_u32())
+        out.push(tv[1].to_u32())
+        out.push(tv[2].to_u32())
+
+        // Move the 3 emitted vertices to the front of the LRU cache and decrement live valence.
+        let new_cache: [u64; 19] = [0; 19]
+        let new_len: u64 = 0
+        for k in 0u64..3 {
+            let v = tv[k]
+            if live_tris[v] > 0 { live_tris[v] -= 1 }
+            let dup = for j in 0u64..new_len {
+                if new_cache[j] == v { break true }
+            } else {
+                false
+            }
+            if !dup {
+                new_cache[new_len] = v
+                new_len += 1
+            }
+        }
+        for i in 0u64..cache_len {
+            let v = cache[i]
+            if v == tv[0] || v == tv[1] || v == tv[2] { continue }
+            new_cache[new_len] = v
+            new_len += 1
+        }
+
+        // Update cache positions, vertex scores, and incident triangle scores in O(1) per cache entry.
+        let next_best_t: u64 = 0
+        let next_best_s: f32 = -1.0e9f32
+        let found_next = false
+        for i in 0u64..new_len {
+            let v = new_cache[i]
+            let pos: i32 = if i < FORSYTH_CACHE_SIZE { i.to_i32() } else { -1 }
+            let old_s = v_score[v]
+            let new_s = forsyth_vertex_score(pos, live_tris[v], cache_tab, val_tab)
+            let diff = new_s - old_s
+            v_score[v] = new_s
+            let st = offsets[v]
+            let en = offsets[v + 1]
+            for ai in st..en {
+                let nt = adj[ai]
+                if tri_emitted[nt] { continue }
+                let ts = tri_score[nt] + diff
+                tri_score[nt] = ts
+                if pos >= 0 && ts > next_best_s {
+                    next_best_s = ts
+                    next_best_t = nt
+                    found_next = true
+                }
+            }
+        }
+
+        cache_len = std.num.min(new_len, FORSYTH_CACHE_SIZE)
+        for i in 0u64..cache_len { cache[i] = new_cache[i] }
+        best_tri = next_best_t
+        has_best = found_next
+    }
+    out
+}
+
+priv fn overdraw_sort_clusters(
+    indices: [u32],
+    positions: [Vec3f],
+    cluster_starts: [u64],
+    mesh_center: Vec3f,
+) -> Vec<u32> {
+    let cluster_count = cluster_starts.len() - 1
+    let scored = Vec.with_capacity<(f32, u64)>(cluster_count)
+    for ci in 0u64..cluster_count {
+        let st = cluster_starts[ci]
+        let en = cluster_starts[ci + 1]
+        let c_sum = Vec3f.zero()
+        let n_sum = Vec3f.zero()
+        let a_sum: f32 = 0.0
+        for t in st..en {
+            let p0 = positions[indices[t * 3].to_u64()]
+            let p1 = positions[indices[t * 3 + 1].to_u64()]
+            let p2 = positions[indices[t * 3 + 2].to_u64()]
+            let cross = p1.sub(p0).cross(p2.sub(p0))
+            let area = cross.length()
+            c_sum = c_sum.add(p0.add(p1).add(p2).scale(area / 3.0f32))
+            n_sum = n_sum.add(cross)
+            a_sum += area
+        }
+        let cc = if a_sum > 1.0e-7f32 { c_sum.scale(1.0f32 / a_sum) } else { mesh_center }
+        let cn = n_sum.normalized_or(Vec3f.new(0.0, 1.0, 0.0))
+        let score = cc.sub(mesh_center).dot(cn)
+        scored.push((score, ci))
+    }
+    scored.sort_by { a, b =>
+        if a.0 > b.0 { .Less }
+        else if a.0 < b.0 { .Greater }
+        else if a.1 < b.1 { .Less }
+        else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    }
+    let out = Vec.with_capacity<u32>(indices.len())
+    for item in scored {
+        let st = cluster_starts[item.1]
+        let en = cluster_starts[item.1 + 1]
+        for t in st..en {
+            out.push(indices[t * 3])
+            out.push(indices[t * 3 + 1])
+            out.push(indices[t * 3 + 2])
+        }
+    }
+    out
+}
+
+/// Cluster-aware overdraw optimizer (Sander et al. 2007): partitions the
+/// vertex-cache-ordered stream into hard cache clusters (and soft clusters
+/// bounded by `threshold` ACMR budget) and orders clusters front-to-back along
+/// outward normals for GPU early-Z rejection without breaking ACMR locality.
+pub fn optimize_overdraw(
+    indices: [u32],
+    positions: [Vec3f],
+    threshold: f32,
+) -> Vec<u32> fails { Error } {
+    let vcount = positions.len()
+    let tri_count = indices.len() / 3
+    if tri_count <= 1 || vcount == 0 {
+        let copy = Vec.with_capacity<u32>(indices.len())
+        for idx in indices { copy.push(idx) }
+        return copy
+    }
+    if (indices.len() % 3) != 0 { fail .InvalidParam { field: "overdraw.indices" } }
+
+    let (base_acmr, _) = measure_vertex_cache(indices, vcount, 16)
+    let max_acmr = base_acmr * std.f64.max(1.0, threshold.to_f64())
+
+    // Build hard clusters (split strictly on full FIFO cache miss) and soft clusters.
+    let cache_ts = Vec.filled<u64>(vcount, 0)
+    let ts: u64 = 17
+    let hard_starts = Vec.new<u64>()
+    let soft_starts = Vec.new<u64>()
+    hard_starts.push(0)
+    soft_starts.push(0)
+    let soft_len: u64 = 0
+    let soft_cap: u64 = if threshold >= 1.05f32 { 128 } else { 256 }
+    for t in 0u64..tri_count {
+        let hits: u64 = 0
+        for k in 0u64..3 {
+            let v = indices[t * 3 + k].to_u64()
+            if ts - cache_ts[v] <= 16 {
+                hits += 1
+            } else {
+                cache_ts[v] = ts
+                ts += 1
+            }
+        }
+        if t > 0 && hits == 0 {
+            hard_starts.push(t)
+            soft_starts.push(t)
+            soft_len = 0
+        } else if threshold > 1.0f32 && soft_len >= soft_cap {
+            soft_starts.push(t)
+            soft_len = 0
+        }
+        soft_len += 1
+    }
+    hard_starts.push(tri_count)
+    soft_starts.push(tri_count)
+
+    // Compute mesh centroid weighted by triangle area.
+    let mesh_center = Vec3f.zero()
+    let total_area: f32 = 0.0
+    for t in 0u64..tri_count {
+        let p0 = positions[indices[t * 3].to_u64()]
+        let p1 = positions[indices[t * 3 + 1].to_u64()]
+        let p2 = positions[indices[t * 3 + 2].to_u64()]
+        let area = p1.sub(p0).cross(p2.sub(p0)).length()
+        let c = p0.add(p1).add(p2).scale(1.0f32 / 3.0f32)
+        mesh_center = mesh_center.add(c.scale(area))
+        total_area += area
+    }
+    if total_area > 1.0e-7f32 {
+        mesh_center = mesh_center.scale(1.0f32 / total_area)
+    }
+
+    let soft_out = overdraw_sort_clusters(indices, positions, soft_starts.view_of(), mesh_center)
+    let (soft_acmr, _) = measure_vertex_cache(soft_out.view_of(), vcount, 16)
+    if soft_acmr <= max_acmr {
+        return soft_out
+    }
+    overdraw_sort_clusters(indices, positions, hard_starts.view_of(), mesh_center)
+}
+
+/// Remap vertices in sequential first-use order along `mesh.indices` for optimal
+/// GPU vertex fetch cache locality, compacting unreferenced vertices.
+pub fn optimize_vertex_fetch(mesh: RawMesh) -> RawMesh fails { Error } {
+    let vcount = mesh.positions.len()
+    if vcount == 0 || mesh.indices.is_empty() { return mesh.clone() }
+    let sentinel = std.u32.MAX
+    let remap = Vec.filled<u32>(vcount, sentinel)
+    let out_pos = Vec.with_capacity<Vec3f>(vcount)
+    let out_nrm = Vec.with_capacity<Vec3f>(mesh.normals.len())
+    let out_uvs = Vec.with_capacity<[f32; 2]>(mesh.uvs.len())
+    let out_tan = Vec.with_capacity<[f32; 4]>(mesh.tangents.len())
+    let out_joints = Vec.with_capacity<[u16; 4]>(mesh.joints.len())
+    let out_weights = Vec.with_capacity<[u8; 4]>(mesh.weights.len())
+    let out_indices = Vec.with_capacity<u32>(mesh.indices.len())
+
+    let has_nrm = !mesh.normals.is_empty()
+    let has_uvs = !mesh.uvs.is_empty()
+    let has_tan = !mesh.tangents.is_empty()
+    let has_skin = !mesh.joints.is_empty() && !mesh.weights.is_empty()
+
+    for idx in mesh.indices {
+        let v = idx.to_u64()
+        if v >= vcount { fail .IndexOutOfBounds { index: idx, vertex_count: vcount } }
+        let mapped = remap[v]
+        if mapped == sentinel {
+            mapped = out_pos.len().to_u32()
+            remap[v] = mapped
+            out_pos.push(mesh.positions[v])
+            if has_nrm { out_nrm.push(mesh.normals[v]) }
+            if has_uvs { out_uvs.push(mesh.uvs[v]) }
+            if has_tan { out_tan.push(mesh.tangents[v]) }
+            if has_skin {
+                out_joints.push(mesh.joints[v])
+                out_weights.push(mesh.weights[v])
+            }
+        }
+        out_indices.push(mapped)
+    }
+
+    RawMesh {
+        positions: move out_pos,
+        normals: move out_nrm,
+        indices: move out_indices,
+        uvs: move out_uvs,
+        tangents: move out_tan,
+        joints: move out_joints,
+        weights: move out_weights,
+    }
+}
+
+/// Partition an indexed mesh into tight hardware-wave GPU meshlets
+/// (`<= 64` vertices and `<= 124` triangles per cluster) with tight bounding
+/// spheres and conservative packed backface normal cones.
+pub fn build_tight_meshlets(mesh: RawMesh) -> MeshletMesh fails { Error } {
+    build_meshlets(mesh, MeshletConfig {
+        max_vertices: TIGHT_MESHLET_MAX_VERTICES,
+        max_triangles: TIGHT_MESHLET_MAX_TRIANGLES,
+    })?
+}
+
+/// Run the complete mesh conditioning pipeline: vertex welding, MikkTSpace
+/// tangent generation (when UVs are present and tangents are absent), Tom
+/// Forsyth vertex cache optimization, cluster overdraw sorting, and sequential
+/// vertex fetch compaction.
+pub fn condition_mesh(mesh: RawMesh) -> (RawMesh, MeshOptimizeStats) fails { Error } {
+    let verts_before = mesh.positions.len()
+    let tris_before = mesh.indices.len() / 3
+    let (acmr_before, atvr_before) = measure_vertex_cache(mesh.indices.view_of(), verts_before, 16)
+
+    let welded = weld_mesh_vertices(mesh)?
+    let with_tangents = if !welded.uvs.is_empty() && welded.tangents.is_empty() {
+        generate_mikktspace_mesh(welded)?
+    } else {
+        welded
+    }
+    let vcache_idx = optimize_vertex_cache_forsyth(
+        with_tangents.indices.view_of(),
+        with_tangents.positions.len(),
+    )?
+    let overdraw_idx = optimize_overdraw(
+        vcache_idx.view_of(),
+        with_tangents.positions.view_of(),
+        1.05f32,
+    )?
+    let ordered = RawMesh {
+        positions: move with_tangents.positions,
+        normals: move with_tangents.normals,
+        indices: move overdraw_idx,
+        uvs: move with_tangents.uvs,
+        tangents: move with_tangents.tangents,
+        joints: move with_tangents.joints,
+        weights: move with_tangents.weights,
+    }
+    let final_mesh = optimize_vertex_fetch(ordered)?
+    let verts_after = final_mesh.positions.len()
+    let tris_after = final_mesh.indices.len() / 3
+    let (acmr_after, atvr_after) = measure_vertex_cache(final_mesh.indices.view_of(), verts_after, 16)
+    let stats = MeshOptimizeStats {
+        vertices_before: verts_before,
+        vertices_after: verts_after,
+        triangles_before: tris_before,
+        triangles_after: tris_after,
+        acmr_before,
+        acmr_after,
+        atvr_before,
+        atvr_after,
+    }
+    (move final_mesh, stats)
+}

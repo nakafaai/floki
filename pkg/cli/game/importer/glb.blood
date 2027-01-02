@@ -1,0 +1,602 @@
+/// Full `.glb` (glTF 2.0) authoring importer: extracts meshes, PBR materials,
+/// skeletons, and animation clips via `floki_interop.GlbCodec`, runs MikkTSpace,
+/// Tom Forsyth cache/overdraw/fetch optimization, Garland-Heckbert QEM LOD0..LOD3,
+/// tight 64/124 meshlets -> `.fmesh`, smallest-3 skeletal clips -> `.fanim`,
+/// and Kaiser/Toksvig multi-mode BC7/BC5/ASTC mipmapped `.ktx2` textures.
+namespace floki_cli
+
+priv const IMP_INV_SQRT2: f32 = 0.7071067811865476
+priv const IMP_QUAT15_HALF: i32 = 16383
+
+/// Largest-remainder quantization of 4 bone weights to `[u8; 4]` with exact sum 255.
+priv fn glb_quantize_weights(raw: [f32; 4]) -> [u8; 4] {
+    let w: [f64; 4] = [0.0; 4]
+    let sum: f64 = 0.0
+    for k in 0u64..4 {
+        let v = raw[k].to_f64()
+        if std.f64.is_finite(v) && v > 0.0 {
+            w[k] = v
+            sum += v
+        }
+    }
+    if sum <= 1.0e-7 { return [255, 0, 0, 0] }
+    let q: [u64; 4] = [0; 4]
+    let frac: [f64; 4] = [0.0; 4]
+    let qsum: u64 = 0
+    for k in 0u64..4 {
+        let scaled = (w[k] / sum) * 255.0
+        let fl = std.f64.floor(scaled)
+        let qi = std.num.min(fl.to_u64(), 255)
+        q[k] = qi
+        frac[k] = scaled - fl
+        qsum += qi
+    }
+    while qsum < 255 {
+        let best_k: u64 = 0
+        let best_f: f64 = -1.0
+        for k in 0u64..4 {
+            if q[k] < 255 && frac[k] > best_f {
+                best_f = frac[k]
+                best_k = k
+            }
+        }
+        q[best_k] += 1
+        frac[best_k] = -1.0
+        qsum += 1
+    }
+    while qsum > 255 {
+        let best_k: u64 = 0
+        let best_q: u64 = 0
+        for k in 0u64..4 {
+            if q[k] > best_q {
+                best_q = q[k]
+                best_k = k
+            }
+        }
+        q[best_k] -= 1
+        qsum -= 1
+    }
+    [q[0].to_u8(), q[1].to_u8(), q[2].to_u8(), q[3].to_u8()]
+}
+
+/// Pack a unit XYZW quaternion into the canonical 48-bit smallest-3 layout used
+/// by `floki_rig.encode_fanim` (validated immediately via `floki_rig.decode_fanim`).
+priv fn glb_pack_quat48(qx: f32, qy: f32, qz: f32, qw: f32) -> [u8; 6] {
+    let n2 = qx * qx + qy * qy + qz * qz + qw * qw
+    let inv = if std.f32.is_finite(n2) && n2 > 1.0e-12f32 {
+        1.0f32 / std.f32.sqrt(n2)
+    } else {
+        0.0f32
+    }
+    let comps: [f32; 4] = if inv > 0.0f32 {
+        [qx * inv, qy * inv, qz * inv, qw * inv]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let largest: u64 = 0
+    let best_abs: f32 = std.f32.abs(comps[0])
+    for i in 1u64..4 {
+        let m = std.f32.abs(comps[i])
+        if m > best_abs {
+            best_abs = m
+            largest = i
+        }
+    }
+    let sign: f32 = if comps[largest] < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let target: [f32; 4] = [comps[0] * sign, comps[1] * sign, comps[2] * sign, comps[3] * sign]
+    let base_q: [i32; 3] = [0; 3]
+    let slot: u64 = 0
+    for i in 0u64..4 {
+        if i == largest { continue }
+        let scaled = std.f32.clamp(target[i] / IMP_INV_SQRT2, -1.0f32, 1.0f32)
+        let floored = std.f32.floor(scaled * 16383.0f32).to_i32()
+        base_q[slot] = std.num.clamp(floored, -IMP_QUAT15_HALF, IMP_QUAT15_HALF)
+        slot += 1
+    }
+    let inv_scale = IMP_INV_SQRT2 / 16383.0f32
+    let best_err: f32 = std.f32.INFINITY
+    let kept: [u64; 3] = [0; 3]
+    for mask in 0u32..8u32 {
+        let q0 = std.num.clamp(base_q[0] + (mask & 1u32).to_i32(), -IMP_QUAT15_HALF, IMP_QUAT15_HALF)
+        let q1 = std.num.clamp(base_q[1] + ((mask >> 1u32) & 1u32).to_i32(), -IMP_QUAT15_HALF, IMP_QUAT15_HALF)
+        let q2 = std.num.clamp(base_q[2] + ((mask >> 2u32) & 1u32).to_i32(), -IMP_QUAT15_HALF, IMP_QUAT15_HALF)
+        let v0 = q0.to_f32() * inv_scale
+        let v1 = q1.to_f32() * inv_scale
+        let v2 = q2.to_f32() * inv_scale
+        let sum_sq = v0 * v0 + v1 * v1 + v2 * v2
+        let dropped = if sum_sq < 1.0f32 { std.f32.sqrt(1.0f32 - sum_sq) } else { 0.0f32 }
+        let cand: [f32; 4] = match largest {
+            0u64 => [dropped, v0, v1, v2],
+            1u64 => [v0, dropped, v1, v2],
+            2u64 => [v0, v1, dropped, v2],
+            _ => [v0, v1, v2, dropped],
+        }
+        let cn = std.f32.sqrt(cand[0] * cand[0] + cand[1] * cand[1] + cand[2] * cand[2] + cand[3] * cand[3])
+        let ci = if cn > 1.0e-8f32 { 1.0f32 / cn } else { 1.0f32 }
+        let dx = cand[0] * ci - target[0]
+        let dy = cand[1] * ci - target[1]
+        let dz = cand[2] * ci - target[2]
+        let dw = cand[3] * ci - target[3]
+        let err = dx * dx + dy * dy + dz * dz + dw * dw
+        if err < best_err {
+            best_err = err
+            kept[0] = (q0 + IMP_QUAT15_HALF).to_u64()
+            kept[1] = (q1 + IMP_QUAT15_HALF).to_u64()
+            kept[2] = (q2 + IMP_QUAT15_HALF).to_u64()
+        }
+    }
+    let bits: u64 = largest | (kept[0] << 2u64) | (kept[1] << 17u64) | (kept[2] << 32u64)
+    [
+        (bits & 0xffu64).to_u8(),
+        ((bits >> 8u64) & 0xffu64).to_u8(),
+        ((bits >> 16u64) & 0xffu64).to_u8(),
+        ((bits >> 24u64) & 0xffu64).to_u8(),
+        ((bits >> 32u64) & 0xffu64).to_u8(),
+        ((bits >> 40u64) & 0xffu64).to_u8(),
+    ]
+}
+
+/// Convert one `GlbPrimitive` into a `floki_assets.RawMesh`.
+priv fn glb_primitive_to_raw(prim: floki_interop.GlbPrimitive, field: str)
+    -> floki_assets.RawMesh fails { ImporterError } {
+    let vcount = prim.positions.len()
+    if vcount < 3 { fail .Invalid { field: field.clone() } }
+    let positions = Vec.with_capacity<floki_assets.Vec3f>(vcount)
+    for p in prim.positions {
+        positions.push(floki_assets.Vec3f.new(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()))
+    }
+    let indices = if prim.indices.is_empty() {
+        let gen = Vec.with_capacity<u32>(vcount)
+        for i in 0u64..vcount { gen.push(i.to_u32()) }
+        gen
+    } else {
+        prim.indices.clone()
+    }
+    if indices.len() < 3 || (indices.len() % 3) != 0 {
+        fail .Invalid { field: field.clone() }
+    }
+    let normals = Vec.with_capacity<floki_assets.Vec3f>(prim.normals.len())
+    if prim.normals.len() == vcount {
+        for n in prim.normals {
+            normals.push(floki_assets.Vec3f.new(n.x.to_f32(), n.y.to_f32(), n.z.to_f32())
+                .normalized_or(floki_assets.Vec3f.new(0.0, 1.0, 0.0)))
+        }
+    }
+    let uvs = Vec.with_capacity<[f32; 2]>(prim.uv.len())
+    if prim.uv.len() == vcount {
+        for u in prim.uv { uvs.push([u.x.to_f32(), u.y.to_f32()]) }
+    }
+    let tangents = Vec.with_capacity<[f32; 4]>(prim.tangents.len())
+    if prim.tangents.len() == vcount {
+        for t in prim.tangents {
+            let sign: f32 = if t.w < 0.0 { -1.0f32 } else { 1.0f32 }
+            let tv = floki_assets.Vec3f.new(t.x.to_f32(), t.y.to_f32(), t.z.to_f32())
+                .normalized_or(floki_assets.Vec3f.new(1.0, 0.0, 0.0))
+            tangents.push([tv.x, tv.y, tv.z, sign])
+        }
+    }
+    let joints = Vec.with_capacity<[u16; 4]>(prim.influences.len())
+    let weights = Vec.with_capacity<[u8; 4]>(prim.influences.len())
+    if prim.influences.len() == vcount {
+        for inf in prim.influences {
+            joints.push(inf.joints)
+            weights.push(glb_quantize_weights(inf.weights))
+        }
+    }
+    floki_assets.RawMesh {
+        positions: move positions,
+        normals: move normals,
+        indices: move indices,
+        uvs: move uvs,
+        tangents: move tangents,
+        joints: move joints,
+        weights: move weights,
+    }
+}
+
+priv fn glb_cook_mesh_lods(
+    stem: str,
+    relative: str,
+    doc: floki_interop.GlbDocument,
+    lod_levels: u32,
+    mut out: Vec<ImportArtifact>,
+) -> () fails { ImporterError } {
+    let ratios: [f64; 4] = [1.0, 0.5, 0.25, 0.125]
+    let levels = std.num.clamp(lod_levels, 1u32, 4u32).to_u64()
+    for mi in 0u64..doc.meshes.len() {
+        let mesh = doc.meshes[mi]
+        let base_slug = importer_slug(mesh.name, "mesh_$mi")
+        for pi in 0u64..mesh.primitives.len() {
+            let prim_slug = if mesh.primitives.len() == 1 {
+                "$base_slug"
+            } else {
+                "${base_slug}_p$pi"
+            }
+            let field = "$relative:glb.mesh.$prim_slug"
+            let raw = glb_primitive_to_raw(mesh.primitives[pi], field)?
+            let (lod0, stats) = floki_assets.condition_mesh(raw) catch {
+                _ => fail .Invalid { field: "$field.condition" },
+            }
+            let lod0_tris = lod0.indices.len() / 3
+            let tight0 = floki_assets.build_tight_meshlets(lod0) catch {
+                _ => fail .Invalid { field: "$field.meshlet" },
+            }
+            let fmesh0 = floki_assets.encode_meshlet_mesh(
+                tight0, floki_assets.MeshletCodecConfig.standard(),
+            ) catch {
+                _ => fail .Invalid { field: "$field.fmesh" },
+            }
+            let dec0 = floki_assets.decode_meshlet_mesh(
+                fmesh0.view_of(), floki_assets.FMESH_DEFAULT_MAX_DECODED_BYTES,
+            ) catch {
+                _ => fail .Invalid { field: "$field.verify" },
+            }
+            let logical0 = "$stem/$prim_slug.fmesh"
+            out.push(ImportArtifact {
+                logical_path: logical0,
+                source_path: relative.clone(),
+                asset_kind: .Meshlet,
+                bytes: move fmesh0,
+                detail: "lod=0;tris=${dec0.triangle_count()};meshlets=${dec0.meshlet_count()};verts=${dec0.vertex_count()};acmr=${stats.acmr_after}",
+            })
+            if levels <= 1 || lod0_tris < 8 { continue }
+            for li in 1u64..levels {
+                let target = std.num.max(4u64, std.f64.round(lod0_tris.to_f64() * ratios[li]).to_u64())
+                if target >= lod0_tris { continue }
+                let sim = floki_assets.simplify_mesh_qem(
+                    lod0, target, floki_assets.QemConfig.standard(),
+                ) catch {
+                    _ => fail .Invalid { field: "$field.lod$li.qem" },
+                }
+                if sim.output_triangles == 0 { continue }
+                let (cond_l, _) = floki_assets.condition_mesh(sim.mesh) catch {
+                    _ => fail .Invalid { field: "$field.lod$li.condition" },
+                }
+                let tight_l = floki_assets.build_tight_meshlets(cond_l) catch {
+                    _ => fail .Invalid { field: "$field.lod$li.meshlet" },
+                }
+                let fmesh_l = floki_assets.encode_meshlet_mesh(
+                    tight_l, floki_assets.MeshletCodecConfig.standard(),
+                ) catch {
+                    _ => fail .Invalid { field: "$field.lod$li.fmesh" },
+                }
+                let dec_l = floki_assets.decode_meshlet_mesh(
+                    fmesh_l.view_of(), floki_assets.FMESH_DEFAULT_MAX_DECODED_BYTES,
+                ) catch {
+                    _ => fail .Invalid { field: "$field.lod$li.verify" },
+                }
+                out.push(ImportArtifact {
+                    logical_path: "$stem/${prim_slug}_lod$li.fmesh",
+                    source_path: relative.clone(),
+                    asset_kind: .Meshlet,
+                    bytes: move fmesh_l,
+                    detail: "lod=$li;tris=${dec_l.triangle_count()};meshlets=${dec_l.meshlet_count()};qem_err=${sim.max_quadric_error}",
+                })
+            }
+        }
+    }
+}
+
+priv struct GlbJointKeys {
+    priv joint_index: u16
+    priv rots: Vec<(f32, [u8; 6])>
+    priv trans: Vec<(f32, [f32; 3])>
+    priv scales: Vec<(f32, [f32; 3])>
+}
+
+priv fn glb_dedup_rots(move items: Vec<(f32, [u8; 6])>) -> Vec<(f32, [u8; 6])> {
+    items.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    let out = Vec.with_capacity<(f32, [u8; 6])>(items.len())
+    for k in items {
+        let t = if k.0 < 0.0f32 { 0.0f32 } else { k.0 }
+        if !out.is_empty() && !(t > out[out.len() - 1].0) {
+            out[out.len() - 1] = (t, k.1)
+        } else {
+            out.push((t, k.1))
+        }
+    }
+    out
+}
+
+priv fn glb_dedup_vec3(move items: Vec<(f32, [f32; 3])>) -> Vec<(f32, [f32; 3])> {
+    items.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    let out = Vec.with_capacity<(f32, [f32; 3])>(items.len())
+    for k in items {
+        let t = if k.0 < 0.0f32 { 0.0f32 } else { k.0 }
+        if !out.is_empty() && !(t > out[out.len() - 1].0) {
+            out[out.len() - 1] = (t, k.1)
+        } else {
+            out.push((t, k.1))
+        }
+    }
+    out
+}
+
+priv fn glb_cook_animations(
+    stem: str,
+    relative: str,
+    doc: floki_interop.GlbDocument,
+    mut out: Vec<ImportArtifact>,
+) -> () fails { ImporterError } {
+    if doc.animations.is_empty() { return () }
+    // Build node -> joint_index lookup from skin 0 when present.
+    let skin_map = Map.new<u64, u16>()
+    let skin_joints: u16 = 0
+    if !doc.skins.is_empty() {
+        let skin = doc.skins[0]
+        skin_joints = std.num.min(skin.joints.len(), 65535u64).to_u16()
+        for ji in 0u64..skin_joints.to_u64() {
+            skin_map.insert(skin.joints[ji], ji.to_u16())
+        }
+    }
+
+    for ai in 0u64..doc.animations.len() {
+        let anim = doc.animations[ai]
+        let slug = importer_slug(anim.name, "anim_$ai")
+        let field = "$relative:glb.anim.$slug"
+
+        let node_to_joint = Map.new<u64, u16>()
+        let next_joint: u16 = skin_joints
+        for tr in anim.tracks {
+            if skin_map.lookup(tr.node) is .Some(ji) {
+                node_to_joint.insert(tr.node, ji)
+            } else if !node_to_joint.contains(tr.node) {
+                node_to_joint.insert(tr.node, next_joint)
+                next_joint += 1u16
+            }
+        }
+        let joint_count = std.num.max(1u16, next_joint)
+        let by_joint = Map.new<u16, GlbJointKeys>()
+        let duration: f32 = 0.0f32
+
+        for tr in anim.tracks {
+            let .Some(ji) = node_to_joint.lookup(tr.node) else { continue }
+            let n = std.num.min(tr.seconds.len(), tr.values.len())
+            if n == 0 { continue }
+            let entry = if by_joint.remove(ji) is .Some(prev) {
+                prev
+            } else {
+                GlbJointKeys { joint_index: ji, rots: [], trans: [], scales: [] }
+            }
+            for k in 0u64..n {
+                let raw_t = tr.seconds[k]
+                if !std.f32.is_finite(raw_t) { continue }
+                let t = if raw_t < 0.0f32 { 0.0f32 } else { raw_t }
+                if t > duration { duration = t }
+                let v = tr.values[k]
+                match tr.path {
+                    .Rotation => {
+                        let pq = glb_pack_quat48(v.x.to_f32(), v.y.to_f32(), v.z.to_f32(), v.w.to_f32())
+                        entry.rots.push((t, pq))
+                    },
+                    .Translation => {
+                        entry.trans.push((t, [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()]))
+                    },
+                    .Scale => {
+                        entry.scales.push((t, [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()]))
+                    },
+                }
+            }
+            by_joint.insert(ji, move entry)
+        }
+
+        let tracks = Vec.new<GlbJointKeys>()
+        let keys_order = Vec.new<u16>()
+        for k in by_joint.keys_view() { keys_order.push(k) }
+        keys_order.sort()
+        for ji in keys_order {
+            if by_joint.remove(ji) is .Some(tr) {
+                let rots = glb_dedup_rots(move tr.rots)
+                let trans = glb_dedup_vec3(move tr.trans)
+                let scales = glb_dedup_vec3(move tr.scales)
+                if rots.is_empty() && trans.is_empty() && scales.is_empty() { continue }
+                tracks.push(GlbJointKeys { joint_index: ji, rots, trans, scales })
+            }
+        }
+
+        let name_hash = floki_rig.hash_anim_tag(if anim.name.is_empty() { slug } else { anim.name })
+        let buf = std.bytes.Bytes.with_capacity(64 + tracks.len() * 64)
+        buf.push_bytes(floki_rig.FANIM_MAGIC)
+        buf.push_u16_le(floki_rig.FANIM_VERSION)
+        buf.push_u16_le(0u16)
+        buf.push_u16_le(joint_count)
+        buf.push_u16_le(tracks.len().to_u16())
+        buf.push_u32_le(std.f32.to_bits(duration))
+        buf.push_u64_le(name_hash)
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(0u32)
+        for tr in tracks {
+            let tf: u16 = (if !tr.rots.is_empty() { 1u16 } else { 0u16 }) |
+                (if !tr.trans.is_empty() { 2u16 } else { 0u16 }) |
+                (if !tr.scales.is_empty() { 4u16 } else { 0u16 })
+            buf.push_u16_le(tr.joint_index)
+            buf.push_u16_le(tf)
+            buf.push_u32_le(tr.rots.len().to_u32())
+            buf.push_u32_le(tr.trans.len().to_u32())
+            buf.push_u32_le(tr.scales.len().to_u32())
+            for rk in tr.rots {
+                buf.push_u32_le(std.f32.to_bits(rk.0))
+                buf.push_bytes(rk.1)
+            }
+            for tk in tr.trans {
+                buf.push_u32_le(std.f32.to_bits(tk.0))
+                buf.push_u32_le(std.f32.to_bits(tk.1[0]))
+                buf.push_u32_le(std.f32.to_bits(tk.1[1]))
+                buf.push_u32_le(std.f32.to_bits(tk.1[2]))
+            }
+            for sk in tr.scales {
+                buf.push_u32_le(std.f32.to_bits(sk.0))
+                buf.push_u32_le(std.f32.to_bits(sk.1[0]))
+                buf.push_u32_le(std.f32.to_bits(sk.1[1]))
+                buf.push_u32_le(std.f32.to_bits(sk.1[2]))
+            }
+        }
+        let raw_fanim = std.bytes.Bytes.into_vec(move buf)
+        // Strictly verify and re-encode through `floki_rig` canonical codec!
+        let clip = floki_rig.decode_fanim(raw_fanim.view_of()) catch {
+            _ => fail .Invalid { field: "$field.fanim.decode" },
+        }
+        let canonical = floki_rig.encode_fanim(clip) catch {
+            _ => fail .Invalid { field: "$field.fanim.encode" },
+        }
+        if canonical != raw_fanim {
+            fail .Invalid { field: "$field.fanim.canonical" }
+        }
+        out.push(ImportArtifact {
+            logical_path: "$stem/$slug.fanim",
+            source_path: relative.clone(),
+            asset_kind: .Binary,
+            bytes: move canonical,
+            detail: "joints=$joint_count;tracks=${tracks.len()};duration_s=$duration",
+        })
+    }
+}
+
+priv fn glb_image_index(doc: floki_interop.GlbDocument, tex_idx: Option<u64>) -> Option<u64> {
+    let .Some(ti) = tex_idx else { return .None }
+    if ti >= doc.textures.len() { return .None }
+    let img_idx = doc.textures[ti].source
+    if img_idx >= doc.images.len() { return .None }
+    .Some(img_idx)
+}
+
+priv fn glb_cook_textures(
+    stem: str,
+    relative: str,
+    doc: floki_interop.GlbDocument,
+    route: ImporterTextureRoute,
+    mut out: Vec<ImportArtifact>,
+) -> () fails { ImporterError } {
+    let img_n = doc.images.len()
+    if img_n == 0 { return () }
+    // Classify image roles from PBR material bindings (0=sRGB, 1=Linear ORM, 2=NormalMap).
+    let roles = Vec.filled<u8>(img_n, 0)
+    let pairs = Vec.new<(u64, u64)>()
+    for mat in doc.materials {
+        if glb_image_index(doc, mat.metallic_roughness_texture) is .Some(i) {
+            if roles[i] == 0 { roles[i] = 1 }
+        }
+        if glb_image_index(doc, mat.occlusion_texture) is .Some(i) {
+            if roles[i] == 0 { roles[i] = 1 }
+        }
+        if glb_image_index(doc, mat.normal_texture) is .Some(ni) {
+            roles[ni] = 2
+            if glb_image_index(doc, mat.metallic_roughness_texture) is .Some(oi) {
+                if ni != oi { pairs.push((ni, oi)) }
+            }
+        }
+    }
+
+    let png_codec = floki_interop.PngCodec {}
+    let cooked = Vec.filled<bool>(img_n, false)
+
+    // First cook matched normal + ORM pairs with Toksvig (2005) roughness variance baking!
+    for pair in pairs {
+        let (ni, oi) = pair
+        if cooked[ni] || cooked[oi] { continue }
+        let n_img = floki_interop.PngCodec.decode(png_codec, doc.images[ni].png.view_of()) catch {
+            _ => fail .Invalid { field: "$relative:glb.image[$ni].png" },
+        }
+        let o_img = floki_interop.PngCodec.decode(png_codec, doc.images[oi].png.view_of()) catch {
+            _ => fail .Invalid { field: "$relative:glb.image[$oi].png" },
+        }
+        if n_img.extent != o_img.extent { continue }
+        let (nc, _) = importer_resolve_texture_codec(route, .NormalMap)
+        let (oc, _) = importer_resolve_texture_codec(route, .Linear)
+        let (n_ktx, o_ktx) = floki_assets.cook_normal_roughness_pair_to_ktx2(
+            n_img.extent.width, n_img.extent.height,
+            n_img.pixels.view_of(), o_img.pixels.view_of(),
+            1, nc, oc, .Kaiser, .Balanced,
+        ) catch {
+            _ => fail .Invalid { field: "$relative:glb.toksvig" },
+        }
+        let n_parsed = floki_assets.parse_ktx2(n_ktx.view_of()) catch {
+            _ => fail .Invalid { field: "$relative:glb.image[$ni].ktx2" },
+        }
+        let o_parsed = floki_assets.parse_ktx2(o_ktx.view_of()) catch {
+            _ => fail .Invalid { field: "$relative:glb.image[$oi].ktx2" },
+        }
+        let n_slug = importer_slug(doc.images[ni].name, "tex_${ni}_normal")
+        let o_slug = importer_slug(doc.images[oi].name, "tex_${oi}_orm")
+        out.push(ImportArtifact {
+            logical_path: "$stem/$n_slug.ktx2",
+            source_path: relative.clone(),
+            asset_kind: .TextureKtx2,
+            bytes: move n_ktx,
+            detail: "role=normal;toksvig=true;mips=${n_parsed.levels.len()};w=${n_img.extent.width};h=${n_img.extent.height}",
+        })
+        out.push(ImportArtifact {
+            logical_path: "$stem/$o_slug.ktx2",
+            source_path: relative.clone(),
+            asset_kind: .TextureKtx2,
+            bytes: move o_ktx,
+            detail: "role=orm;toksvig=true;mips=${o_parsed.levels.len()};w=${o_img.extent.width};h=${o_img.extent.height}",
+        })
+        cooked[ni] = true
+        cooked[oi] = true
+    }
+
+    // Cook all remaining embedded images with Kaiser full mipmaps + BC7/BC5/ASTC.
+    for ii in 0u64..img_n {
+        if cooked[ii] { continue }
+        let decoded = floki_interop.PngCodec.decode(png_codec, doc.images[ii].png.view_of()) catch {
+            _ => fail .Invalid { field: "$relative:glb.image[$ii].png" },
+        }
+        let role_cs: floki_assets.TextureColorSpace = match roles[ii] {
+            2u8 => .NormalMap,
+            1u8 => .Linear,
+            _ => .Srgb,
+        }
+        let (codec, cs) = importer_resolve_texture_codec(route, role_cs)
+        let rep = floki_assets.cook_texture_with_report(
+            decoded.extent.width,
+            decoded.extent.height,
+            decoded.pixels.view_of(),
+            floki_assets.TextureCookConfig {
+                codec: codec,
+                color_space: cs,
+                filter: .Kaiser,
+                kaiser_alpha: 4.0,
+                generate_mipmaps: true,
+                supercompression: .Zstandard,
+                bc7_quality: .Balanced,
+            },
+        ) catch {
+            _ => fail .Invalid { field: "$relative:glb.image[$ii].cook" },
+        }
+        let _ = floki_assets.parse_ktx2(rep.ktx2_bytes.view_of()) catch {
+            _ => fail .Invalid { field: "$relative:glb.image[$ii].ktx2" },
+        }
+        let slug = importer_slug(doc.images[ii].name, "tex_$ii")
+        out.push(ImportArtifact {
+            logical_path: "$stem/$slug.ktx2",
+            source_path: relative.clone(),
+            asset_kind: .TextureKtx2,
+            bytes: move rep.ktx2_bytes,
+            detail: "mips=${rep.mip_levels};w=${rep.width};h=${rep.height};vram=${rep.vram_bytes}",
+        })
+    }
+}
+
+/// Import one `.glb` file into cooked `.fmesh` (LOD0..LOD3), `.fanim`, and
+/// mipmapped `.ktx2` artifacts, appending directly into `out`. Rejects empty
+/// JSON-only GLB stubs with `source.unknown` to preserve fail-closed behavior.
+pub fn import_glb_source(relative: str, data: [u8], config: ImportConfig, mut out: Vec<ImportArtifact>)
+    -> () fails { ImporterError } {
+    let doc = floki_interop.GlbCodec.decode(floki_interop.GlbCodec {}, data) catch {
+        _ => fail .Invalid { field: "$relative:glb.decode" },
+    }
+    if doc.meshes.is_empty() && doc.images.is_empty() && doc.animations.is_empty() {
+        fail .Invalid { field: "source.unknown" }
+    }
+    let before = out.len()
+    let stem = importer_strip_ext(relative)
+    glb_cook_mesh_lods(stem, relative, doc, config.lod_levels, mut out)?
+    glb_cook_animations(stem, relative, doc, mut out)?
+    glb_cook_textures(stem, relative, doc, config.texture_route, mut out)?
+    if out.len() == before { fail .Invalid { field: "source.unknown" } }
+}

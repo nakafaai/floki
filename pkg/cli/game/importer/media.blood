@@ -1,0 +1,423 @@
+/// Standalone authoring media cookers:
+/// - `.wav` -> 3.2 bpp `.qoa` (`floki_audio`) or lossless `.wav`
+/// - `.ttf` / `.otf` -> MSDF/MTSDF `.ffont` (`floki_assets`)
+/// - `.png` / `.exr` -> sRGB Kaiser mipmapped multi-mode BC7/BC5/BC3/ASTC `.ktx2`
+/// - Passthrough verification for pre-cooked `.fmesh`, `.ktx2`, `.qoa`, `.ffont`, `.fanim`
+namespace floki_cli
+
+priv struct ImporterWavData {
+    priv channels: u32
+    priv bits: u16
+    priv frames: u64
+    priv samples: Vec<f32>
+}
+
+priv fn importer_wav_tag(data: [u8], at: u64, tag: str) -> bool {
+    if at + 4 > data.len() { return false }
+    for i in 0u64..4 {
+        if data[at + i] != tag.byte(i) { return false }
+    }
+    true
+}
+
+/// Strict canonical RIFF/WAVE PCM parser: 48 kHz mono/stereo 16 or 24 bit.
+priv fn importer_wav_parse(data: [u8], relative: str) -> ImporterWavData fails { ImporterError } {
+    if data.len() < 44 || !importer_wav_tag(data, 0, "RIFF") || !importer_wav_tag(data, 8, "WAVE") {
+        fail .Invalid { field: "$relative:wav.header" }
+    }
+    if std.bytes.load_u32_le(data, 4).to_u64() + 8 != data.len() {
+        fail .Invalid { field: "$relative:wav.size" }
+    }
+    let fmt_seen = false
+    let data_seen = false
+    let channels: u32 = 0
+    let bits: u16 = 0
+    let frames: u64 = 0
+    let samples = Vec.new<f32>()
+    let pos: u64 = 12
+    while pos < data.len() {
+        if data.len() - pos < 8 { fail .Invalid { field: "$relative:wav.chunk_header" } }
+        let size = std.bytes.load_u32_le(data, pos + 4).to_u64()
+        let body = pos + 8
+        if size > data.len() - body { fail .Invalid { field: "$relative:wav.chunk_size" } }
+        let end = body + size
+        let pad = size % 2
+        let next = end + pad
+        if next > data.len() || (pad == 1 && data[end] != 0) {
+            fail .Invalid { field: "$relative:wav.chunk_pad" }
+        }
+        if importer_wav_tag(data, pos, "fmt ") {
+            if fmt_seen || data_seen || size != 16 { fail .Invalid { field: "$relative:wav.fmt" } }
+            let tag = std.bytes.load_u16_le(data, body)
+            let ch = std.bytes.load_u16_le(data, body + 2).to_u32()
+            let rate = std.bytes.load_u32_le(data, body + 4)
+            let byte_rate = std.bytes.load_u32_le(data, body + 8)
+            let align = std.bytes.load_u16_le(data, body + 12).to_u32()
+            let depth = std.bytes.load_u16_le(data, body + 14)
+            if tag != 1 || (ch != 1 && ch != 2) || (depth != 16 && depth != 24) {
+                fail .Invalid { field: "$relative:wav.fmt" }
+            }
+            let expected_align = ch * (depth.to_u32() / 8)
+            if rate != floki_audio.SAMPLE_RATE || align != expected_align ||
+                byte_rate != floki_audio.SAMPLE_RATE * expected_align {
+                fail .Invalid { field: "$relative:wav.fmt" }
+            }
+            channels = ch
+            bits = depth
+            fmt_seen = true
+        } else if importer_wav_tag(data, pos, "data") {
+            if !fmt_seen || data_seen || size == 0 { fail .Invalid { field: "$relative:wav.data" } }
+            let sample_bytes = bits.to_u64() / 8
+            let align = channels.to_u64() * sample_bytes
+            if size % align != 0 { fail .Invalid { field: "$relative:wav.data" } }
+            let count = size / sample_bytes
+            for i in 0u64..count {
+                let at = body + i * sample_bytes
+                if bits == 16 {
+                    let signed = std.bytes.load_u16_le(data, at).to_i16()
+                    samples.push((signed.to_f64() / 32768.0).to_f32())
+                } else {
+                    let signed = (std.bytes.load_u24_le(data, at) << 8).to_i32() >> 8
+                    samples.push((signed.to_f64() / 8388608.0).to_f32())
+                }
+            }
+            frames = size / align
+            data_seen = true
+        } else {
+            fail .Invalid { field: "$relative:wav.chunk" }
+        }
+        pos = next
+    }
+    if !fmt_seen || !data_seen { fail .Invalid { field: "$relative:wav.missing" } }
+    ImporterWavData { channels, bits, frames, samples }
+}
+
+/// Infer texture color space from filename hints when cooking standalone images.
+priv fn media_infer_color_space(relative: str) -> floki_assets.TextureColorSpace {
+    let low = importer_to_lower(relative)
+    if low.contains("_normal") || low.contains("-normal") || low.contains("_nrm") || low.contains("-nrm") {
+        return .NormalMap
+    }
+    if low.contains("_orm") || low.contains("-orm") || low.contains("_roughness") ||
+        low.contains("_metallic") || low.contains("_ao") {
+        return .Linear
+    }
+    .Srgb
+}
+
+/// Narkowicz ACES filmic tone curve for HDR linear RGB -> display `[0, 1]`.
+priv fn media_aces_filmic(x: f64) -> f64 {
+    let c = if x < 0.0 { 0.0 } else { x }
+    let num = c * (2.51 * c + 0.03)
+    let den = c * (2.43 * c + 0.59) + 0.14
+    std.f64.clamp(num / den, 0.0, 1.0)
+}
+
+/// Cook a 48 kHz `.wav` file into `.qoa` (default) or canonical lossless `.wav`.
+pub fn import_wav_source(relative: str, data: [u8], config: ImportConfig)
+    -> ImportArtifact fails { ImporterError } {
+    let wav = importer_wav_parse(data, relative)?
+    let pcm = floki_audio.Pcm { channels: wav.channels, samples: wav.samples.clone() }
+    let stem = importer_strip_ext(relative)
+    match config.audio_codec {
+        .Qoa => {
+            let clip = floki_audio.encode_qoa_pcm(pcm) catch {
+                _ => fail .Invalid { field: "$relative:qoa.encode" },
+            }
+            let bytes = importer_copy_bytes(clip.bytes_view())
+            let desc = floki_audio.QoaDecoder.validate(bytes.view_of()) catch {
+                _ => fail .Invalid { field: "$relative:qoa.verify" },
+            }
+            let decoded = floki_audio.QoaDecoder.decode_all_pcm(bytes.view_of()) catch {
+                _ => fail .Invalid { field: "$relative:qoa.decode" },
+            }
+            if decoded.channels != wav.channels || decoded.samples.len() != wav.samples.len() {
+                fail .Invalid { field: "$relative:qoa.verify" }
+            }
+            ImportArtifact {
+                logical_path: "$stem.qoa",
+                source_path: relative.clone(),
+                asset_kind: .Audio,
+                bytes: move bytes,
+                detail: "codec=qoa;channels=${desc.channels};rate=${desc.sample_rate};samples=${desc.samples}",
+            }
+        },
+        .Wav => {
+            let encoded = floki_audio.encode_wav(pcm, wav.bits) catch {
+                _ => fail .Invalid { field: "$relative:wav.encode" },
+            }
+            let bytes = std.bytes.Bytes.into_vec(move encoded)
+            let _ = importer_wav_parse(bytes.view_of(), relative)?
+            ImportArtifact {
+                logical_path: "$stem.wav",
+                source_path: relative.clone(),
+                asset_kind: .Audio,
+                bytes: move bytes,
+                detail: "codec=wav;channels=${wav.channels};bits=${wav.bits};frames=${wav.frames}",
+            }
+        },
+    }
+}
+
+/// Cook a TrueType `.ttf` or OpenType `.otf` font into a verified MSDF/MTSDF `.ffont`.
+pub fn import_font_source(relative: str, data: [u8], config: ImportConfig)
+    -> ImportArtifact fails { ImporterError } {
+    let cps = match config.font_range {
+        .Ascii => floki_assets.ascii_codepoints(),
+        .Latin1 => floki_assets.latin1_codepoints(),
+    }
+    let atlas = floki_assets.cook_font_atlas(
+        data, cps.view_of(), floki_assets.FontCookConfig.standard(),
+    ) catch {
+        _ => fail .Invalid { field: "$relative:font.cook" },
+    }
+    let ffont = floki_assets.encode_ffont(atlas) catch {
+        _ => fail .Invalid { field: "$relative:ffont.encode" },
+    }
+    let check = floki_assets.decode_ffont(ffont.view_of()) catch {
+        _ => fail .Invalid { field: "$relative:ffont.verify" },
+    }
+    let stem = importer_strip_ext(relative)
+    ImportArtifact {
+        logical_path: "$stem.ffont",
+        source_path: relative.clone(),
+        asset_kind: .Binary,
+        bytes: move ffont,
+        detail: "range=${config.font_range.name()};glyphs=${check.glyphs.len()};atlas=${check.atlas_width_px}x${check.atlas_height_px}",
+    }
+}
+
+/// Cook a standalone `.png` image into a full Kaiser mipmapped BC7/BC5/BC3/ASTC `.ktx2`.
+pub fn import_png_source(relative: str, data: [u8], config: ImportConfig)
+    -> ImportArtifact fails { ImporterError } {
+    let decoded = floki_interop.PngCodec.decode(floki_interop.PngCodec {}, data) catch {
+        _ => fail .Invalid { field: "$relative:png.decode" },
+    }
+    let role_cs = media_infer_color_space(relative)
+    let (codec, cs) = importer_resolve_texture_codec(config.texture_route, role_cs)
+    let rep = floki_assets.cook_texture_with_report(
+        decoded.extent.width,
+        decoded.extent.height,
+        decoded.pixels.view_of(),
+        floki_assets.TextureCookConfig {
+            codec: codec,
+            color_space: cs,
+            filter: .Kaiser,
+            kaiser_alpha: 4.0,
+            generate_mipmaps: true,
+            supercompression: .Zstandard,
+            bc7_quality: .Balanced,
+        },
+    ) catch {
+        _ => fail .Invalid { field: "$relative:png.ktx2" },
+    }
+    let _ = floki_assets.parse_ktx2(rep.ktx2_bytes.view_of()) catch {
+        _ => fail .Invalid { field: "$relative:png.ktx2.verify" },
+    }
+    let stem = importer_strip_ext(relative)
+    ImportArtifact {
+        logical_path: "$stem.ktx2",
+        source_path: relative.clone(),
+        asset_kind: .TextureKtx2,
+        bytes: move rep.ktx2_bytes,
+        detail: "route=${config.texture_route.name()};mips=${rep.mip_levels};w=${rep.width};h=${rep.height};vram=${rep.vram_bytes}",
+    }
+}
+
+/// Cook a linear OpenEXR `.exr` image into a Kaiser mipmapped BC7/ASTC `.ktx2`.
+pub fn import_exr_source(relative: str, data: [u8], config: ImportConfig)
+    -> ImportArtifact fails { ImporterError } {
+    let linear = floki_interop.ExrCodec.decode(floki_interop.ExrCodec {}, data) catch {
+        _ => fail .Invalid { field: "$relative:exr.decode" },
+    }
+    let w = linear.extent.width
+    let h = linear.extent.height
+    let max_rgb: f64 = 0.0
+    for px in linear.pixels {
+        let r = if std.f32.is_finite(px.r) { px.r.to_f64() } else { 0.0 }
+        let g = if std.f32.is_finite(px.g) { px.g.to_f64() } else { 0.0 }
+        let b = if std.f32.is_finite(px.b) { px.b.to_f64() } else { 0.0 }
+        if r > max_rgb { max_rgb = r }
+        if g > max_rgb { max_rgb = g }
+        if b > max_rgb { max_rgb = b }
+    }
+    let use_aces = max_rgb > 1.0
+    let rgba = Vec.with_capacity<u8>(linear.pixels.len() * 4)
+    for px in linear.pixels {
+        let r = if std.f32.is_finite(px.r) { px.r.to_f64() } else { 0.0 }
+        let g = if std.f32.is_finite(px.g) { px.g.to_f64() } else { 0.0 }
+        let b = if std.f32.is_finite(px.b) { px.b.to_f64() } else { 0.0 }
+        let a = if std.f32.is_finite(px.a) { std.f64.clamp(px.a.to_f64(), 0.0, 1.0) } else { 1.0 }
+        let lr = if use_aces { media_aces_filmic(r) } else { std.f64.clamp(r, 0.0, 1.0) }
+        let lg = if use_aces { media_aces_filmic(g) } else { std.f64.clamp(g, 0.0, 1.0) }
+        let lb = if use_aces { media_aces_filmic(b) } else { std.f64.clamp(b, 0.0, 1.0) }
+        rgba.push(floki_assets.linear_to_srgb_u8(lr))
+        rgba.push(floki_assets.linear_to_srgb_u8(lg))
+        rgba.push(floki_assets.linear_to_srgb_u8(lb))
+        rgba.push(std.f64.round(a * 255.0).to_u8())
+    }
+    let role_cs = media_infer_color_space(relative)
+    let (codec, cs) = importer_resolve_texture_codec(config.texture_route, role_cs)
+    let rep = floki_assets.cook_texture_with_report(
+        w, h, rgba.view_of(),
+        floki_assets.TextureCookConfig {
+            codec: codec,
+            color_space: cs,
+            filter: .Kaiser,
+            kaiser_alpha: 4.0,
+            generate_mipmaps: true,
+            supercompression: .Zstandard,
+            bc7_quality: .Balanced,
+        },
+    ) catch {
+        _ => fail .Invalid { field: "$relative:exr.ktx2" },
+    }
+    let _ = floki_assets.parse_ktx2(rep.ktx2_bytes.view_of()) catch {
+        _ => fail .Invalid { field: "$relative:exr.ktx2.verify" },
+    }
+    let stem = importer_strip_ext(relative)
+    ImportArtifact {
+        logical_path: "$stem.ktx2",
+        source_path: relative.clone(),
+        asset_kind: .TextureKtx2,
+        bytes: move rep.ktx2_bytes,
+        detail: "source=exr;aces=$use_aces;mips=${rep.mip_levels};w=$w;h=$h",
+    }
+}
+
+/// Re-compress an RGBA8 `.ktx2` file to the requested GPU block format or keep
+/// already-compressed KTX2 payloads verified as-is.
+priv fn media_cook_ktx2_source(
+    relative: str,
+    data: [u8],
+    route: ImporterTextureRoute,
+) -> ImportArtifact fails { ImporterError } {
+    let parsed = floki_assets.parse_ktx2(data) catch {
+        _ => fail .Invalid { field: "$relative:ktx2.parse" },
+    }
+    let src = parsed.source_format() catch {
+        _ => fail .Invalid { field: "$relative:ktx2.format" },
+    }
+    if src != .Rgba8 {
+        return ImportArtifact {
+            logical_path: relative.clone(),
+            source_path: relative.clone(),
+            asset_kind: .TextureKtx2,
+            bytes: importer_copy_bytes(data),
+            detail: "ktx2=passthrough;levels=${parsed.levels.len()}",
+        }
+    }
+    let is_srgb = parsed.dfd.transfer_function == floki_assets.KHR_DF_TRANSFER_SRGB
+    let w = parsed.header.pixel_width
+    let h = parsed.header.pixel_height
+    let levels = Vec.with_capacity<Vec<u8>>(parsed.levels.len())
+    let out_fmt: floki_assets.Ktx2SourceFormat = match route {
+        .Auto | .Bc7 => .Bc7,
+        .Bc5 => .Bc5,
+        .Bc3 => .Bc3,
+        .Astc4x4 => .Astc4x4,
+        .Astc6x6 => .Astc6x6,
+    }
+    let out_srgb = if out_fmt == .Bc5 { false } else { is_srgb }
+    for m in 0u64..parsed.levels.len() {
+        let raw = parsed.decode_level(m, floki_assets.KTX2_DEFAULT_MAX_LEVEL_BYTES) catch {
+            _ => fail .Invalid { field: "$relative:ktx2.level" },
+        }
+        let mw = std.num.max(1u32, w >> m.to_u32())
+        let mh = std.num.max(1u32, h >> m.to_u32())
+        let blocks = match out_fmt {
+            .Bc7 => floki_assets.encode_bc7_multimode_rgba8(mw, mh, raw.view_of(), .Balanced) catch {
+                _ => fail .Invalid { field: "$relative:bc7.encode" },
+            },
+            .Bc5 => floki_assets.encode_bc5_refined_rgba8(mw, mh, raw.view_of()) catch {
+                _ => fail .Invalid { field: "$relative:bc5.encode" },
+            },
+            .Bc3 => floki_assets.encode_bc3_rgba8(mw, mh, raw.view_of()) catch {
+                _ => fail .Invalid { field: "$relative:bc3.encode" },
+            },
+            .Astc4x4 => floki_assets.encode_astc4x4_rgba8(mw, mh, raw.view_of(), out_srgb) catch {
+                _ => fail .Invalid { field: "$relative:astc4x4.encode" },
+            },
+            _ => floki_assets.encode_astc6x6_rgba8(mw, mh, raw.view_of(), out_srgb) catch {
+                _ => fail .Invalid { field: "$relative:astc6x6.encode" },
+            },
+        }
+        levels.push(move blocks)
+    }
+    let encoded = floki_assets.encode_ktx2(floki_assets.Ktx2WriteSpec {
+        width: w, height: h, depth: 0, layer_count: 0, face_count: 1,
+        source_format: out_fmt, is_srgb: out_srgb, supercompression: .Zstandard,
+        kvd: [], sgd: [], mip_levels_raw: move levels,
+    }) catch {
+        _ => fail .Invalid { field: "$relative:ktx2.encode" },
+    }
+    let check = floki_assets.parse_ktx2(encoded.view_of()) catch {
+        _ => fail .Invalid { field: "$relative:ktx2.verify" },
+    }
+    ImportArtifact {
+        logical_path: relative.clone(),
+        source_path: relative.clone(),
+        asset_kind: .TextureKtx2,
+        bytes: move encoded,
+        detail: "route=${route.name()};levels=${check.levels.len()};w=$w;h=$h",
+    }
+}
+
+/// Validate and carry pre-cooked runtime assets mixed inside an authoring folder.
+pub fn import_passthrough_cooked(relative: str, ext: str, data: [u8], config: ImportConfig)
+    -> ImportArtifact fails { ImporterError } {
+    match ext {
+        "fmesh" => {
+            let mesh = floki_assets.decode_meshlet_mesh(
+                data, floki_assets.FMESH_DEFAULT_MAX_DECODED_BYTES,
+            ) catch {
+                _ => fail .Invalid { field: "$relative:fmesh.decode" },
+            }
+            ImportArtifact {
+                logical_path: relative.clone(),
+                source_path: relative.clone(),
+                asset_kind: .Meshlet,
+                bytes: importer_copy_bytes(data),
+                detail: "meshlets=${mesh.meshlet_count()};vertices=${mesh.vertex_count()};triangles=${mesh.triangle_count()}",
+            }
+        },
+        "ktx2" => media_cook_ktx2_source(relative, data, config.texture_route)?,
+        "qoa" => {
+            let desc = floki_audio.QoaDecoder.validate(data) catch {
+                _ => fail .Invalid { field: "$relative:qoa.decode" },
+            }
+            ImportArtifact {
+                logical_path: relative.clone(),
+                source_path: relative.clone(),
+                asset_kind: .Audio,
+                bytes: importer_copy_bytes(data),
+                detail: "codec=qoa;channels=${desc.channels};rate=${desc.sample_rate}",
+            }
+        },
+        "ffont" => {
+            let atlas = floki_assets.decode_ffont(data) catch {
+                _ => fail .Invalid { field: "$relative:ffont.decode" },
+            }
+            ImportArtifact {
+                logical_path: relative.clone(),
+                source_path: relative.clone(),
+                asset_kind: .Binary,
+                bytes: importer_copy_bytes(data),
+                detail: "glyphs=${atlas.glyphs.len()};atlas=${atlas.atlas_width_px}x${atlas.atlas_height_px}",
+            }
+        },
+        "fanim" => {
+            let clip = floki_rig.decode_fanim(data) catch {
+                _ => fail .Invalid { field: "$relative:fanim.decode" },
+            }
+            ImportArtifact {
+                logical_path: relative.clone(),
+                source_path: relative.clone(),
+                asset_kind: .Binary,
+                bytes: importer_copy_bytes(data),
+                detail: "joints=${clip.joint_count};tracks=${clip.tracks.len()}",
+            }
+        },
+        _ => fail .Invalid { field: "source.unknown" },
+    }
+}

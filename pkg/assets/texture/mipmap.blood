@@ -1,0 +1,512 @@
+/// sRGB-correct separable Kaiser and Lanczos3 mipmap generator with tangent-space
+/// normal-map renormalization and Toksvig (2005) roughness variance baking.
+namespace floki_assets
+
+/// Resampling kernel used for mipmap downsampling.
+@derive(Copy, Eq, std.Show)
+pub enum MipFilter {
+    Kaiser,
+    Lanczos3,
+}
+
+/// Color-space and vector interpretation for mipmap filtering.
+@derive(Copy, Eq, std.Show)
+pub enum TextureColorSpace {
+    Srgb,
+    Linear,
+    NormalMap,
+}
+
+/// Configuration for full or capped mipmap chain generation.
+@derive(Copy, Eq)
+pub struct MipmapConfig {
+    pub filter: MipFilter = .Kaiser
+    pub kaiser_alpha: f64 = 4.0
+    pub color_space: TextureColorSpace = .Srgb
+    pub max_levels: u32 = 0
+    pub clamp_edge: bool = true
+}
+
+pub fn MipmapConfig.srgb_kaiser() -> MipmapConfig {
+    MipmapConfig {}
+}
+
+pub fn MipmapConfig.linear_kaiser() -> MipmapConfig {
+    MipmapConfig { color_space: .Linear }
+}
+
+pub fn MipmapConfig.normal_kaiser() -> MipmapConfig {
+    MipmapConfig { color_space: .NormalMap }
+}
+
+/// One RGBA8 mipmap level image.
+@derive(Eq)
+pub struct MipLevel {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// Paired normal-map and Toksvig-variance-baked roughness/ORM mip chains.
+@derive(Eq)
+pub struct ToksvigMipChain {
+    pub normal_mips: Vec<MipLevel>
+    pub orm_mips: Vec<MipLevel>
+}
+
+/// Convert an 8-bit IEC 61966-2-1 sRGB channel sample to linear light in `[0.0, 1.0]`.
+pub fn srgb_u8_to_linear(v: u8) -> f64 {
+    let c = v.to_f64() / 255.0
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f64.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// Convert a linear light sample in `[0.0, 1.0]` to an 8-bit IEC 61966-2-1 sRGB value.
+pub fn linear_to_srgb_u8(v: f64) -> u8 {
+    let c = std.f64.clamp(v, 0.0, 1.0)
+    let s = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055
+    }
+    std.f64.round(std.f64.clamp(s, 0.0, 1.0) * 255.0).to_u8()
+}
+
+priv fn mm_build_srgb_lut() -> [f32; 256] {
+    let lut: [f32; 256] = [0.0; 256]
+    for i in 0u64..256 {
+        lut[i] = srgb_u8_to_linear(i.to_u8()).to_f32()
+    }
+    lut
+}
+
+priv fn mm_sinc(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if ax < 1.0e-9 { return 1.0 }
+    let px = std.f64.PI * ax
+    std.f64.sin(px) / px
+}
+
+/// Zeroth-order modified Bessel function of the first kind `I0(x)`.
+priv fn mm_bessel_i0(x: f64) -> f64 {
+    let half = 0.5 * x
+    let half_sq = half * half
+    let sum = 1.0
+    let term = 1.0
+    for k in 1u64..24 {
+        let kf = k.to_f64()
+        term = term * half_sq / (kf * kf)
+        sum += term
+        if term < 1.0e-15 * sum { break }
+    }
+    sum
+}
+
+priv fn mm_filter_eval(filter: MipFilter, x: f64, radius: f64, alpha: f64, inv_i0_alpha: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if ax >= radius { return 0.0 }
+    let s = mm_sinc(x)
+    match filter {
+        .Kaiser => {
+            let ratio = ax / radius
+            let arg = alpha * std.f64.sqrt(std.f64.max(0.0, 1.0 - ratio * ratio))
+            s * mm_bessel_i0(arg) * inv_i0_alpha
+        },
+        .Lanczos3 => s * mm_sinc(ax / radius),
+    }
+}
+
+priv struct ResampleTable {
+    priv starts: Vec<u64>
+    priv counts: Vec<u64>
+    priv indices: Vec<u64>
+    priv weights: Vec<f32>
+}
+
+priv fn mm_wrap_or_clamp(idx: i64, dim: i64, clamp_edge: bool) -> u64 {
+    if clamp_edge {
+        if idx < 0 { 0 } else if idx >= dim { (dim - 1).to_u64() } else { idx.to_u64() }
+    } else {
+        let m = idx % dim
+        if m < 0 { (m + dim).to_u64() } else { m.to_u64() }
+    }
+}
+
+priv fn mm_build_resample_table(
+    src_dim: u32,
+    dst_dim: u32,
+    filter: MipFilter,
+    kaiser_alpha: f64,
+    clamp_edge: bool,
+) -> ResampleTable {
+    let src_f = src_dim.to_f64()
+    let dst_f = dst_dim.to_f64()
+    let scale = src_f / dst_f
+    let base_radius = 3.0
+    let support = base_radius * std.f64.max(1.0, scale)
+    let inv_scale = 1.0 / std.f64.max(1.0, scale)
+    let inv_i0 = 1.0 / mm_bessel_i0(kaiser_alpha)
+
+    let dst_n = dst_dim.to_u64()
+    let src_i = src_dim.to_i64()
+    let starts = Vec.with_capacity<u64>(dst_n)
+    let counts = Vec.with_capacity<u64>(dst_n)
+    let est_taps = dst_n * (std.f64.ceil(support * 2.0).to_u64() + 2)
+    let indices = Vec.with_capacity<u64>(est_taps)
+    let weights = Vec.with_capacity<f32>(est_taps)
+
+    for d in 0u64..dst_n {
+        let center = (d.to_f64() + 0.5) * scale - 0.5
+        let lo = std.f64.floor(center - support).to_i64()
+        let hi = std.f64.ceil(center + support).to_i64()
+        let start = indices.len()
+        let sum_w = 0.0
+        let s = lo
+        while s <= hi {
+            let x = (s.to_f64() - center) * inv_scale
+            let w = mm_filter_eval(filter, x, base_radius, kaiser_alpha, inv_i0)
+            if std.f64.abs(w) > 1.0e-7 {
+                indices.push(mm_wrap_or_clamp(s, src_i, clamp_edge))
+                weights.push(w.to_f32())
+                sum_w += w
+            }
+            s += 1
+        }
+        let cnt = indices.len() - start
+        if cnt == 0 || std.f64.abs(sum_w) < 1.0e-9 {
+            let nearest = mm_wrap_or_clamp(std.f64.round(center).to_i64(), src_i, clamp_edge)
+            indices.push(nearest)
+            weights.push(1.0)
+            starts.push(start)
+            counts.push(1)
+        } else {
+            let inv_sum = (1.0 / sum_w).to_f32()
+            for ti in start..(start + cnt) {
+                weights[ti] = weights[ti] * inv_sum
+            }
+            starts.push(start)
+            counts.push(cnt)
+        }
+    }
+    ResampleTable {
+        starts: move starts,
+        counts: move counts,
+        indices: move indices,
+        weights: move weights,
+    }
+}
+
+priv fn mm_resample_f32_rgba(
+    src: [f32],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    filter: MipFilter,
+    kaiser_alpha: f64,
+    clamp_edge: bool,
+) -> Vec<f32> {
+    let tab_x = mm_build_resample_table(src_w, dst_w, filter, kaiser_alpha, clamp_edge)
+    let tab_y = mm_build_resample_table(src_h, dst_h, filter, kaiser_alpha, clamp_edge)
+
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+
+    // Pass 1: Horizontal filter (src_w x src_h) -> (dst_w x src_h).
+    let temp = Vec.filled<f32>(dw * sh * 4, 0.0)
+    for y in 0u64..sh {
+        let src_row = y * sw * 4
+        let dst_row = y * dw * 4
+        for x in 0u64..dw {
+            let st = tab_x.starts[x]
+            let cn = tab_x.counts[x]
+            let r: f32 = 0.0
+            let g: f32 = 0.0
+            let b: f32 = 0.0
+            let a: f32 = 0.0
+            for k in st..(st + cn) {
+                let sx = tab_x.indices[k]
+                let w = tab_x.weights[k]
+                let base = src_row + sx * 4
+                r += src[base] * w
+                g += src[base + 1] * w
+                b += src[base + 2] * w
+                a += src[base + 3] * w
+            }
+            let out_base = dst_row + x * 4
+            temp[out_base] = r
+            temp[out_base + 1] = g
+            temp[out_base + 2] = b
+            temp[out_base + 3] = a
+        }
+    }
+
+    // Pass 2: Vertical filter (dst_w x src_h) -> (dst_w x dst_h).
+    let dst = Vec.filled<f32>(dw * dh * 4, 0.0)
+    for y in 0u64..dh {
+        let st = tab_y.starts[y]
+        let cn = tab_y.counts[y]
+        let dst_row = y * dw * 4
+        for k in st..(st + cn) {
+            let sy = tab_y.indices[k]
+            let w = tab_y.weights[k]
+            let src_row = sy * dw * 4
+            for x in 0u64..dw {
+                let di = dst_row + x * 4
+                let si = src_row + x * 4
+                dst[di] += temp[si] * w
+                dst[di + 1] += temp[si + 1] * w
+                dst[di + 2] += temp[si + 2] * w
+                dst[di + 3] += temp[si + 3] * w
+            }
+        }
+    }
+    dst
+}
+
+priv fn mm_validate_rgba(width: u32, height: u32, rgba: [u8]) -> () fails { Error } {
+    if width == 0 || height == 0 {
+        fail .InvalidParam { field: "mipmap.extent" }
+    }
+    let px = std.u64.checked_mul(width.to_u64(), height.to_u64()) catch {
+        _ => fail .InvalidParam { field: "mipmap.extent" },
+    }
+    let expected = std.u64.checked_mul(px, 4) catch {
+        _ => fail .InvalidParam { field: "mipmap.extent" },
+    }
+    if rgba.len() != expected {
+        fail .InvalidParam { field: "mipmap.rgba" }
+    }
+}
+
+priv fn mm_full_level_count(width: u32, height: u32, max_levels: u32) -> u32 {
+    let full = max_possible_mips(width, height, 1)
+    if max_levels == 0 || max_levels > full { full } else { max_levels }
+}
+
+priv fn mm_decode_to_f32(rgba: [u8], color_space: TextureColorSpace) -> Vec<f32> {
+    let n = rgba.len()
+    let out = Vec.with_capacity<f32>(n)
+    let pixels = n / 4
+    match color_space {
+        .Srgb => {
+            let lut = mm_build_srgb_lut()
+            let inv255: f32 = 1.0f32 / 255.0f32
+            for i in 0u64..pixels {
+                let at = i * 4
+                out.push(lut[rgba[at].to_u64()])
+                out.push(lut[rgba[at + 1].to_u64()])
+                out.push(lut[rgba[at + 2].to_u64()])
+                out.push(rgba[at + 3].to_f32() * inv255)
+            }
+        },
+        .Linear => {
+            let inv255: f32 = 1.0f32 / 255.0f32
+            for i in 0u64..n {
+                out.push(rgba[i].to_f32() * inv255)
+            }
+        },
+        .NormalMap => {
+            let inv255: f32 = 1.0f32 / 255.0f32
+            for i in 0u64..pixels {
+                let at = i * 4
+                let nx = rgba[at].to_f32() * (2.0f32 * inv255) - 1.0f32
+                let ny = rgba[at + 1].to_f32() * (2.0f32 * inv255) - 1.0f32
+                let nz = rgba[at + 2].to_f32() * (2.0f32 * inv255) - 1.0f32
+                let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+                if len > 1.0e-6f32 {
+                    out.push(nx / len)
+                    out.push(ny / len)
+                    out.push(nz / len)
+                } else {
+                    out.push(0.0f32)
+                    out.push(0.0f32)
+                    out.push(1.0f32)
+                }
+                out.push(rgba[at + 3].to_f32() * inv255)
+            }
+        },
+    }
+    out
+}
+
+priv fn mm_encode_from_f32(buf: [f32], color_space: TextureColorSpace) -> Vec<u8> {
+    let n = buf.len()
+    let pixels = n / 4
+    let out = Vec.with_capacity<u8>(n)
+    match color_space {
+        .Srgb => {
+            for i in 0u64..pixels {
+                let at = i * 4
+                out.push(linear_to_srgb_u8(buf[at].to_f64()))
+                out.push(linear_to_srgb_u8(buf[at + 1].to_f64()))
+                out.push(linear_to_srgb_u8(buf[at + 2].to_f64()))
+                out.push(std.f32.round(std.f32.clamp(buf[at + 3], 0.0f32, 1.0f32) * 255.0f32).to_u8())
+            }
+        },
+        .Linear => {
+            for i in 0u64..n {
+                out.push(std.f32.round(std.f32.clamp(buf[i], 0.0f32, 1.0f32) * 255.0f32).to_u8())
+            }
+        },
+        .NormalMap => {
+            for i in 0u64..pixels {
+                let at = i * 4
+                let nx = buf[at]
+                let ny = buf[at + 1]
+                let nz = buf[at + 2]
+                let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+                let (ux, uy, uz): (f32, f32, f32) = if len > 1.0e-6f32 {
+                    (nx / len, ny / len, nz / len)
+                } else {
+                    (0.0f32, 0.0f32, 1.0f32)
+                }
+                out.push(std.f32.round(std.f32.clamp(ux * 0.5f32 + 0.5f32, 0.0f32, 1.0f32) * 255.0f32).to_u8())
+                out.push(std.f32.round(std.f32.clamp(uy * 0.5f32 + 0.5f32, 0.0f32, 1.0f32) * 255.0f32).to_u8())
+                out.push(std.f32.round(std.f32.clamp(uz * 0.5f32 + 0.5f32, 0.0f32, 1.0f32) * 255.0f32).to_u8())
+                out.push(255u8)
+            }
+        },
+    }
+    out
+}
+
+/// Generate a complete (or capped) mipmap chain down to `1x1` using separable
+/// Kaiser (default alpha=4.0) or Lanczos3 filtering in the proper color space.
+///
+/// For `.Srgb`, RGB channels are linearized before filtering and re-encoded to
+/// sRGB afterwards while alpha remains linear. For `.NormalMap`, XYZ normals are
+/// linearly filtered and renormalized to unit length at every mip level.
+pub fn generate_mipmaps(
+    width: u32,
+    height: u32,
+    rgba: [u8],
+    config: MipmapConfig,
+) -> Vec<MipLevel> fails { Error } {
+    mm_validate_rgba(width, height, rgba)?
+    if !std.f64.is_finite(config.kaiser_alpha) || config.kaiser_alpha <= 0.0 || config.kaiser_alpha > 20.0 {
+        fail .InvalidParam { field: "mipmap.kaiser_alpha" }
+    }
+    let levels_n = mm_full_level_count(width, height, config.max_levels)
+    let out = Vec.with_capacity<MipLevel>(levels_n.to_u64())
+
+    let base_copy = Vec.with_capacity<u8>(rgba.len())
+    for b in rgba { base_copy.push(b) }
+    out.push(MipLevel { width, height, rgba: move base_copy })
+    if levels_n <= 1 { return out }
+
+    let cur_w = width
+    let cur_h = height
+    let cur_f32 = mm_decode_to_f32(rgba, config.color_space)
+    for _ in 1u32..levels_n {
+        let next_w = std.num.max(1u32, cur_w >> 1u32)
+        let next_h = std.num.max(1u32, cur_h >> 1u32)
+        let next_f32 = mm_resample_f32_rgba(
+            cur_f32.view_of(), cur_w, cur_h, next_w, next_h,
+            config.filter, config.kaiser_alpha, config.clamp_edge,
+        )
+        let encoded = mm_encode_from_f32(next_f32.view_of(), config.color_space)
+        out.push(MipLevel { width: next_w, height: next_h, rgba: move encoded })
+        cur_w = next_w
+        cur_h = next_h
+        cur_f32 = move next_f32
+    }
+    out
+}
+
+/// Apply Michael Toksvig (2005) normal-length shortening variance directly to a
+/// GGX perceptual roughness value `roughness` in `[0.0, 1.0]`.
+pub fn toksvig_adjust_roughness(roughness: f64, avg_normal_len: f64) -> f64 {
+    let r = std.f64.clamp(roughness, 0.04, 1.0)
+    let l = std.f64.clamp(avg_normal_len, 0.001, 1.0)
+    if l >= 0.999999 || r >= 1.0 { return std.f64.clamp(roughness, 0.0, 1.0) }
+    let r2 = r * r
+    let s = 2.0 / (r2 * r2) - 2.0
+    let ft = l / (l + s * (1.0 - l))
+    let s_prime = ft * s
+    let r4_prime = 2.0 / (s_prime + 2.0)
+    let r_prime = std.f64.sqrt(std.f64.sqrt(std.f64.clamp(r4_prime, 0.0, 1.0)))
+    std.f64.clamp(std.f64.max(roughness, r_prime), 0.0, 1.0)
+}
+
+/// Generate synchronized normal-map and ORM/roughness mip chains where normal
+/// vector shortening at every mip level `>= 1` is baked into the companion
+/// `roughness_channel` (`0..=3`, default `1` for ORM green) via Toksvig (2005).
+pub fn generate_mipmaps_with_toksvig(
+    width: u32,
+    height: u32,
+    normal_rgba: [u8],
+    orm_rgba: [u8],
+    roughness_channel: u64,
+    filter: MipFilter,
+    kaiser_alpha: f64,
+) -> ToksvigMipChain fails { Error } {
+    mm_validate_rgba(width, height, normal_rgba)?
+    mm_validate_rgba(width, height, orm_rgba)?
+    if roughness_channel > 3 {
+        fail .InvalidParam { field: "toksvig.roughness_channel" }
+    }
+    if !std.f64.is_finite(kaiser_alpha) || kaiser_alpha <= 0.0 || kaiser_alpha > 20.0 {
+        fail .InvalidParam { field: "mipmap.kaiser_alpha" }
+    }
+    let levels_n = mm_full_level_count(width, height, 0)
+    let normal_mips = Vec.with_capacity<MipLevel>(levels_n.to_u64())
+    let orm_mips = Vec.with_capacity<MipLevel>(levels_n.to_u64())
+
+    let n0 = Vec.with_capacity<u8>(normal_rgba.len())
+    for b in normal_rgba { n0.push(b) }
+    let o0 = Vec.with_capacity<u8>(orm_rgba.len())
+    for b in orm_rgba { o0.push(b) }
+    normal_mips.push(MipLevel { width, height, rgba: move n0 })
+    orm_mips.push(MipLevel { width, height, rgba: move o0 })
+    if levels_n <= 1 {
+        return ToksvigMipChain { normal_mips: move normal_mips, orm_mips: move orm_mips }
+    }
+
+    let cur_w = width
+    let cur_h = height
+    // Keep unnormalized filtered normals across levels so variance accumulates accurately.
+    let cur_n = mm_decode_to_f32(normal_rgba, .NormalMap)
+    let cur_o = mm_decode_to_f32(orm_rgba, .Linear)
+    for _ in 1u32..levels_n {
+        let next_w = std.num.max(1u32, cur_w >> 1u32)
+        let next_h = std.num.max(1u32, cur_h >> 1u32)
+        let next_n = mm_resample_f32_rgba(
+            cur_n.view_of(), cur_w, cur_h, next_w, next_h, filter, kaiser_alpha, true,
+        )
+        let next_o = mm_resample_f32_rgba(
+            cur_o.view_of(), cur_w, cur_h, next_w, next_h, filter, kaiser_alpha, true,
+        )
+        let px_count = next_w.to_u64() * next_h.to_u64()
+        let baked_o = next_o.clone()
+        for i in 0u64..px_count {
+            let at = i * 4
+            let nx = next_n[at].to_f64()
+            let ny = next_n[at + 1].to_f64()
+            let nz = next_n[at + 2].to_f64()
+            let nlen = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+            let base_r = baked_o[at + roughness_channel].to_f64()
+            baked_o[at + roughness_channel] = toksvig_adjust_roughness(base_r, nlen).to_f32()
+        }
+        normal_mips.push(MipLevel {
+            width: next_w,
+            height: next_h,
+            rgba: mm_encode_from_f32(next_n.view_of(), .NormalMap),
+        })
+        orm_mips.push(MipLevel {
+            width: next_w,
+            height: next_h,
+            rgba: mm_encode_from_f32(baked_o.view_of(), .Linear),
+        })
+        cur_w = next_w
+        cur_h = next_h
+        cur_n = move next_n
+        cur_o = move next_o
+    }
+    ToksvigMipChain { normal_mips: move normal_mips, orm_mips: move orm_mips }
+}
