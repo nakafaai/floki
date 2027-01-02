@@ -6,11 +6,11 @@ It declares zero host capabilities (`caps: []`), zero FFI imports, and zero `std
 
 ## Exports
 
-- **Cross-backend GPU ABI (`abi.blood`):** `@repr(C) @derive(Copy, Eq, abi.C, abi.Metal, abi.Hlsl)` records with exact 4-byte scalar layouts and little-endian codecs: `ContinuumParticle` (64 B), `SparseBrickHeader` (32 B), `PyroVoxelCell` (32 B), and `ContinuumDispatchParams` (48 B), plus `c_header()`, `hlsl_header()`, and `metal_header()`.
-- **Pure Blood GPU compute shaders (`shaders.blood`):** standalone C11 header (`CONTINUUM_C_HEADER`), HLSL ABI header (`HLSL_CONTINUUM_ABI_HEADER`), Direct3D 12 `cs_5_1` and `cs_6_0` compute kernels (`floki_continuum_p2g`, `floki_continuum_grid_step`, `floki_continuum_g2p`, `floki_pyro_advect`), and Metal 3 compute translation unit (`MSL_CONTINUUM_SRC`).
-- **Sparse `8x8x8` voxel brick grid (`sparse_grid.blood`):** deterministic spatial-hashed sparse brick allocator with negative-coordinate floor division, strict `floki_sim_core.SolverBudget` brick and VRAM enforcement, quadratic B-spline weights, and trilinear sampling without allocating unoccupied bricks.
-- **CPU APIC/FLIP and MLS-MPM reference (`mpm_apic.blood`):** APIC/FLIP liquid with sparse pressure projection, free-surface handling, buoyancy, drag, and two-way `floki_sim_core.CouplingLedger` Newton's 3rd Law impulse exchange with rigid bodies and cloth; plus MLS-MPM snow (3x3 SVD singular-value clamping), wet mud and sand (Drucker-Prager yield projection), and Neo-Hookean elastic solids with `det(F) > 0` clamping and machine-precision linear momentum conservation.
-- **CPU sparse Pyro solver and BLAKE3 checkpoints (`pyro.blood`):** sparse `8x8x8` brick smoke and fire solver with semi-Lagrangian and clamped MacCormack advection, thermal buoyancy, vorticity confinement, combustion heat release, OpenVDB-ready sorted sparse brick iteration, and bit-exact BLAKE3-verified `ContinuumCheckpoint` serialization and restore.
+- **Cross-backend GPU ABI ([`abi.blood`](abi.blood)):** `@repr(C) @derive(Copy, Eq, abi.C, abi.Metal, abi.Hlsl)` records with exact 4-byte scalar layouts and little-endian codecs: `ContinuumParticle` (64 B), `SparseBrickHeader` (32 B), `PyroVoxelCell` (32 B), and `ContinuumDispatchParams` (48 B), plus `c_header()`, `hlsl_header()`, and `metal_header()`.
+- **Pure Blood GPU compute shaders ([`shaders/headers.blood`](shaders/headers.blood), [`shaders/hlsl.blood`](shaders/hlsl.blood), [`shaders/metal.blood`](shaders/metal.blood)):** standalone C11 header (`CONTINUUM_C_HEADER`), HLSL ABI header (`HLSL_CONTINUUM_ABI_HEADER`), Direct3D 12 `cs_5_1` and `cs_6_0` compute kernels (`floki_continuum_p2g`, `floki_continuum_grid_step`, `floki_continuum_g2p`, `floki_pyro_advect`), and Metal 3 compute translation unit (`MSL_CONTINUUM_SRC`).
+- **Sparse `8x8x8` voxel brick grid ([`sparse_grid.blood`](sparse_grid.blood)):** deterministic spatial-hashed sparse brick allocator with negative-coordinate floor division, strict `floki_sim_core.SolverBudget` brick and VRAM enforcement, quadratic B-spline weights, and trilinear sampling without allocating unoccupied bricks.
+- **CPU APIC/FLIP and MLS-MPM reference ([`mpm/constitutive.blood`](mpm/constitutive.blood), [`mpm/world.blood`](mpm/world.blood), [`mpm/step.blood`](mpm/step.blood)):** built directly on `floki_math.Mat3` and `floki_math.svd3`, providing APIC/FLIP liquid with sparse pressure projection, free-surface handling, buoyancy, drag, and two-way `floki_sim_core.CouplingLedger` Newton's 3rd Law impulse exchange with rigid bodies and cloth; plus MLS-MPM snow (3x3 SVD singular-value clamping), wet mud and sand (Drucker-Prager yield projection), and Neo-Hookean elastic solids with `det(F) > 0` clamping and machine-precision linear momentum conservation.
+- **CPU sparse Pyro solver and BLAKE3 checkpoints ([`pyro/state.blood`](pyro/state.blood), [`pyro/step.blood`](pyro/step.blood), [`pyro/checkpoint.blood`](pyro/checkpoint.blood)):** sparse `8x8x8` brick smoke and fire solver with semi-Lagrangian and clamped MacCormack advection, thermal buoyancy, vorticity confinement, combustion heat release, OpenVDB-ready sorted sparse brick iteration, and bit-exact BLAKE3-verified `ContinuumCheckpoint` serialization and restore.
 
 ## Resident sparse continuum
 
@@ -50,7 +50,7 @@ The [CPU reaction test](reference/combustion_tests.blood) isolates one hot cell 
 
 ## Bounded liquid and fire trials
 
-The [dam](effect_kernels_dam.blood) and [plume](effect_kernels_plume.blood) have fixed domains and a 1,200-tick clock at 240 Hz. Their integer layouts allow exact CPU replay. Call `DamBreak.new()` or `RisingPlume.new()`, advance with `step_tick()` and inspect `particles()` or `cells()`. A step beyond five seconds fails. These specializations have their own feedback layouts. The sparse world and checkpoint layouts above remain separate.
+The [dam](effects/dam.blood) and [plume](effects/plume.blood) have fixed domains and a 1,200-tick clock at 240 Hz. Their integer layouts allow exact CPU replay. Call `DamBreak.new()` or `RisingPlume.new()`, advance with `step_tick()` and inspect `particles()` or `cells()`. A step beyond five seconds fails. These specializations have their own feedback layouts. The sparse world and checkpoint layouts above remain separate.
 
 The dam starts with 32 by 48 by 16 water particles at 25 mm pitch. Gravity loads a closed gate for 48 ticks, then its lower edge rises one 50 mm grid row every six ticks. The liquid uses the quadratic spline and nonnegative pressure law from the MPM solver with a 36 kPa bulk modulus, zero viscosity and pure APIC transfer. A 48 by 32 by 16 grid includes the support halo. Each particle sends exactly 4,096 integer mass units to its 27-node stencil. The grid integrates gravity and slip boundaries before the return transfer reconstructs the full affine velocity and updates volume.
 
@@ -58,7 +58,7 @@ The plume fills a 32 by 64 by 32 volume at 25 mm pitch. A circular bottom burner
 
 ### Compute contract
 
-Use [`effect_hlsl_source(plume)` or `effect_metal_source(plume)`](effect_kernels.blood) with `false` for the dam and `true` for the plume. Dispatch 64 threads per group along X. Each row contains little-endian signed 32-bit words. Site IDs run from zero with X fastest, then Y, then Z. The tick begins at zero and advances in the kernel. Bind storage at Metal slots 6 and 7 or HLSL u0 and u1 respectively.
+Use [`effect_hlsl_source(plume)` or `effect_metal_source(plume)`](effects/kernels.blood) with `false` for the dam and `true` for the plume. Dispatch 64 threads per group along X. Each row contains little-endian signed 32-bit words. Site IDs run from zero with X fastest, then Y, then Z. The tick begins at zero and advances in the kernel. Bind storage at Metal slots 6 and 7 or HLSL u0 and u1 respectively.
 
 | Entry | Groups | First buffer | Second buffer |
 | --- | ---: | --- | --- |
@@ -70,7 +70,7 @@ Use [`effect_hlsl_source(plume)` or `effect_metal_source(plume)`](effect_kernels
 | `floki_plume_step` | 1,024 | Read prior cells | Write next cells |
 | `floki_plume_observe` | 16 | Unbound | Read updated cells |
 
-Insert a storage barrier after each pass. The [observation kernels](effect_observation.blood) write a separate 32-byte record per lane at Metal slot 8 or HLSL u2. Bind a new range on each tick, 12,288 bytes for the dam or 32,768 for the plume. Observe the dam after gather and the plume before swapping its two cell buffers. Each lane visits 64 sites at a stride of 384 or 1,024. The first two unsigned words record the absolute tick and the lane index.
+Insert a storage barrier after each pass. The [observation kernels](effects/observation.blood) write a separate 32-byte record per lane at Metal slot 8 or HLSL u2. Bind a new range on each tick, 12,288 bytes for the dam or 32,768 for the plume. Observe the dam after gather and the plume before swapping its two cell buffers. Each lane visits 64 sites at a stride of 384 or 1,024. The first two unsigned words record the absolute tick and the lane index.
 
 * The dam records particle mass, deposited grid mass, the leading X coordinate, the largest absolute velocity component and both extremes of the volume ratio.
 * The plume records fuel plus smoke, vented mass, burned fuel, generated soot, peak heat and the highest hot, smoky layer, counting from one. A height of zero means that no layer qualified.
@@ -80,7 +80,7 @@ The [resident reader](../gpu/solver/transport.blood) checks each tick against th
 * Each 80-byte liquid row holds tick, ID, milligrams, grid mass at the matching node index, XYZ position, volume ratio, XYZ velocity and a row-major 3 by 3 affine matrix. Subtract one grid unit from each position coordinate to place the tank origin. Positions, velocities, affine rates and grid masses use 12 fractional bits in units of cells, cells per tick, inverse ticks and particle masses. The volume ratio uses 14 fractional bits.
 * Each 32-byte plume row holds tick, ID, fuel, smoke, excess temperature, upward velocity, burned fuel and vented material. Densities have 16 fractional bits in kg/m³. Temperature has eight fractional bits in kelvin above 300 K. Velocity has 12 fractional bits in cells per tick.
 
-The [integration law](effect_kernels.blood) in `effect_evolution_source` identifies the equations in the physical reference. Each [device plan](../gpu/solver/continuum.blood) also pins the complete shader, including its observation pass. Changing the measurement code therefore requires a new shader check even when every simulated state is identical.
+The [integration law](effects/kernels.blood) in `effect_evolution_source` identifies the equations in the physical reference. Each [device plan](../gpu/solver/continuum.blood) also pins the complete shader, including its observation pass. Changing the measurement code therefore requires a new shader check even when every simulated state is identical.
 
 The [CPU reference observer](../cli/torture_continuum_metrics.blood) reads the raw rows after every tick. E01 records the first crossing of a plane 1.2 m from the left tank wall. E02 records the first cell at or above 0.4 m with both smoke and a temperature at least 10 K above ambient. The particle counter includes all liquid IDs from tick one. The plume has zero particles and 65,536 fixed cells. [Regression tests](../cli/torture_continuum_tests.blood) pin the CPU reference including every state digest. Compiling these sources checks the offline interface. Device evidence requires a completed dispatch history and verification of every returned row.
 

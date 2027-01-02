@@ -52,7 +52,7 @@ Change `branch` to `.Hold` and expect zero contacts. Change `atmosphere` to `.Dr
 
 `state(tick)` and `frame(index)` borrow solved poses. The final state is the closing boundary. Each exposure begins at tick `8 * index`. Its `audio_span(index)` contains 1600 stereo frames. The last exposure ends at sample 384000, exclusive.
 
-The [load model](../pkg/cli/station_dynamics.blood) uses the [welded rigid-body solver](../pkg/physics/release.blood). The bus weighs 18 kg. Each 2.4 kg wing starts 3 m from its centre. At 2 rad/s the required centripetal force is 28.8 N per wing. The link carries the opposite reaction plus the jack preload. The reaction comes from the current angular velocity crossed with the wing's velocity relative to the bus. The actuator commands displacement. The section solver decides whether the weld opens.
+The [load model](../pkg/cli/station_dynamics.blood) uses the [welded rigid-body solver](../pkg/physics/release/solver.blood). The bus weighs 18 kg. Each 2.4 kg wing starts 3 m from its centre. At 2 rad/s the required centripetal force is 28.8 N per wing. The link carries the opposite reaction plus the jack preload. The reaction comes from the current angular velocity crossed with the wing's velocity relative to the bus. The actuator commands displacement. The section solver decides whether the weld opens.
 
 The effective elastic modulus is 1.25 GPa. Each link has a 0.12 m gauge length, 160 mm² section and 1200 N tensile limit. The jack stiffness is 200000 N/m. The stroke rises from zero at tick 720 to 6.5088 mm at tick 959. The final increment is instantaneous.
 
