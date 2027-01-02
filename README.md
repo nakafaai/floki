@@ -133,6 +133,7 @@ Hardware execution requires explicit `--enable-hardware` opt-in. See the [backen
 
 Floki is organized as a strict acyclic Blood workspace where core engine libraries stay free of host I/O and platform drivers live at the edges.
 
+- [Canonical 6-layer, 50-package architecture](ARCHITECTURE.md) (machine-checked by `floki check-arch`)
 - [Production pipeline and package map](docs/production-guide.md#workspace-dependency-graph)
 - [Source boundary and Pure Blood inventory](docs/source-boundary.md)
 - [Architecture decisions](docs/adr/0002-unified-game-cinema-companion.md) ([Companion](docs/adr/0003-live-companion-viewport.md) · [Film pipeline](docs/adr/0005-film-pipeline.md) · [Cinema core](docs/adr/0006-cinema-core-pure-blood.md) · [Game pipeline](docs/adr/0007-game-pipeline.md) · [Film show boundary](docs/adr/0008-film-runtime-show-boundary.md))
@@ -140,7 +141,7 @@ Floki is organized as a strict acyclic Blood workspace where core engine librari
 
 ### Development
 
-Read [AGENTS.md](AGENTS.md) and follow the [build and verification steps](docs/production-guide.md#development). Inspect a dressed set in a browser with `./floki plan --example gate.html` ([scene plans](docs/scene-plan.md)), check module standards with [`floki check-standards`](pkg/cli/README.md#source-standards), and review the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
+Read [AGENTS.md](AGENTS.md) and follow the [build and verification steps](docs/production-guide.md#development). Inspect a dressed set in a browser with `./floki plan --example gate.html` ([scene plans](docs/scene-plan.md)), verify architecture parity with `./floki check-arch` ([ARCHITECTURE.md](ARCHITECTURE.md)), check module standards with [`floki check-standards`](pkg/cli/README.md#source-standards), and review the [code of conduct](CODE_OF_CONDUCT.md) and [security policy](.github/SECURITY.md).
 
 ## License
 
