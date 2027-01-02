@@ -139,6 +139,29 @@ M_out = [[ 1.60475, -0.53108, -0.07367],
 
 `M_in` embeds linear sRGB to XYZ, D65 to D60 chromatic adaptation, AP1 primaries and RRT_SAT; `M_out` embeds the inverse ODT_SAT path back to linear sRGB (D65). Limits: this is a rational fit to ACES 1.x RRT plus the sRGB ODT, not the exact ACES CTL reference transform, not ACES 1.3 and not ACES 2.0. No exposure scale (such as three.js's 1/0.6 viewing factor) is applied. The published output matrix rows sum to 1.0, 1.0 and 0.99999, so neutral output differs in blue by up to about 4e-6. Pinned values: linear sRGB 0.18 maps to 0.105591247229 linear (0.358457390717 after the sRGB view OETF); linear sRGB 1.0 maps to 0.619115426941 linear (0.808954034487 encoded).
 
+### `filmic.blood`
+
+Call [`Filmic.map`](filmic.blood) with straight, exposed scene-linear AP1 and a
+`DisplayGamut` of `.Rec709`, `.DisplayP3` or `.Rec2020`. The result is bounded
+display-linear RGB with D65 white. Apply the delivery transfer function once,
+after this operation. Existing encoded `View` transforms keep their calibration.
+
+- `.Aces` follows the [ACES 2 rendering order](https://docs.acescentral.com/system-components/output-transforms/technical-details/rendering-overview/)
+  with an analytic SDR response. Its Michaelis-Menten shoulder and quadratic
+  toe map 18% gray to 10% of white. This approximation uses OKLab in place
+  of the Academy JMh model and has no HDR mastering controls.
+- `.Agx { look: .Base }` and `.Agx { look: .Punchy }` reuse the Rec.2020
+  formation above. A common exposure adjustment bends peaks above 2 into
+  the log window and extends values below 0.001 linearly to black. The
+  formation sets lightness and chroma. The scene supplies the hue.
+
+Both paths use Bradford adaptation and compress toward neutral on the
+original [OKLab](https://bottosson.github.io/posts/oklab/) hue ray. The
+[color tests](filmic_tests.blood) sample the gray ramp through 1000 and
+seven saturated colors from 0.5 through 100. The [GPU reference tests](../gpu/post/tonemap_tests.blood)
+compare 45 double-precision swatches with the float implementation before
+display encoding. These checks require no device.
+
 ### `view.blood`
 
 - `View`: `.Srgb`, `.Rec709`, `.AcesFilmicPreview`, `.Agx`, `.AgxPunchy`, `.AcesFitted`, `.DisplayP3`, `.Rec2020Hlg`, `.Rec2020Pq` with `name()` and `apply(ap1_rgb)`.
@@ -405,7 +428,7 @@ let mapped = floki_color.compress_gamut(.Srgb, wide)
 - `config.blood` and `config_parse.blood` implement a strict YAML-like subset, not a full external configuration language: no flow mappings, anchors, tags, block scalars, expressions, processor selection or `.clf`/ICC support, and no LUT content loading or resolution inside the parser. The transform set is fixed to the documented closed-form operations; unresolved `lut1d`/`lut3d` steps fail with `FlokiError.Unsupported` on evaluation. The matrices, transforms and views are fixed built-ins.
 - `lut_io.blood` covers strict `.cube` (3D lattice and scalar 1D) and single-component `.spi1d` V1 text only, with bounded sizes and ASCII input. It has no file I/O, no binary or EXR LUT support, no `.clf`, no independent-channel 1D cube support, no 3D input-range headers and no external binary validation. No multilayer AOV pipeline, no 3D shaper combination and no residual verifier yet.
 - `.AcesFilmicPreview` remains only the Narkowicz fit and is labelled as an approximation. `agx.blood` is the minimal analytic AgX formation, not the Blender 4.x 3D LUT AgX (no guard rails, hue mix or 57^3 formation LUT) and not the newer EaryChow formation; it approximates Sobotka's default contrast table with the published degree-6 polynomial (RMS error 0.00266, max error 0.00577 on the table).
-- No ACES 2.0 output transform (the ACES 2.0 CAM16/JzAzBz style model needs tables and many more matrices) and no ACES 1.3 Reference Gamut Compression. `aces_fitted` is a 5-decimal rational fit to ACES 1.x RRT plus the sRGB ODT, not the exact CTL reference transform, and no ACES HDR PQ/HLG ODTs are provided.
+- The filmic approximation provides no reference ACES 2.0 output transform or ACES 1.3 Reference Gamut Compression. `aces_fitted` remains the five-decimal ACES 1.x fit. ACES HDR PQ/HLG ODTs are outside this package.
 - PQ and HLG are transfer curves only. There is no BT.2390 or other HDR tone mapping, no HLG OOTF system gamma, no HDR10 mastering metadata and no display calibration. `.Rec2020Pq` fixes scene-linear 1.0 at 203 cd/m^2 without configurable exposure or peak nits.
 - Display views clamp encoded channels at the `[0, 1]` boundary; that is a hard clip, not hue-preserving gamut mapping. Use `compress_gamut` before display encoding when bounded hue-preserving compression is required.
 - `compress_gamut` is an OKLCH bisection into the unit RGB cube of one working space, not an arbitrary-gamut or perceptual CAM16/JzAzBz compressor. It relies on monotone membership along the OKLab hue ray (star-shaped slice) and its lightness preservation degrades near black or white when the clamped lightness lies outside `[0, 1]`.
