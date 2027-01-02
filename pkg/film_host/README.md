@@ -10,7 +10,7 @@ The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmE
 
 | Module | Responsibility |
 | --- | --- |
-| `device.blood` | The runtime device service, backend selection (`FilmHostBackend`, `MetalHostOptions`) and completed exposure counters. |
+| `device.blood` | The runtime device services (`FilmDevice` and zero-readback `FilmDirectDevice`), backend selection (`FilmHostBackend`, `MetalHostOptions`) and completed exposure counters. |
 | `host.blood` | Backend tokens (`dxr`, `metal`, `videotoolbox`), default device budget and timeout. |
 | [layout.blood](layout.blood) | CPU-only `--params` and `--dump-layout` reports with scene cards, frame plans, cache keys and `floki_gpu.film_transfer` lower bounds. |
 | [continuity.blood](continuity.blood) and [programme.blood](programme.blood) | Frame, overlay and mixed audio checks for [`lint_report`](verify.blood). |
@@ -26,7 +26,8 @@ The show provides a [`floki_film.FilmScene`](../film/scene.blood) in each `FilmE
 | [reference.blood](reference.blood) | CPU references for the coated glass workload and emissive calibration charts. |
 | `verify.blood` | Offline `--verify --frames DIR`: ledger, receipt, PNG decode, clock, seed, development schedule and `FilmShow.proof` checks, shared with delivery source validation. |
 | `deliver_source.blood` | Delivery source validation: frame directory verification, per-frame show audio digests, master WAV byte comparison, delivery manifest and receipt assembly. |
-| [deliver.blood](deliver.blood) | Delivery policy, report and record types, exclusive staging and publication across Windows NVENC (`deliver_frames`) and Apple Silicon VideoToolbox (`deliver_frames_metal`, `deliver_direct_metal_host`). |
+| [deliver.blood](deliver.blood) | Delivery policy, report and record types, `FilmDirectTelemetry`, exclusive staging and publication across Windows NVENC (`deliver_frames`) and Apple Silicon VideoToolbox (`deliver_frames_metal`, `deliver_direct_metal_host`). |
+| [deliver_direct.blood](deliver_direct.blood) | Zero-readback direct Windows D3D12-to-NVENC film delivery (`deliver_direct`, `deliver_with_mode`, `FilmDeliveryMode`) streaming Annex B packets and programme audio directly into QuickTime MOV containers with `cpu_readback_bytes == 0` and `intermediate_png_files == 0`. |
 | [encode.blood](encode.blood) | Windows NVENC and Apple Silicon VideoToolbox (`encode_gop_metal_dir`) sessions, packet rebasing and incremental MOV production. |
 | [stage.blood](stage.blood) | Private media replay, closed-file comparison and staged movie inspection. |
 | [`movie.blood`](movie.blood) | Bounded MOV readback, file identity, replay comparison, SHA-256 pins and per-frame PCM checks. |
@@ -187,6 +188,24 @@ A published delivery directory contains:
 - `delivery.json`: canonical `FilmDelivery` schema 1 (`film_delivery`) with preset, film id, parameter digest, codec mode, GOP, QP, extent, rate, clock ranges, master PCM and WAV digests, ledger/manifest/receipt digests, and one `FilmDeliveryMovie` per movie with its file name, bytes, file/video/PCM/Annex B SHA-256 digests, Annex B byte count, encoder adapter/device/LUID/NVENC version/committed bytes and the combined `floki_gpu.DxStreamMetadata` (packets keep each encode session's fence value; offsets and timestamps are rebased to the movie).
 
 The host writes the JSON files with atomic replacement and a trailing newline, runs `verify_deliver_offline` on the entire staging directory and checks the delivery digest before publishing with one atomic rename. `FilmDeliverReport` on stdout contains the paths, the ledger/manifest/receipt/delivery digests and the full `FilmDelivery` record. Delivery refuses an existing `NEW_DIR` (`film.deliver.out.exists`) or staging path (`film.deliver.staging`). On failure the host removes its own staging directory and leaves an existing destination or unrelated staging tree untouched.
+
+## Zero-readback direct GPU-to-NVENC delivery
+
+[deliver_direct.blood](deliver_direct.blood) adds `deliver_direct` and `deliver_with_mode` (`FilmDeliveryMode.DirectZeroReadback`) backed by the `FilmDirectDevice` service seam in [device.blood](device.blood) and the multi-slot D3D12-to-NVENC bridge in [`pkg/gpu/nvenc`](../gpu/nvenc/direct_surface.blood). Instead of writing per-frame PNGs to disk and re-reading RGBA pixels on the CPU, `deliver_direct` streams GPU surfaces (`RGBA16F`, `BGRA8`, or `RGBA8`) through a 2 to 4 slot GPU NV12 compute and NVENC ring directly into compressed H.264 (`avc1`) and/or HEVC (`hvc1`) Annex B streams, interleaves exact 48 kHz stereo programme audio from `FilmShow.audio` through `floki_interop.MuxWriter`, verifies every staged MOV and record via `verify_deliver_offline`, and publishes atomically with zero intermediate `.png` files.
+
+The published `delivery.json` pins structured `FilmDirectTelemetry` (`zero_readback: true`, `cpu_readback_bytes: 0`, `intermediate_png_files: 0`, `gpu_to_nvenc_direct: true`, `input_format`, `ring_depth`, `peak_in_flight_slots`, `encode_ms_per_frame`, `effective_fps`, and PCIe bandwidth savings) and `receipt.json` records backend `nvenc-direct`. `FilmDelivery.issues` and `verify_deliver_offline` reject any record whose zero-readback counters are nonzero or tampered with.
+
+Run the offline direct-delivery unit and `MemFs` mock tests without a GPU:
+
+```text
+blood --frozen test pkg/film_host/deliver_direct_tests.blood --engine native
+```
+
+On a reserved Windows x64 NVIDIA RTX adapter, run the `@tag("hardware")` live direct film delivery proof in [deliver_direct_hardware_tests.blood](deliver_direct_hardware_tests.blood):
+
+```text
+blood --frozen --read-only-store test --release --engine native pkg/film_host/deliver_direct_hardware_tests.blood --tag hardware
+```
 
 ## Starter project and wrapper
 
