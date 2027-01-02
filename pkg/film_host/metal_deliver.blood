@@ -11,6 +11,7 @@ pub struct MetalDeliveryStats {
     pub surface_ids: Vec<u32>
     pub worker_callbacks: u32
     pub render_and_encode_ns: u64
+    pub peak_render_bytes: u64
     pub mp4s: Vec<AppleMp4> = []
     pub mp4_path: str = ""
     pub mp4_bytes: u64 = 0
@@ -68,7 +69,7 @@ priv fn metal_dir_gop_macos(source: DeliverSource, directory: str, start: u64, c
         },
     }
     if !apple.matches(request) { fail .Unsupported { feature: "film.deliver.hardware" } }
-    apple_report_to_dx_report(apple, qp, adapter)?
+    apple_report_to_dx_report(move apple, qp, adapter)?
 }
 
 priv fn metal_dir_gop(source: DeliverSource, directory: str, start: u64, count: u64, codec: str,
@@ -127,7 +128,7 @@ priv fn metal_direct_encode_gop(
         }
         surface_ids.push(p0.surface_id)
     }
-    let dx = apple_report_to_dx_report(apple, qp, 0)?
+    let dx = apple_report_to_dx_report(move apple, qp, 0)?
     (move dx, move surface_ids, worker_callbacks, move pixel_pins)
 }
 
@@ -325,11 +326,14 @@ priv fn deliver_direct_metal_macos(host: floki_film_show.FilmPlan, options: Meta
         movies.push(move movie)
         stored.push(stat)
     }
-    let mp4s = metal_stage_mp4(staging, source, movies.view_of(), options.write_mp4)?
     let report = publish_staged_delivery(
-        host, staging, stage_id, out_dir, codec, qp, move source, move movies, stored.view_of(),
+        host, staging, stage_id, out_dir, codec, qp, move source, move movies, stored.view_of(), options.write_mp4,
     )?
 
+    let mp4s = match report.delivery.apple {
+        .Some(native) => native.mp4s.clone(),
+        .None => [],
+    }
     let mp4_path = ""
     let mp4_bytes = 0u64
     let mp4_sha256 = ""
@@ -345,7 +349,7 @@ priv fn deliver_direct_metal_macos(host: floki_film_show.FilmPlan, options: Meta
         stats: MetalDeliveryStats {
             registry_id, input_mode: "metal_pair", hardware_accelerated: true,
             zero_png_roundtrip: true, surface_ids: move surface_ids,
-            worker_callbacks, render_and_encode_ns: encode_ns,
+            worker_callbacks, render_and_encode_ns: encode_ns, peak_render_bytes: renderer.cost.peak,
             mp4s, mp4_path, mp4_bytes, mp4_sha256, aac_packets, audio_toolbox_verified,
         },
     }
@@ -474,8 +478,7 @@ priv fn deliver_publish_metal_dir(host: floki_film_show.FilmPlan, out_dir: str, 
         movies.push(move movie)
         stored.push(stat)
     }
-    let _ = metal_stage_mp4(staging, source, movies.view_of(), options.write_mp4)?
-    publish_staged_delivery(host, staging, id, out_dir, codec, qp, move source, move movies, stored.view_of())?
+    publish_staged_delivery(host, staging, id, out_dir, codec, qp, move source, move movies, stored.view_of(), options.write_mp4)?
 }
 
 /// Layer implementing `FilmDevice.encode` through Apple Silicon VideoToolbox
@@ -554,11 +557,90 @@ pub layer AppleVideoDevice(options: MetalHostOptions): FilmDevice needs { std.Un
                     cause: .Driver { step: .End, stream: 0, frame: 0, status: -1 },
                 }
             }
-            apple_report_to_dx_report(apple, request.qp, request.adapter_index) catch {
+            apple_report_to_dx_report(move apple, request.qp, request.adapter_index) catch {
                 _ => fail floki_gpu.DxEncodeFailure { cause: .InvalidRequest },
             }
         } else {
             fail floki_gpu.DxEncodeFailure { cause: .UnsupportedHost }
         }
     }
+}
+
+priv fn metal_remux_mp4(staging: str, movie: FilmDeliveryMovie, source: DeliverSource)
+    -> (AppleMp4, std.sys.Stat) needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let file = "${movie.codec}.mp4"
+    let path = std.path.join(staging, file)
+    let fd = std.sys.Fs.open(std.path.join(staging, movie.file), .ReadNonBlockNoFollow)?
+    let (info, id) = {
+        errdefer { let _ = try std.sys.Fs.close(move fd) }
+        provide { MetalMovFile(fd) } {
+            spool_media(path) { output =>
+                floki_interop.remux_mov_source(movie.bytes, movie.sha256) { _, chunk =>
+                    std.sys.Fs.write_all(output, chunk)?
+                } catch {
+                    std.sys.IoError { .. } => fail .Invalid { field: "film.deliver.mp4.io" },
+                    _ => fail .Invalid { field: "film.deliver.mp4.remux" },
+                }
+            }?
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    let view = source.view
+    let expected = floki_interop.VideoClock.from_rational(view.fps_num, view.fps_den) catch {
+        _ => fail .Invalid { field: "film.deliver.rate" }
+    }
+    let codec: floki_interop.MuxCodec = if movie.codec == "hevc" { .Hevc } else { .H264 }
+    if info.codec != codec || info.source_sha256 != movie.sha256 || info.video_sha256 != movie.video_sha256 ||
+        info.pcm_sha256 != movie.pcm_sha256 || info.width != view.extent.width || info.height != view.extent.height ||
+        info.frames != view.frames || info.fps_num != expected.fps_num || info.fps_den != expected.fps_den ||
+        info.samples != source.samples.end - source.samples.start || info.packets == 0 {
+        fail .Invalid { field: "film.deliver.mp4.identity" }
+    }
+    let stat = verify_staged_mp4(path, id, info)?
+    (AppleMp4 { file, bytes: info.file_bytes, sha256: info.sha256, video_sha256: info.video_sha256,
+        packets: info.packets }, stat)
+}
+
+priv fn stage_apple_receipt(staging: str, source: DeliverSource, movies: [FilmDeliveryMovie],
+    requested: bool, mut stored: Vec<std.sys.Stat>) -> AppleDeliverReceipt
+    needs { std.sys.Fs } fails { floki_core.FlokiError, std.sys.IoError } {
+    let .Some(encoder) = movies[0].encoder.apple else { fail .Invalid { field: "film.deliver.apple.encoder" } }
+    let mp4s = Vec.new<AppleMp4>()
+    let tracks = Vec.new<AppleTrackReceipt>()
+    for movie in movies {
+        let path = std.path.join(staging, movie.file)
+        tracks.push(apple_track_pins(path, movie.codec, movie.bytes, movie.video_sha256, movie.annex_sha256)?)
+        if requested {
+            let (mp4, stat) = metal_remux_mp4(staging, movie, source)?
+            mp4s.push(move mp4)
+            stored.push(stat)
+        }
+    }
+    AppleDeliverReceipt {
+        encoder, pixel_sha256: source.manifest.pixel_sha256.clone(), ledger_sha256: source.ledger.digest(), tracks, mp4s,
+    }
+}
+
+priv fn apple_receipt_matches(delivery: FilmDelivery) -> bool {
+    let .Some(native) = delivery.apple else {
+        for movie in delivery.movies { if movie.encoder.apple.is_some() { return false } }
+        return true
+    }
+    if native.tracks.len() != delivery.movies.len() || native.ledger_sha256 != delivery.ledger_sha256 ||
+        !floki_film.valid_sha256_hex(native.pixel_sha256) ||
+        (!native.mp4s.is_empty() && native.mp4s.len() != native.tracks.len()) { return false }
+    for i in 0..native.tracks.len() {
+        let track: view AppleTrackReceipt = native.tracks[i]
+        let movie: view FilmDeliveryMovie = delivery.movies[i]
+        if movie.encoder.apple != .Some(native.encoder) || track.codec != movie.codec ||
+            track.video_sha256 != movie.video_sha256 || track.annex_sha256 != movie.annex_sha256 ||
+            track.access_units.len() != delivery.frames { return false }
+        for pin in track.access_units { if !floki_film.valid_sha256_hex(pin) { return false } }
+        if !native.mp4s.is_empty() {
+            let mp4: view AppleMp4 = native.mp4s[i]
+            if mp4.file != "${movie.codec}.mp4" || mp4.video_sha256 != movie.video_sha256 ||
+                mp4.bytes == 0 || mp4.packets == 0 || !floki_film.valid_sha256_hex(mp4.sha256) { return false }
+        }
+    }
+    true
 }
