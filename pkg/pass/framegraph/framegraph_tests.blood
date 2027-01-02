@@ -1,0 +1,321 @@
+/// Deterministic CPU test suite for `pkg/pass/framegraph/`:
+/// GPU format byte sizing, cycle rejection, dead-pass culling, cross-queue
+/// syncs, happens-before transient heap aliasing (>= 40% VRAM savings),
+/// 0 B physical DRAM heap cost for TBDR memoryless VisBuf+Depth, barrier
+/// exactness, and zero-allocation hot-path lookup queries.
+namespace floki_pass
+
+@budget(max_heap_allocs: 0)
+priv fn verify_hot_lookups_zero_alloc(c: FgCompiledGraph, vis_id: u32, shadow_id: u32) -> (u64, u64, u64) {
+    let vis_dram = c.dram_bytes_for(vis_id)
+    let shadow_dram = c.dram_bytes_for(shadow_id)
+    let _ = c.is_memoryless(vis_id)
+    let _ = c.transient_alloc_index(shadow_id)
+    let _ = c.heap_offset_for(shadow_id)
+    let barrier_total: u64 = 0
+    for exec_i in 0u64..c.execution_order.len() {
+        let (bs, be) = c.pass_barrier_range(exec_i.to_u32())
+        let (as_, ae) = c.pass_aliasing_range(exec_i.to_u32())
+        barrier_total += (be - bs) + (ae - as_)
+    }
+    let bc_b = FgFormat.Bc7Srgb.bytes_per_block()
+    let (bw, bh) = FgFormat.Astc4x4Unorm.block_extent()
+    (vis_dram, shadow_dram, barrier_total + bc_b + bw.to_u64() + bh.to_u64())
+}
+
+test "FgFormat computes exact uncompressed and 4x4 block-compressed sizes and rejects overflow" {
+    assert FgFormat.R8Unorm.bytes_per_block() == 1 && FgFormat.R8Unorm.block_extent() == (1u32, 1u32)
+    assert FgFormat.R16Float.bytes_per_block() == 2
+    assert FgFormat.R32Uint.bytes_per_block() == 4
+    assert FgFormat.D32Float.bytes_per_block() == 4 && FgFormat.D32Float.is_depth()
+    assert FgFormat.Rg16Float.bytes_per_block() == 4
+    assert FgFormat.Rgba8Unorm.bytes_per_block() == 4 && !FgFormat.Rgba8Unorm.is_srgb()
+    assert FgFormat.Rgba8Srgb.bytes_per_block() == 4 && FgFormat.Rgba8Srgb.is_srgb()
+    assert FgFormat.Bgra8Unorm.bytes_per_block() == 4
+    assert FgFormat.Bgra8Srgb.bytes_per_block() == 4 && FgFormat.Bgra8Srgb.is_srgb()
+    assert FgFormat.R11G11B10Float.bytes_per_block() == 4
+    assert FgFormat.Rgb10A2Unorm.bytes_per_block() == 4
+    assert FgFormat.R32Float.bytes_per_block() == 4
+    assert FgFormat.Rg32Float.bytes_per_block() == 8
+    assert FgFormat.Rgba16Float.bytes_per_block() == 8
+    assert FgFormat.StructuredBytes.bytes_per_block() == 1
+
+    for fmt in [FgFormat.Bc7Unorm, .Bc7Srgb, .Bc5Unorm, .Bc3Unorm, .Astc4x4Unorm, .Astc4x4Srgb] {
+        assert fmt.bytes_per_block() == 16
+        assert fmt.block_extent() == (4u32, 4u32)
+        assert fmt.is_block_compressed()
+        // Non-multiple-of-4 extents round up to whole 4x4 blocks: 5x5 -> 2x2 blocks = 64 B.
+        assert fmt.byte_size(5, 5, 1)? == 64
+        assert fmt.byte_size(16, 8, 2)? == 256
+    }
+    assert FgFormat.Rgba16Float.byte_size(1920, 1080, 1)? == 16_588_800
+    assert (try FgFormat.Rgba8Unorm.byte_size(0, 16, 1)).err() == .Some(.Invalid { field: "fg.extent" })
+    assert (try FgFormat.Rgba16Float.byte_size(std.u32.MAX, std.u32.MAX, 1024)).err() == .Some(.OutOfRange)
+
+    // Swapchain validation admits valid display formats and rejects depth/compressed formats.
+    FgSwapchainDesc { width: 1920, height: 1080, format: .Bgra8Srgb, image_count: 3, vsync: true }.validate()?
+    assert (try FgSwapchainDesc { width: 1920, height: 1080, format: .D32Float }.validate()).err() ==
+        .Some(.Invalid { field: "fg.swapchain.format" })
+    assert (try FgSwapchainDesc { width: 1920, height: 1080, format: .Bc7Srgb }.validate()).err() ==
+        .Some(.Invalid { field: "fg.swapchain.format" })
+    assert (try FgSwapchainDesc { width: 1920, height: 1080, image_count: 1 }.validate()).err() ==
+        .Some(.Invalid { field: "fg.swapchain.image_count" })
+}
+
+test "FgGraph rejects direct, 3-node, and forward-read WAR dependency cycles" {
+    let g2 = FgGraph.new()
+    let a = g2.add_resource(FgResourceDesc { name: "a", format: .Rgba16Float, width: 64, height: 64 })?
+    let b = g2.add_resource(FgResourceDesc { name: "b", format: .Rgba16Float, width: 64, height: 64 })?
+    let _ = g2.add_pass(FgPassNode {
+        name: "pa",
+        reads: [FgPassAccess { resource: b, usage: .ShaderRead }],
+        writes: [FgPassAccess { resource: a, usage: .UnorderedAccess }],
+    })?
+    let _ = g2.add_pass(FgPassNode {
+        name: "pb",
+        reads: [FgPassAccess { resource: a, usage: .ShaderRead }],
+        writes: [FgPassAccess { resource: b, usage: .UnorderedAccess }],
+    })?
+    assert (try g2.compile()).err() == .Some(.Invalid { field: "fg.cycle" })
+
+    // 3-node cycle A -> B -> C -> A.
+    let g3 = FgGraph.new()
+    let r0 = g3.add_resource(FgResourceDesc { name: "r0", format: .R32Uint, width: 32, height: 32 })?
+    let r1 = g3.add_resource(FgResourceDesc { name: "r1", format: .R32Uint, width: 32, height: 32 })?
+    let r2 = g3.add_resource(FgResourceDesc { name: "r2", format: .R32Uint, width: 32, height: 32 })?
+    let _ = g3.add_pass(FgPassNode { name: "p0", reads: [FgPassAccess { resource: r2, usage: .ShaderRead }], writes: [FgPassAccess { resource: r0, usage: .UnorderedAccess }] })?
+    let _ = g3.add_pass(FgPassNode { name: "p1", reads: [FgPassAccess { resource: r0, usage: .ShaderRead }], writes: [FgPassAccess { resource: r1, usage: .UnorderedAccess }] })?
+    let _ = g3.add_pass(FgPassNode { name: "p2", reads: [FgPassAccess { resource: r1, usage: .ShaderRead }], writes: [FgPassAccess { resource: r2, usage: .UnorderedAccess }] })?
+    assert (try g3.compile()).err() == .Some(.Invalid { field: "fg.cycle" })
+
+    // Undefined transient read rejected fail-closed.
+    let gu = FgGraph.new()
+    let rx = gu.add_resource(FgResourceDesc { name: "undef", format: .Rgba16Float, width: 64, height: 64 })?
+    let _ = gu.add_pass(FgPassNode {
+        name: "bad_reader",
+        reads: [FgPassAccess { resource: rx, usage: .ShaderRead }],
+        has_side_effect: true,
+    })?
+    assert (try gu.compile()).err() == .Some(.Invalid { field: "fg.undefined_read" })
+}
+
+test "FgGraph culls dead passes, keeps SwapchainOutput and ExternalImported writes, and emits exact barriers" {
+    let g = FgGraph.new()
+    let r_vis = g.add_resource(FgResourceDesc { name: "vis", format: .R32Uint, width: 320, height: 180 })?
+    let r_dead = g.add_resource(FgResourceDesc { name: "dead", format: .Rgba16Float, width: 320, height: 180 })?
+    let r_ext = g.add_resource(FgResourceDesc {
+        name: "history_out",
+        format: .Rgba16Float,
+        width: 320,
+        height: 180,
+        lifetime: .ExternalImported,
+        initial_usage: .ShaderRead,
+    })?
+    let r_swap = g.add_resource(FgResourceDesc {
+        name: "swap",
+        format: .Bgra8Srgb,
+        width: 320,
+        height: 180,
+        lifetime: .SwapchainOutput,
+        initial_usage: .Present,
+    })?
+
+    // Declare consumers before producers to prove deterministic Kahn topological ordering.
+    let _ = g.add_pass(FgPassNode {
+        name: "present_pass",
+        kind: .Raster,
+        queue: .Graphics,
+        reads: [FgPassAccess { resource: r_vis, usage: .ShaderRead }],
+        writes: [FgPassAccess { resource: r_swap, usage: .RenderTarget }],
+    })?
+    let _ = g.add_pass(FgPassNode {
+        name: "dead_debug",
+        kind: .Compute,
+        queue: .AsyncCompute,
+        reads: [FgPassAccess { resource: r_vis, usage: .ShaderRead }],
+        writes: [FgPassAccess { resource: r_dead, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(FgPassNode {
+        name: "history_write",
+        kind: .Compute,
+        queue: .AsyncCompute,
+        reads: [FgPassAccess { resource: r_vis, usage: .ShaderRead }],
+        writes: [FgPassAccess { resource: r_ext, usage: .UnorderedAccess }],
+    })?
+    let _ = g.add_pass(FgPassNode {
+        name: "vis_raster",
+        kind: .Raster,
+        queue: .Graphics,
+        writes: [FgPassAccess { resource: r_vis, usage: .RenderTarget }],
+    })?
+
+    let c = g.compile()?
+    assert c.pass_names == ["vis_raster", "present_pass", "history_write"]
+    assert c.culled_passes == ["dead_debug"]
+    assert !c.queue_syncs.is_empty()
+
+    // Confirm exact Present -> RenderTarget pre-pass and RenderTarget -> Present post-pass barriers.
+    let (bs, be) = c.pass_barrier_range(1)
+    let saw_pre = false
+    let saw_post = false
+    for bi in bs..be {
+        let bar = c.barriers[bi]
+        if bar.resource == r_swap && bar.before == .Present && bar.after == .RenderTarget && !bar.is_post_pass {
+            saw_pre = true
+        }
+        if bar.resource == r_swap && bar.before == .RenderTarget && bar.after == .Present && bar.is_post_pass {
+            saw_post = true
+        }
+    }
+    assert saw_pre && saw_post
+
+    // Back-to-back UnorderedAccess on the same resource emits an exact UAV barrier.
+    let guav = FgGraph.new()
+    let u = guav.add_resource(FgResourceDesc { name: "uav_buf", format: .Rgba16Float, width: 64, height: 64 })?
+    let out = guav.add_resource(FgResourceDesc {
+        name: "out", format: .Bgra8Srgb, width: 64, height: 64,
+        lifetime: .SwapchainOutput, initial_usage: .Present,
+    })?
+    let _ = guav.add_pass(FgPassNode { name: "u0", queue: .AsyncCompute, writes: [FgPassAccess { resource: u, usage: .UnorderedAccess }] })?
+    let _ = guav.add_pass(FgPassNode {
+        name: "u1",
+        queue: .AsyncCompute,
+        reads: [FgPassAccess { resource: u, usage: .UnorderedAccess }],
+        writes: [FgPassAccess { resource: u, usage: .UnorderedAccess }],
+    })?
+    let _ = guav.add_pass(FgPassNode {
+        name: "fin",
+        kind: .Raster,
+        queue: .Graphics,
+        reads: [FgPassAccess { resource: u, usage: .ShaderRead }],
+        writes: [FgPassAccess { resource: out, usage: .RenderTarget }],
+    })?
+    let cu = guav.compile()?
+    let saw_uav = false
+    for b in cu.barriers {
+        if b.resource == u && b.is_uav_barrier && b.from_pass == .Some(0) && b.to_pass == 1 {
+            saw_uav = true
+        }
+    }
+    assert saw_uav
+}
+
+test "FgGraph enforces cross-queue happens-before safety and rejects invalid MemorylessTbdr descriptors" {
+    // Disjoint Graphics and AsyncCompute passes have no happens-before -> MUST NOT alias.
+    let g = FgGraph.new()
+    let a = g.add_resource(FgResourceDesc { name: "a", format: .Rgba16Float, width: 128, height: 128 })?
+    let b = g.add_resource(FgResourceDesc { name: "b", format: .Rgba16Float, width: 128, height: 128 })?
+    let _ = g.add_pass(FgPassNode { name: "gfx", queue: .Graphics, writes: [FgPassAccess { resource: a, usage: .RenderTarget }], has_side_effect: true })?
+    let _ = g.add_pass(FgPassNode { name: "cmp", queue: .AsyncCompute, writes: [FgPassAccess { resource: b, usage: .UnorderedAccess }], has_side_effect: true })?
+    let c = g.compile()?
+    let off_a = c.heap_offset_for(a) ?? 999999u64
+    let off_b = c.heap_offset_for(b) ?? 999999u64
+    let sz_a = c.dram_bytes_for(a)
+    let sz_b = c.dram_bytes_for(b)
+    assert !(off_a < off_b + sz_b && off_b < off_a + sz_a)
+    assert c.aliasing_barriers.is_empty()
+
+    // MemorylessTbdr is rejected for Buffers and SwapchainOutput.
+    let gb = FgGraph.new()
+    assert (try gb.add_resource(FgResourceDesc {
+        name: "bad_memless_buf",
+        kind: .Buffer,
+        format: .StructuredBytes,
+        byte_size_override: 65536,
+        memory_hint: .MemorylessTbdr,
+    })).err() == .Some(.Invalid { field: "fg.resource.memoryless" })
+    assert (try gb.add_resource(FgResourceDesc {
+        name: "bad_memless_swap",
+        kind: .Texture2D,
+        format: .Bgra8Srgb,
+        width: 64,
+        height: 64,
+        lifetime: .SwapchainOutput,
+        memory_hint: .MemorylessTbdr,
+    })).err() == .Some(.Invalid { field: "fg.resource.memoryless" })
+}
+
+test "build_interactive_aaa_graph proves 8-pass topology, >=40% aliasing, 0 B TBDR DRAM, dead-pass culling, and zero-alloc hot lookups" {
+    // 1. Canonical 8-pass discrete GPU graph (gtao + bloom enabled, vhs + dxr_gi disabled).
+    let g_disc = build_interactive_aaa_graph(FgInteractiveConfig {
+        width: 1920, height: 1080, is_tbdr: false,
+        enable_gtao: true, enable_bloom: true, enable_vhs: false, enable_dxr_gi: false,
+    })?
+    let c_disc = g_disc.compile()?
+    assert c_disc.pass_names == [
+        "shadow_atlas",
+        "visbuf_raster",
+        "hiz_pyramid",
+        "tile_classify",
+        "lookbin_resolve",
+        "xegtao",
+        "bloom",
+        "tonemap_post_hud_present",
+    ]
+    assert c_disc.culled_passes == ["dxr_gi", "vhs_post"]
+    assert c_disc.vram_savings_ratio >= 0.40
+    assert c_disc.memoryless_resources.is_empty()
+    assert c_disc.memoryless_virtual_bytes == 0
+    assert !c_disc.queue_syncs.is_empty()
+    assert !c_disc.aliasing_barriers.is_empty()
+
+    // Exhaustively prove zero memory overlap for overlapping transient intervals.
+    let allocs = c_disc.transient_allocations.view_of()
+    for i in 0u64..allocs.len() {
+        let a: view FgTransientAllocation = allocs[i]
+        assert a.heap_offset % FG_DEFAULT_ALIGNMENT == 0
+        assert a.aligned_bytes % FG_DEFAULT_ALIGNMENT == 0
+        assert a.heap_offset + a.aligned_bytes <= c_disc.aliased_peak_bytes
+        for j in (i + 1)..allocs.len() {
+            let b: view FgTransientAllocation = allocs[j]
+            let time_ov = a.first_pass <= b.last_pass && b.first_pass <= a.last_pass
+            if time_ov {
+                assert !(a.heap_offset < b.heap_offset + b.aligned_bytes && b.heap_offset < a.heap_offset + a.aligned_bytes)
+            }
+        }
+    }
+
+    // 2. Apple Silicon TBDR graph: VisBuf (id 1) and Depth (id 2) consume 0 B of physical DRAM heap!
+    let g_tbdr = build_interactive_aaa_graph(FgInteractiveConfig {
+        width: 1920, height: 1080, is_tbdr: true,
+        enable_gtao: true, enable_bloom: true, enable_vhs: false, enable_dxr_gi: false,
+    })?
+    let c_tbdr = g_tbdr.compile()?
+    assert c_tbdr.pass_names == c_disc.pass_names
+    assert c_tbdr.is_memoryless(1) && c_tbdr.is_memoryless(2)
+    assert c_tbdr.dram_bytes_for(1) == 0 && c_tbdr.dram_bytes_for(2) == 0
+    assert c_tbdr.heap_offset_for(1).is_none() && c_tbdr.heap_offset_for(2).is_none()
+    assert c_tbdr.memoryless_resources == [1u32, 2u32]
+    assert c_tbdr.memoryless_virtual_bytes > 16_000_000
+    assert c_tbdr.aliased_peak_bytes < c_disc.aliased_peak_bytes
+    assert c_tbdr.vram_savings_ratio >= 0.40
+
+    // 3. Feature toggles deterministically cull optional passes (minimal 6-pass vs full 10-pass).
+    let g_min = build_interactive_aaa_graph(FgInteractiveConfig {
+        width: 1280, height: 720, is_tbdr: true,
+        enable_gtao: false, enable_bloom: false, enable_vhs: false, enable_dxr_gi: false,
+    })?
+    let c_min = g_min.compile()?
+    assert c_min.pass_names == [
+        "shadow_atlas",
+        "visbuf_raster",
+        "hiz_pyramid",
+        "tile_classify",
+        "lookbin_resolve",
+        "tonemap_post_hud_present",
+    ]
+    assert c_min.culled_passes == ["dxr_gi", "xegtao", "bloom", "vhs_post"]
+
+    let g_full = build_interactive_aaa_graph(FgInteractiveConfig {
+        width: 1920, height: 1080, is_tbdr: false,
+        enable_gtao: true, enable_bloom: true, enable_vhs: true, enable_dxr_gi: true,
+    })?
+    let c_full = g_full.compile()?
+    assert c_full.pass_names.len() == 10
+    assert c_full.culled_passes.is_empty()
+    assert c_full.vram_savings_ratio >= 0.40
+
+    // 4. Prove 0 heap allocations on compiled FrameGraph hot lookup helpers.
+    let (vis_dram, shadow_dram, acc) = verify_hot_lookups_zero_alloc(c_tbdr, 1, 0)
+    assert vis_dram == 0 && shadow_dram > 0 && acc > 0
+}

@@ -1,0 +1,383 @@
+/// Happens-before transient VRAM heap aliaser (0 B physical DRAM for
+/// `MemorylessTbdr`), minimal exact `FgAliasingBarrier` emitter, and top-level
+/// `FgGraph.compile()` entry point.
+namespace floki_pass
+
+priv fn fg_intervals_overlap(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
+    a_start <= b_end && b_start <= a_end
+}
+
+priv fn fg_all_happens_before(
+    earlier_uses: [u32],
+    later_uses: [u32],
+    hb: [bool],
+    m: u64,
+) -> bool {
+    for u in earlier_uses {
+        let row = u.to_u64() * m
+        for v in later_uses {
+            if u >= v || !hb[row + v.to_u64()] { return false }
+        }
+    }
+    true
+}
+
+priv fn fg_place_with_order(
+    g: FgGraph,
+    transients: [FgTransientAllocation],
+    order: [u64],
+    uses_of: [Vec<u32>],
+    hb: [bool],
+    m: u64,
+) -> (Vec<u64>, u64) fails { floki_core.FlokiError } {
+    let offsets = Vec.filled<u64>(transients.len(), 0)
+    let placed = Vec.with_capacity<u64>(transients.len())
+    let peak_bytes: u64 = 0
+    for idx in order {
+        let cur_res = transients[idx].resource
+        let cur_ru = cur_res.to_u64()
+        let cur_first = transients[idx].first_pass
+        let cur_last = transients[idx].last_pass
+        let cur_aligned = transients[idx].aligned_bytes
+        let align = g.resources[cur_ru].alignment_bytes
+        let conflicts = Vec.new<(u64, u64)>()
+        for pidx in placed {
+            let other: view FgTransientAllocation = transients[pidx]
+            let other_ru = other.resource.to_u64()
+            let can_reuse = !fg_intervals_overlap(cur_first, cur_last, other.first_pass, other.last_pass) &&
+                (if other.last_pass < cur_first {
+                    fg_all_happens_before(uses_of[other_ru].view_of(), uses_of[cur_ru].view_of(), hb, m)
+                } else {
+                    fg_all_happens_before(uses_of[cur_ru].view_of(), uses_of[other_ru].view_of(), hb, m)
+                })
+            if !can_reuse {
+                let other_off = offsets[pidx]
+                let other_end = fg_checked_add(other_off, other.aligned_bytes)?
+                conflicts.push((other_off, other_end))
+            }
+        }
+        conflicts.sort_by { x, y =>
+            if x.0 < y.0 { .Less }
+            else if x.0 > y.0 { .Greater }
+            else { x.1.cmp(y.1) }
+        }
+        let cand: u64 = 0
+        for blk in conflicts {
+            let aligned_cand = fg_checked_align_up(cand, align)?
+            let cand_end = fg_checked_add(aligned_cand, cur_aligned)?
+            if cand_end <= blk.0 {
+                cand = aligned_cand
+                break
+            }
+            if blk.1 > cand { cand = blk.1 }
+        }
+        let final_offset = fg_checked_align_up(cand, align)?
+        let end_off = fg_checked_add(final_offset, cur_aligned)?
+        offsets[idx] = final_offset
+        if end_off > peak_bytes { peak_bytes = end_off }
+        placed.push(idx)
+    }
+    (offsets, peak_bytes)
+}
+
+priv fn fg_place_transients(
+    g: FgGraph,
+    mut transients: Vec<FgTransientAllocation>,
+    uses_of: [Vec<u32>],
+    hb: [bool],
+    m: u64,
+) -> u64 fails { floki_core.FlokiError } {
+    // Evaluate both size-descending and chronological first-fit orders to eliminate
+    // staircase fragmentation across sequential pass chains, picking the tighter peak.
+    let by_size = Vec.with_capacity<u64>(transients.len())
+    let by_time = Vec.with_capacity<u64>(transients.len())
+    for i in 0u64..transients.len() {
+        by_size.push(i)
+        by_time.push(i)
+    }
+    by_size.sort_by { ia, ib =>
+        let a: view FgTransientAllocation = transients[ia]
+        let b: view FgTransientAllocation = transients[ib]
+        if a.aligned_bytes > b.aligned_bytes { .Less }
+        else if a.aligned_bytes < b.aligned_bytes { .Greater }
+        else if a.first_pass < b.first_pass { .Less }
+        else if a.first_pass > b.first_pass { .Greater }
+        else { a.resource.cmp(b.resource) }
+    }
+    by_time.sort_by { ia, ib =>
+        let a: view FgTransientAllocation = transients[ia]
+        let b: view FgTransientAllocation = transients[ib]
+        if a.first_pass < b.first_pass { .Less }
+        else if a.first_pass > b.first_pass { .Greater }
+        else if a.aligned_bytes > b.aligned_bytes { .Less }
+        else if a.aligned_bytes < b.aligned_bytes { .Greater }
+        else { a.resource.cmp(b.resource) }
+    }
+
+    let (off_size, peak_size) = fg_place_with_order(g, transients.view_of(), by_size.view_of(), uses_of, hb, m)?
+    let (off_time, peak_time) = fg_place_with_order(g, transients.view_of(), by_time.view_of(), uses_of, hb, m)?
+    let (best_off, best_peak) = if peak_time < peak_size {
+        (move off_time, peak_time)
+    } else {
+        (move off_size, peak_size)
+    }
+    for i in 0u64..transients.len() {
+        transients[i].heap_offset = best_off[i]
+    }
+    best_peak
+}
+
+priv fn fg_emit_aliasing_barriers(
+    transients: [FgTransientAllocation],
+) -> Vec<FgAliasingBarrier> fails { floki_core.FlokiError } {
+    let aliasing_barriers = Vec.new<FgAliasingBarrier>()
+    for b_idx in 0u64..transients.len() {
+        let b_res = transients[b_idx].resource
+        let b_first = transients[b_idx].first_pass
+        let b_start = transients[b_idx].heap_offset
+        let b_end = fg_checked_add(b_start, transients[b_idx].aligned_bytes)?
+
+        let priors = Vec.new<u64>()
+        for a_idx in 0u64..transients.len() {
+            if a_idx == b_idx { continue }
+            if transients[a_idx].last_pass >= b_first { continue }
+            let a_start = transients[a_idx].heap_offset
+            let a_end = fg_checked_add(a_start, transients[a_idx].aligned_bytes)?
+            if a_start < b_end && b_start < a_end { priors.push(a_idx) }
+        }
+        priors.sort_by { ia, ib =>
+            let a_last = transients[ia].last_pass
+            let b_last = transients[ib].last_pass
+            if a_last > b_last { .Less }
+            else if a_last < b_last { .Greater }
+            else { transients[ia].resource.cmp(transients[ib].resource) }
+        }
+
+        let uncovered: Vec<(u64, u64)> = [(b_start, b_end)]
+        for a_idx in priors {
+            if uncovered.is_empty() { break }
+            let a_start = transients[a_idx].heap_offset
+            let a_end = fg_checked_add(a_start, transients[a_idx].aligned_bytes)?
+            let next_uncovered = Vec.new<(u64, u64)>()
+            let hit_lo = std.u64.MAX
+            let hit_hi: u64 = 0
+            for seg in uncovered {
+                let ov_lo = std.num.max(seg.0, a_start)
+                let ov_hi = std.num.min(seg.1, a_end)
+                if ov_lo < ov_hi {
+                    if ov_lo < hit_lo { hit_lo = ov_lo }
+                    if ov_hi > hit_hi { hit_hi = ov_hi }
+                    if seg.0 < ov_lo { next_uncovered.push((seg.0, ov_lo)) }
+                    if ov_hi < seg.1 { next_uncovered.push((ov_hi, seg.1)) }
+                } else {
+                    next_uncovered.push(seg)
+                }
+            }
+            if hit_lo < hit_hi {
+                aliasing_barriers.push(FgAliasingBarrier {
+                    before_resource: transients[a_idx].resource,
+                    after_resource: b_res,
+                    from_pass: transients[a_idx].last_pass,
+                    to_pass: b_first,
+                    overlap_start: hit_lo,
+                    overlap_end: hit_hi,
+                })
+            }
+            uncovered = move next_uncovered
+        }
+    }
+    aliasing_barriers.sort_by { x, y =>
+        if x.to_pass < y.to_pass { .Less }
+        else if x.to_pass > y.to_pass { .Greater }
+        else if x.after_resource < y.after_resource { .Less }
+        else if x.after_resource > y.after_resource { .Greater }
+        else { x.before_resource.cmp(y.before_resource) }
+    }
+    aliasing_barriers
+}
+
+priv fn fg_build_pass_ranges(pass_count: u64, to_passes: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let starts = Vec.filled<u32>(pass_count, 0u32)
+    let counts = Vec.filled<u32>(pass_count, 0u32)
+    let cursor: u64 = 0
+    for p in 0u64..pass_count {
+        while cursor < to_passes.len() && to_passes[cursor].to_u64() < p { cursor += 1 }
+        starts[p] = cursor.to_u32()
+        let c: u32 = 0
+        while cursor < to_passes.len() && to_passes[cursor].to_u64() == p {
+            c += 1
+            cursor += 1
+        }
+        counts[p] = c
+    }
+    (starts, counts)
+}
+
+/// Compile `FgGraph`: validate descriptors, detect cycles, cull dead passes
+/// from `SwapchainOutput` and external writes, synthesize cross-queue fences,
+/// emit exact transition/UAV/Present and aliasing barriers, exclude
+/// `MemorylessTbdr` resources from physical DRAM heap placement (0 B DRAM),
+/// and precompute O(1) zero-allocation backend lookup tables.
+pub fn FgGraph.compile(g: FgGraph) -> FgCompiledGraph fails { floki_core.FlokiError } {
+    if g.swapchain is .Some(sc) { sc.validate()? }
+    let rcount = g.resources.len()
+    for ri in 0u64..rcount { g.resources[ri].validate()? }
+    let n = g.passes.len()
+    if n == 0 {
+        return FgCompiledGraph {
+            execution_order: [],
+            pass_names: [],
+            pass_kinds: [],
+            pass_queues: [],
+            culled_passes: [],
+            barriers: [],
+            aliasing_barriers: [],
+            queue_syncs: [],
+            transient_allocations: [],
+            memoryless_resources: [],
+            memoryless_virtual_bytes: 0,
+            unaliased_transient_bytes: 0,
+            aliased_peak_bytes: 0,
+            persistent_imported_bytes: 0,
+            swapchain_output_bytes: 0,
+            total_committed_bytes: 0,
+            vram_savings_bytes: 0,
+            vram_savings_ratio: 0.0,
+            resource_alloc_index: Vec.filled<Option<u32>>(rcount, .None),
+            resource_memoryless: Vec.filled<bool>(rcount, false),
+            pass_barrier_start: [],
+            pass_barrier_count: [],
+            pass_aliasing_start: [],
+            pass_aliasing_count: [],
+        }
+    }
+
+    let all_included = Vec.filled<bool>(n, true)
+    let (full_adj, full_in_deg) = fg_build_ordering_graph(g, all_included.view_of())
+    let _ = fg_kahn_sort(n, all_included.view_of(), full_adj.view_of(), full_in_deg.view_of())?
+
+    let live = fg_trace_live_passes(g)?
+    let (live_adj, live_in_deg) = fg_build_ordering_graph(g, live.view_of())
+    let live_topo = fg_kahn_sort(n, live.view_of(), live_adj.view_of(), live_in_deg.view_of())?
+
+    let m = live_topo.len()
+    let execution_order = Vec.with_capacity<u32>(m)
+    let pass_names = Vec.with_capacity<str>(m)
+    let pass_kinds = Vec.with_capacity<FgPassKind>(m)
+    let pass_queues = Vec.with_capacity<FgQueueKind>(m)
+    let pass_to_exec = Vec.filled<Option<u64>>(n, .None)
+    for exec_i in 0u64..m {
+        let pi = live_topo[exec_i]
+        pass_to_exec[pi] = .Some(exec_i)
+        execution_order.push(pi.to_u32())
+        pass_names.push(g.passes[pi].name.clone())
+        pass_kinds.push(g.passes[pi].kind)
+        pass_queues.push(g.passes[pi].queue)
+    }
+
+    let culled_passes = Vec.new<str>()
+    for pi in 0u64..n {
+        if !live[pi] { culled_passes.push(g.passes[pi].name.clone()) }
+    }
+
+    let (queue_syncs, hb) = fg_synthesize_queue_syncs(
+        m, execution_order.view_of(), pass_queues.view_of(), live_adj.view_of(), pass_to_exec.view_of(),
+    )
+    let (barriers, first_use, last_use, uses_of) = fg_synthesize_barriers(g, execution_order.view_of())
+
+    let transients = Vec.new<FgTransientAllocation>()
+    let memoryless_resources = Vec.new<u32>()
+    let resource_alloc_index = Vec.filled<Option<u32>>(rcount, .None)
+    let resource_memoryless = Vec.filled<bool>(rcount, false)
+    let memoryless_virtual_bytes: u64 = 0
+    let unaliased_total: u64 = 0
+    let persistent_imported_bytes: u64 = 0
+    let swapchain_output_bytes: u64 = 0
+
+    for ri in 0u64..rcount {
+        let desc: view FgResourceDesc = g.resources[ri]
+        let .Some(fp) = first_use[ri] else { continue }
+        let .Some(lp) = last_use[ri] else { continue }
+        let raw = desc.checked_raw_byte_size()?
+        let aligned = desc.checked_aligned_byte_size()?
+        match desc.lifetime {
+            .Transient => {
+                if desc.memory_hint == .MemorylessTbdr {
+                    // TBDR memoryless tile targets consume 0 B of physical DRAM heap.
+                    resource_memoryless[ri] = true
+                    memoryless_resources.push(ri.to_u32())
+                    memoryless_virtual_bytes = fg_checked_add(memoryless_virtual_bytes, aligned)?
+                } else {
+                    unaliased_total = fg_checked_add(unaliased_total, aligned)?
+                    let alloc_idx = transients.len().to_u32()
+                    resource_alloc_index[ri] = .Some(alloc_idx)
+                    transients.push(FgTransientAllocation {
+                        resource: ri.to_u32(),
+                        name: desc.name.clone(),
+                        memory_hint: desc.memory_hint,
+                        first_pass: fp,
+                        last_pass: lp,
+                        raw_bytes: raw,
+                        aligned_bytes: aligned,
+                        heap_offset: 0,
+                    })
+                }
+            },
+            .ExternalImported => {
+                persistent_imported_bytes = fg_checked_add(persistent_imported_bytes, aligned)?
+            },
+            .SwapchainOutput => {
+                swapchain_output_bytes = fg_checked_add(swapchain_output_bytes, aligned)?
+            },
+        }
+    }
+
+    let peak_bytes = fg_place_transients(g, mut transients, uses_of.view_of(), hb.view_of(), m)?
+    let aliasing_barriers = fg_emit_aliasing_barriers(transients.view_of())?
+
+    let bar_to = Vec.with_capacity<u32>(barriers.len())
+    for b in barriers { bar_to.push(b.to_pass) }
+    let (pass_barrier_start, pass_barrier_count) = fg_build_pass_ranges(m, bar_to.view_of())
+
+    let alias_to = Vec.with_capacity<u32>(aliasing_barriers.len())
+    for ab in aliasing_barriers { alias_to.push(ab.to_pass) }
+    let (pass_aliasing_start, pass_aliasing_count) = fg_build_pass_ranges(m, alias_to.view_of())
+
+    let savings_bytes = if unaliased_total > peak_bytes { unaliased_total - peak_bytes } else { 0u64 }
+    let savings_ratio = if unaliased_total > 0 {
+        savings_bytes.to_f64() / unaliased_total.to_f64()
+    } else {
+        0.0
+    }
+    let total_committed = fg_checked_add(
+        fg_checked_add(peak_bytes, persistent_imported_bytes)?,
+        swapchain_output_bytes,
+    )?
+
+    FgCompiledGraph {
+        execution_order: move execution_order,
+        pass_names: move pass_names,
+        pass_kinds: move pass_kinds,
+        pass_queues: move pass_queues,
+        culled_passes: move culled_passes,
+        barriers: move barriers,
+        aliasing_barriers: move aliasing_barriers,
+        queue_syncs: move queue_syncs,
+        transient_allocations: move transients,
+        memoryless_resources: move memoryless_resources,
+        memoryless_virtual_bytes,
+        unaliased_transient_bytes: unaliased_total,
+        aliased_peak_bytes: peak_bytes,
+        persistent_imported_bytes,
+        swapchain_output_bytes,
+        total_committed_bytes: total_committed,
+        vram_savings_bytes: savings_bytes,
+        vram_savings_ratio: savings_ratio,
+        resource_alloc_index: move resource_alloc_index,
+        resource_memoryless: move resource_memoryless,
+        pass_barrier_start: move pass_barrier_start,
+        pass_barrier_count: move pass_barrier_count,
+        pass_aliasing_start: move pass_aliasing_start,
+        pass_aliasing_count: move pass_aliasing_count,
+    }
+}

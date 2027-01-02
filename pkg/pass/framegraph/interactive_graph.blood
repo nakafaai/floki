@@ -1,0 +1,337 @@
+/// Canonical Wave G5 unified interactive AAA FrameGraph topology:
+/// `shadow_atlas` -> `visbuf_raster` [memoryless on TBDR] -> `hiz_pyramid` ->
+/// `tile_classify` -> `lookbin_resolve` (+ optional `dxr_gi`) ->
+/// optional `xegtao` -> optional `bloom` -> optional `vhs_post` ->
+/// `tonemap_post_hud_present`.
+namespace floki_pass
+
+/// Feature and target configuration for the canonical Wave G5 interactive AAA
+/// FrameGraph topology (16 bytes, `Copy`).
+@derive(Copy, Eq, std.Json)
+pub struct FgInteractiveConfig {
+    pub width: u32
+    pub height: u32
+    pub is_tbdr: bool = false
+    pub enable_gtao: bool = true
+    pub enable_bloom: bool = true
+    pub enable_vhs: bool = false
+    pub enable_dxr_gi: bool = false
+}
+
+/// Construct the canonical interactive AAA game FrameGraph for `config`.
+///
+/// When `config.is_tbdr` is `true` (Apple Silicon Metal / mobile Vulkan TBDR),
+/// both `vis_buffer` and `depth_reversed_z` use `FgMemoryHint.MemorylessTbdr`
+/// with `FgLoadOp.Clear` + `FgStoreOp.DontCare`, consuming `0 B` of physical
+/// DRAM heap. Optional passes (`xegtao`, `bloom`, `vhs_post`, `dxr_gi`) are
+/// declared in the graph and wired into downstream consumers only when enabled
+/// so `FgGraph.compile()` deterministically dead-pass culls disabled features
+/// with zero wasted work.
+pub fn build_interactive_aaa_graph(config: FgInteractiveConfig) -> FgGraph fails { floki_core.FlokiError } {
+    let width = config.width
+    let height = config.height
+    let is_tbdr = config.is_tbdr
+    let enable_gtao = config.enable_gtao
+    let enable_bloom = config.enable_bloom
+    let enable_vhs = config.enable_vhs
+    let enable_dxr_gi = config.enable_dxr_gi
+    if width < 16 || height < 16 {
+        fail .Invalid { field: "fg.extent" }
+    }
+    let tiles_x = ((width - 1) / 8) + 1
+    let tiles_y = ((height - 1) / 8) + 1
+    if tiles_x > 65535 || tiles_y > 65535 { fail .OutOfRange }
+    let tile_count = fg_checked_mul(tiles_x.to_u64(), tiles_y.to_u64())?
+
+    let half_w = std.num.max(1u32, width / 2)
+    let half_h = std.num.max(1u32, height / 2)
+    let shadow_dim: u32 = if width >= 1280 || height >= 720 {
+        2048
+    } else if width >= 512 || height >= 288 {
+        1024
+    } else {
+        512
+    }
+
+    let g = FgGraph.with_swapchain(FgSwapchainDesc {
+        width,
+        height,
+        format: .Bgra8Srgb,
+        image_count: 3,
+        vsync: true,
+    })?
+
+    let tbdr_hint: FgMemoryHint = if is_tbdr { .MemorylessTbdr } else { .DeviceLocal }
+    let tbdr_store: FgStoreOp = if is_tbdr { .DontCare } else { .Store }
+
+    // Pass 1-4 geometry, shadow, visibility, and material-binning transient resources.
+    let shadow_atlas = g.add_resource(FgResourceDesc {
+        name: "shadow_atlas",
+        kind: .Texture2D,
+        format: .D32Float,
+        width: shadow_dim,
+        height: shadow_dim,
+    })?
+    let vis_buf = g.add_resource(FgResourceDesc {
+        name: "vis_buffer",
+        kind: .Texture2D,
+        format: .R32Uint,
+        width,
+        height,
+        memory_hint: tbdr_hint,
+    })?
+    let rev_z = g.add_resource(FgResourceDesc {
+        name: "depth_reversed_z",
+        kind: .Texture2D,
+        format: .D32Float,
+        width,
+        height,
+        memory_hint: tbdr_hint,
+    })?
+    let hiz_pyr = g.add_resource(FgResourceDesc {
+        name: "hiz_pyramid",
+        kind: .Texture2D,
+        format: .Rg32Float,
+        width: half_w,
+        height: half_h,
+        mip_levels: 6,
+    })?
+    let tile_counts = g.add_resource(FgResourceDesc {
+        name: "tile_bin_counts",
+        kind: .Buffer,
+        format: .StructuredBytes,
+        byte_size_override: 65536,
+    })?
+    let tile_lists = g.add_resource(FgResourceDesc {
+        name: "tile_bin_lists",
+        kind: .Buffer,
+        format: .StructuredBytes,
+        byte_size_override: std.num.max(65536u64, fg_checked_mul(tile_count, 16)?),
+    })?
+    let tile_indirect = g.add_resource(FgResourceDesc {
+        name: "tile_indirect_args",
+        kind: .Buffer,
+        format: .StructuredBytes,
+        byte_size_override: 65536,
+    })?
+
+    // Persistent imported GPU tables (material bins, lights, TLAS, HUD atlas).
+    let mat_table = g.add_resource(FgResourceDesc {
+        name: "material_bin_table",
+        kind: .Buffer,
+        format: .StructuredBytes,
+        byte_size_override: 65536,
+        lifetime: .ExternalImported,
+        initial_usage: .ShaderRead,
+    })?
+    let light_buf = g.add_resource(FgResourceDesc {
+        name: "scene_light_buffer",
+        kind: .Buffer,
+        format: .StructuredBytes,
+        byte_size_override: 65536,
+        lifetime: .ExternalImported,
+        initial_usage: .ShaderRead,
+    })?
+    let scene_tlas = g.add_resource(FgResourceDesc {
+        name: "scene_ray_tlas",
+        kind: .Buffer,
+        format: .StructuredBytes,
+        byte_size_override: 65536,
+        lifetime: .ExternalImported,
+        initial_usage: .RayTracingAccel,
+    })?
+    let hud_atlas = g.add_resource(FgResourceDesc {
+        name: "hud_glyph_atlas",
+        kind: .Texture2D,
+        format: .Rgba8Srgb,
+        width: 512,
+        height: 512,
+        lifetime: .ExternalImported,
+        initial_usage: .ShaderRead,
+    })?
+
+    // Shading, optional GI/AO/Bloom/VHS, and Swapchain presentation output.
+    let dxr_gi_rad = g.add_resource(FgResourceDesc {
+        name: "dxr_gi_radiance",
+        kind: .Texture2D,
+        format: .Rgba16Float,
+        width: half_w,
+        height: half_h,
+    })?
+    let hdr_direct = g.add_resource(FgResourceDesc {
+        name: "hdr_direct",
+        kind: .Texture2D,
+        format: .Rgba16Float,
+        width,
+        height,
+    })?
+    let hdr_ao_lit = g.add_resource(FgResourceDesc {
+        name: "hdr_ao_lit",
+        kind: .Texture2D,
+        format: .Rgba16Float,
+        width,
+        height,
+    })?
+    let bloom_pyr = g.add_resource(FgResourceDesc {
+        name: "bloom_pyramid",
+        kind: .Texture2D,
+        format: .Rgba16Float,
+        width,
+        height,
+        mip_levels: 4,
+    })?
+    let vhs_graded = g.add_resource(FgResourceDesc {
+        name: "vhs_graded",
+        kind: .Texture2D,
+        format: .Rgba16Float,
+        width,
+        height,
+    })?
+    let swapchain = g.add_resource(FgResourceDesc {
+        name: "swapchain_backbuffer",
+        kind: .Texture2D,
+        format: .Bgra8Srgb,
+        width,
+        height,
+        lifetime: .SwapchainOutput,
+        initial_usage: .Present,
+    })?
+
+    // 1. Shadow Atlas rasterization (Graphics).
+    let _ = g.add_pass(FgPassNode {
+        name: "shadow_atlas",
+        kind: .Raster,
+        queue: .Graphics,
+        reads: [],
+        writes: [FgPassAccess { resource: shadow_atlas, usage: .DepthWrite, load_op: .Clear, store_op: .Store }],
+    })?
+
+    // 2. Visibility Buffer + Reversed-Z rasterization (Graphics; memoryless on TBDR).
+    let _ = g.add_pass(FgPassNode {
+        name: "visbuf_raster",
+        kind: .Raster,
+        queue: .Graphics,
+        reads: [],
+        writes: [
+            FgPassAccess { resource: vis_buf, usage: .RenderTarget, load_op: .Clear, store_op: tbdr_store },
+            FgPassAccess { resource: rev_z, usage: .DepthWrite, load_op: .Clear, store_op: tbdr_store },
+        ],
+    })?
+
+    // 3. Hi-Z min/max depth pyramid downsample (AsyncCompute).
+    let _ = g.add_pass(FgPassNode {
+        name: "hiz_pyramid",
+        kind: .Compute,
+        queue: .AsyncCompute,
+        reads: [FgPassAccess { resource: rev_z, usage: .DepthRead }],
+        writes: [FgPassAccess { resource: hiz_pyr, usage: .UnorderedAccess }],
+    })?
+
+    // 4. Tile material classification & indirect dispatch table build (AsyncCompute).
+    let _ = g.add_pass(FgPassNode {
+        name: "tile_classify",
+        kind: .Compute,
+        queue: .AsyncCompute,
+        reads: [
+            FgPassAccess { resource: vis_buf, usage: .ShaderRead },
+            FgPassAccess { resource: hiz_pyr, usage: .ShaderRead },
+            FgPassAccess { resource: mat_table, usage: .ShaderRead },
+        ],
+        writes: [
+            FgPassAccess { resource: tile_counts, usage: .UnorderedAccess },
+            FgPassAccess { resource: tile_lists, usage: .UnorderedAccess },
+            FgPassAccess { resource: tile_indirect, usage: .UnorderedAccess },
+        ],
+    })?
+
+    // Optional inline RayQuery GI probe pass (culled when enable_dxr_gi == false).
+    let _ = g.add_pass(FgPassNode {
+        name: "dxr_gi",
+        kind: .RayQuery,
+        queue: .AsyncCompute,
+        reads: [
+            FgPassAccess { resource: shadow_atlas, usage: .ShaderRead },
+            FgPassAccess { resource: rev_z, usage: .DepthRead },
+            FgPassAccess { resource: scene_tlas, usage: .RayTracingAccel },
+        ],
+        writes: [FgPassAccess { resource: dxr_gi_rad, usage: .UnorderedAccess }],
+    })?
+
+    // 5. Material-binned Look-Dev resolve (AsyncCompute).
+    let resolve_reads: Vec<FgPassAccess> = [
+        FgPassAccess { resource: vis_buf, usage: .ShaderRead },
+        FgPassAccess { resource: rev_z, usage: .DepthRead },
+        FgPassAccess { resource: shadow_atlas, usage: .ShaderRead },
+        FgPassAccess { resource: tile_counts, usage: .ShaderRead },
+        FgPassAccess { resource: tile_lists, usage: .ShaderRead },
+        FgPassAccess { resource: tile_indirect, usage: .IndirectArg },
+        FgPassAccess { resource: light_buf, usage: .ShaderRead },
+    ]
+    if enable_dxr_gi {
+        resolve_reads.push(FgPassAccess { resource: dxr_gi_rad, usage: .ShaderRead })
+    }
+    let _ = g.add_pass(FgPassNode {
+        name: "lookbin_resolve",
+        kind: .Compute,
+        queue: .AsyncCompute,
+        reads: move resolve_reads,
+        writes: [FgPassAccess { resource: hdr_direct, usage: .UnorderedAccess }],
+    })?
+
+    // 6. Optional XeGTAO screen-space horizon ambient occlusion (culled when enable_gtao == false).
+    let _ = g.add_pass(FgPassNode {
+        name: "xegtao",
+        kind: .Compute,
+        queue: .AsyncCompute,
+        reads: [
+            FgPassAccess { resource: hiz_pyr, usage: .ShaderRead },
+            FgPassAccess { resource: hdr_direct, usage: .ShaderRead },
+        ],
+        writes: [FgPassAccess { resource: hdr_ao_lit, usage: .UnorderedAccess }],
+    })?
+
+    let post_ao_hdr = if enable_gtao { hdr_ao_lit } else { hdr_direct }
+
+    // 7. Optional dual-filter HDR Bloom pyramid (culled when enable_bloom == false).
+    let _ = g.add_pass(FgPassNode {
+        name: "bloom",
+        kind: .Compute,
+        queue: .AsyncCompute,
+        reads: [FgPassAccess { resource: post_ao_hdr, usage: .ShaderRead }],
+        writes: [FgPassAccess { resource: bloom_pyr, usage: .UnorderedAccess }],
+    })?
+
+    // Optional VHS analog chroma/scanline post pass (culled when enable_vhs == false).
+    let vhs_reads: Vec<FgPassAccess> = [FgPassAccess { resource: post_ao_hdr, usage: .ShaderRead }]
+    if enable_bloom {
+        vhs_reads.push(FgPassAccess { resource: bloom_pyr, usage: .ShaderRead })
+    }
+    let _ = g.add_pass(FgPassNode {
+        name: "vhs_post",
+        kind: .Compute,
+        queue: .AsyncCompute,
+        reads: move vhs_reads,
+        writes: [FgPassAccess { resource: vhs_graded, usage: .UnorderedAccess }],
+    })?
+
+    // 8. Final ACES tonemap + post composite + HUD + Swapchain present (Graphics).
+    let final_reads = Vec.with_capacity<FgPassAccess>(3)
+    if enable_vhs {
+        final_reads.push(FgPassAccess { resource: vhs_graded, usage: .ShaderRead })
+    } else {
+        final_reads.push(FgPassAccess { resource: post_ao_hdr, usage: .ShaderRead })
+        if enable_bloom {
+            final_reads.push(FgPassAccess { resource: bloom_pyr, usage: .ShaderRead })
+        }
+    }
+    final_reads.push(FgPassAccess { resource: hud_atlas, usage: .ShaderRead })
+    let _ = g.add_pass(FgPassNode {
+        name: "tonemap_post_hud_present",
+        kind: .Raster,
+        queue: .Graphics,
+        reads: move final_reads,
+        writes: [FgPassAccess { resource: swapchain, usage: .RenderTarget, load_op: .DontCare, store_op: .Store }],
+    })?
+
+    g
+}
