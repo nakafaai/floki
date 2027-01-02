@@ -22,14 +22,21 @@ __COMMON__
     BOOL _paused, _audioActive, _entered, _failed, _finished;
     Controls _controls;
     TickClock _clock;
+    WorldCatalog *_catalog;
     FlokiFrameView *_frame;
     AudioRing *_ring;
     GCController *_controller;
+    __weak UITouch *_lookTouch;
     id<MTLDevice> _device;
     id<MTLCommandQueue> _cmdQueue;
-    id<MTLRenderPipelineState> _scenePipeline, _shadowPipeline, _rectPipeline;
+    id<MTLRenderPipelineState> _worldPipeline, _shadowPipeline, _bloomPipeline, _postPipeline, _rectPipeline;
     id<MTLDepthStencilState> _depthState, _overlayState;
-    id<MTLTexture> _depth, _shadow;
+    id<MTLTexture> _depth, _hdrTex, _bloomTex, _shadowAtlas, _defWhite, _defNormal, _defOrm;
+    id<MTLBuffer> _meshVbs[WORLD_MAX_MESHES], _meshIbs[WORLD_MAX_MESHES];
+    id<MTLTexture> _texTable[WORLD_MAX_TEXTURES];
+    id<MTLBuffer> _ringScene[3], _ringLights[3], _ringBones[3], _ringPost[3];
+    dispatch_semaphore_t _inFlightSem;
+    NSUInteger _frameRingIdx;
     CADisplayLink *_displayLink;
     AVAudioEngine *_audioEngine;
     AVAudioSourceNode *_sourceNode;
@@ -45,18 +52,21 @@ __COMMON__
 - (void)viewDidLoad {
     [super viewDidLoad];
     _paused = YES;
-    _frame = calloc(1,sizeof(*_frame));
+    _catalog = calloc(1, sizeof(*_catalog));
+    _frame = calloc(1, sizeof(*_frame));
+    if (_catalog) init_world_catalog(_catalog);
     _metalView = [[FlokiMetalView alloc] initWithFrame:self.view.bounds];
     _metalView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     _metalView.multipleTouchEnabled = YES;
     [self.view addSubview:_metalView];
     [self setupOverlayControls];
-    if (!_frame || ![self setupRenderer]) { [self failSession]; return; }
+    if (!_catalog || !_frame || ![self setupRenderer]) { [self failSession]; return; }
     blood_thread_enter();
     _entered = YES;
-    _token = floki_game_open(FLOKI_INIT_LEVEL,FLOKI_INIT_SEED);
-    if (!_token || blood_last_trap_code() || !load_bindings(&_controls,floki_game_bindings,_token) ||
-        !fetch_frame(_frame,floki_game_frame,_token,0)) { [self failSession]; return; }
+    _token = floki_game_open(FLOKI_INIT_LEVEL, FLOKI_INIT_SEED);
+    if (!_token || blood_last_trap_code() || !load_bindings(&_controls, floki_game_bindings, _token) ||
+        !sync_world_catalog(_catalog, floki_game_catalog, _token) ||
+        !fetch_world_frame(_frame, floki_game_frame, _token)) { [self failSession]; return; }
     [self setupAudioEngine];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(onThermalChanged:)
                                                name:NSProcessInfoThermalStateDidChangeNotification object:nil];
@@ -98,7 +108,6 @@ __INPUT__
 }
 
 - (void)setupAudioEngine {
-    // The source block keeps the ring alive through its final callback.
     NSMutableData *storage = [NSMutableData dataWithLength:sizeof(AudioRing)];
     _ring = storage.mutableBytes;
     AudioRing *ring = _ring;
@@ -111,7 +120,7 @@ __INPUT__
     _sourceNode = [[AVAudioSourceNode alloc] initWithFormat:fmt renderBlock:^OSStatus(
         BOOL *isSilence, const AudioTimeStamp *ts, AVAudioFrameCount frameCount, AudioBufferList *abl) {
         (void)ts; (void)storage;
-        unsigned n = pull_pcm(ring,frameCount,NULL,abl->mBuffers[0].mData,abl->mBuffers[1].mData);
+        unsigned n = pull_pcm(ring, frameCount, NULL, abl->mBuffers[0].mData, abl->mBuffers[1].mData);
         if (isSilence) *isSilence = n == 0;
         return noErr;
     }];
@@ -140,31 +149,38 @@ __INPUT__
 - (void)updateHudLabels {
     if (_failed || !_frame) return;
     _hudLabel.text = [[NSString alloc] initWithBytes:_frame->hud length:_frame->hud_bytes encoding:NSUTF8StringEncoding];
-    _statusLabel.text = [NSString stringWithFormat:@"Tick %llu | Metal 3 | 48kHz:%@ | %@ | Resumes:%llu",
-                         (unsigned long long)_frame->tick,_audioActive ? @"ON" : @"IDLE",
-                         [self thermalName],(unsigned long long)_resumeCount];
+    _statusLabel.text = [NSString stringWithFormat:@"Tick %llu | Metal 3 | Rev %llu | 48kHz:%@ | %@ | Resumes:%llu",
+                         (unsigned long long)_frame->tick, (unsigned long long)(_catalog ? _catalog->rev : 0),
+                         _audioActive ? @"ON" : @"IDLE", [self thermalName], (unsigned long long)_resumeCount];
     _statusLabel.accessibilityValue = [NSString stringWithFormat:@"scene=%d rects=%u played=%llu nonzero=%llu",
-        _frame->has_scene3d,_frame->rect_count,(unsigned long long)atomic_load(&_ring->played),
+        _frame->has_scene, _frame->rect_count, (unsigned long long)atomic_load(&_ring->played),
         (unsigned long long)atomic_load(&_ring->nonzero)];
 }
 - (void)onDisplayLink:(CADisplayLink *)link {
     (void)link;
     if (_paused || _failed || !_token) return;
     [self updateController];
-    unsigned count = due_ticks(&_clock,monotonic_ns());
-    while (count && !_finished) {
-        if (_audioActive && !audio_space(_ring)) {
-            _clock.credit += (uint64_t)count*1000000000;
-            break;
+    unsigned count = due_ticks(&_clock, monotonic_ns());
+    if (count && !_finished) {
+        unsigned need_pcm = count * SAMPLES_PER_TICK;
+        if (_audioActive && !audio_space_frames(_ring, need_pcm)) {
+            _clock.credit += (uint64_t)count * 1000000000ULL;
+        } else {
+            int64_t words[MAX_ACTIONS * 2];
+            size_t len = take_input(&_controls, words);
+            int32_t look_dx = 0, look_dy = 0;
+            take_look_delta(&_controls, &look_dx, &look_dy);
+            if (floki_game_step(_token, count, words, len, look_dx, look_dy) != 1u) {
+                _finished = YES;
+            } else {
+                if (!sync_world_catalog(_catalog, floki_game_catalog, _token) ||
+                    !fetch_world_frame(_frame, floki_game_frame, _token)) {
+                    [self failSession];
+                    return;
+                }
+                if (_audioActive && _frame->pcm_frames) submit_pcm_frames(_ring, _frame->pcm, _frame->pcm_frames);
+            }
         }
-        --count;
-        int64_t words[MAX_ACTIONS*2];
-        size_t len = take_input(&_controls,words);
-        if (floki_game_advance(_token,words,len) != 1) { _finished = YES; break; }
-        if (!fetch_frame(_frame,floki_game_frame,_token,_frame->tick+1)) { [self failSession]; return; }
-        if (_audioActive) submit_pcm(_ring,_frame->pcm);
-        if (len) NSLog(@"Floki tick=%llu action=%lld value=%lld",(unsigned long long)_frame->tick,
-                       (long long)words[0],(long long)words[1]);
     }
     [self updateHudLabels];
     [self renderMetalFrame];
@@ -183,6 +199,7 @@ __METAL__
     if (_paused) return;
     _paused = YES;
     _clock = (TickClock){0};
+    _lookTouch = nil;
     reset_controls(&_controls);
     _displayLink.paused = YES;
     [_audioEngine pause];
@@ -198,7 +215,7 @@ __METAL__
     [AVAudioSession.sharedInstance setActive:YES error:NULL];
     NSError *error = nil;
     _audioActive = [_audioEngine startAndReturnError:&error];
-    if (!_audioActive) NSLog(@"Floki audio failed %@",error);
+    if (!_audioActive) NSLog(@"Floki audio failed %@", error);
     [self applyThermalPacing];
     [self updateHudLabels];
     _displayLink.paused = NO;
@@ -211,6 +228,7 @@ __METAL__
     if (_token) { floki_game_close(_token); _token = 0; }
     if (_entered) { blood_thread_leave(); _entered = NO; }
     if (_frame) { release_frame(_frame); free(_frame); _frame = NULL; }
+    if (_catalog) { release_world_catalog(_catalog); free(_catalog); _catalog = NULL; }
 }
 @end
 
