@@ -11,7 +11,7 @@ Build a [`FilmScene`](scene.blood) for each shutter instant. The [package](packa
 - Fill `FilmVolume` in X-fastest order with three radiance channels and extinction per metre. Set the sun, sky and local `FilmLamp` sources. Use `FilmSky` for cloud cover.
 - Select `FilmLighting` on the scene. The host chooses `FilmStock` separately for the print.
 
-Call `scene.valid()` to check the physical inputs and references. The [GPU transfer check](../gpu/film.blood) also checks the camera's lamp capacity, strip dimensions, sample limits and memory budget. The [scene tests](scene_tests.blood) construct a complete exposure and exercise invalid inputs and numeric codes.
+Call `scene.valid()` to check the physical inputs and references. The [GPU transfer check](../gpu/film/host/camera.blood) also checks the camera's lamp capacity, strip dimensions, sample limits and memory budget. The [scene tests](scene_tests.blood) construct a complete exposure and exercise invalid inputs and numeric codes.
 
 ## Film contract
 

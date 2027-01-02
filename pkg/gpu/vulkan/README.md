@@ -33,6 +33,6 @@ $env:FLOKI_VK_SHADER_DIR = (Resolve-Path $SHADER_DIR).Path
 
 ## Device boundary
 
-[VkFrameRenderer](../vk_frame_renderer.blood) and [GpuSession.open_vulkan](../driver.blood) consume [version 1](../../core/ffi.blood) frame records directly in Pure Blood via reviewed `@indirect` Vulkan loader symbols. Each dimension is capped at 8,192 pixels, each frame at 32,768 instances and at most eight lights. Finish waits on the timeline/fence, and readback copies tightly packed RGBA8 rows from the top left.
+[VkFrameRenderer](../vk/render/renderer.blood) and [GpuSession.open_vulkan](../driver.blood) consume [version 1](../../core/ffi.blood) frame records directly in Pure Blood via reviewed `@indirect` Vulkan loader symbols. Each dimension is capped at 8,192 pixels, each frame at 32,768 instances and at most eight lights. Finish waits on the timeline/fence, and readback copies tightly packed RGBA8 rows from the top left.
 
 See the [Vulkan frame guide](../../../docs/vulkan-frame.md), the [CLI guide](../../cli/README.md) and the [project overview](../../../README.md).
