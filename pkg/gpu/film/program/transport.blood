@@ -1,0 +1,399 @@
+namespace floki_gpu
+
+// Lower a traversal primitive independently from all optical arithmetic.
+// A miss has a zero tag. Every admitted primitive ID fits exactly in f32.
+priv fn film_trace_op(mut g: OpticalCode) {
+    // Keep an invalid segment visible to the host even when it arose in
+    // an indirect path whose contribution would have rounded to zero.
+    opt_emit(mut g, "static bool invalidRay = false;")
+    opt_emit(mut g, "float4 intersectScene(float3 from, float3 axis, float limit) {")
+    opt_emit(mut g, "    RayDesc ray;")
+    opt_emit(mut g, "    ray.Origin = from;")
+    opt_emit(mut g, "    ray.Direction = axis;")
+    opt_emit(mut g, "    ray.TMin = ${slang_float(0.000002)};")
+    opt_emit(mut g, "    ray.TMax = limit;")
+    opt_emit(mut g, "    if (!all(isfinite(from)) || !all(isfinite(axis)) || dot(axis, axis) <= 0.0f ||")
+    opt_emit(mut g, "        !isfinite(limit) || limit < ray.TMin) {")
+    opt_emit(mut g, "        invalidRay = true;")
+    opt_emit(mut g, "        return float4(0);")
+    opt_emit(mut g, "    }")
+    // The camera builds a triangle-only BLAS. With both flags fixed there
+    // is no candidate callback and Proceed completes the closest hit.
+    opt_emit(mut g, "    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;")
+    opt_emit(mut g, "    q.TraceRayInline(scene, RAY_FLAG_NONE, 255u, ray);")
+    opt_emit(mut g, "    q.Proceed();")
+    opt_emit(mut g, "    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return float4(limit, 0, 0, 0);")
+    opt_emit(mut g, "    return float4(q.CommittedRayT(), q.CommittedTriangleBarycentrics(), float(q.CommittedPrimitiveIndex() + 1u));")
+    opt_emit(mut g, "}")
+}
+
+// Tri-linear reconstruction for both the scalar noise lattice and the
+// four-channel medium. The low three bits enumerate corners in XYZ order.
+priv fn film_interpolator(mut g: OpticalCode, volume: bool) {
+    let kind = if volume { "float4" } else { "float" }
+    if volume {
+        opt_emit(mut g, "float4 mediumCell(float3 cellPosition) {")
+        opt_emit(mut g, "    uint4 grid = rays[13];")
+        opt_emit(mut g, "    float3 pos = clamp(cellPosition - 0.5f, 0.0f, float3(grid.xyz - 1u));")
+        opt_emit(mut g, "    uint3 xyz = min(uint3(pos), grid.xyz - 2u);")
+        opt_emit(mut g, "    float3 w = pos - float3(xyz);")
+        opt_emit(mut g, "    uint base = grid.w + xyz.x + grid.x * (xyz.y + xyz.z * grid.y);")
+    } else {
+        opt_emit(mut g, "float textureNoise(float3 pos) {")
+        opt_emit(mut g, "    uint3 xyz = asuint(int3(floor(pos)));")
+        opt_emit(mut g, "    float3 w = frac(pos);")
+        opt_emit(mut g, "    w = w * w * (3.0f - 2.0f * w);")
+        opt_emit(mut g, "    uint base = xyz.x + 1973u * xyz.y + 9277u * xyz.z;")
+    }
+    for i in 0..8 {
+        let x = i % 2
+        let y = (i / 2) % 2
+        let z = i / 4
+        let value = if volume {
+            "asfloat(rays[base + ${x}u + grid.x * (${y}u + grid.y * ${z}u)])"
+        } else {
+            let offset = x + 1973 * y + 9277 * z
+            "decorrelate(base + ${offset}u, 13u)"
+        }
+        opt_emit(mut g, "    $kind c$i = $value;")
+    }
+    for i in 0..4 {
+        opt_emit(mut g, "    $kind x$i = lerp(c${i * 2}, c${i * 2 + 1}, w.x);")
+    }
+    opt_emit(mut g, "    return lerp(lerp(x0, x1, w.y), lerp(x2, x3, w.y), w.z);")
+    opt_emit(mut g, "}")
+}
+
+// Clip against the gas box in metres. Only the segment in front of the
+// first opaque or transmitting boundary contributes. Gas is sampled on the
+// same path on secondary rays, so a moving emitter appears in the water.
+priv fn film_integrate_medium(mut g: OpticalCode) {
+    opt_emit(mut g, "float4 integrateMedium(float3 origin, float3 axis, float limit, float jitter) {")
+    let eye = OpticalTriple { value: "origin" }
+    let dir = OpticalTriple { value: "axis" }
+    let cell = opt_fourth(12)
+    let low = opt_let_vec(mut g, opt_vsub(opt_header(12), eye))
+    let grid = OpticalTriple { value: "float3(rays[13].xyz)" }
+    let high = opt_let_vec(mut g, opt_vadd(low, opt_vmul(grid, cell)))
+    opt_emit(mut g, "    float3 inv = rcp(select(abs(axis) < 1e-12f, float3(1e-12f), axis));")
+    let inv = OpticalTriple { value: "inv" }
+    let a = opt_let_vec(mut g, opt_vprod(low, inv))
+    let b = opt_let_vec(mut g, opt_vprod(high, inv))
+    opt_emit(mut g, "    float3 nearBox = min(${a.value}, ${b.value});")
+    opt_emit(mut g, "    float3 farBox = max(${a.value}, ${b.value});")
+    opt_emit(mut g, "    float enter = max(0.0f, max(nearBox.x, max(nearBox.y, nearBox.z)));")
+    opt_emit(mut g, "    float leave = min(limit, min(farBox.x, min(farBox.y, farBox.z)));")
+    opt_emit(mut g, "    if (leave <= enter) return float4(0, 0, 0, 1);")
+    let span = OpticalNumber { value: "(leave - enter)" }
+    opt_emit(mut g, "    uint steps = clamp(uint(ceil(${opt_nscale(opt_ndiv(span, cell), 1.35).value})), 1u, 192u);")
+    let step = opt_let_num(mut g, opt_ndiv(span, OpticalNumber { value: "float(steps)" }))
+    let ray_start = opt_nadd(OpticalNumber { value: "enter" }, opt_nmul(step, OpticalNumber { value: "jitter" }))
+    let per_metre = opt_let_num(mut g, opt_ndiv(opt_number(1.0), cell))
+    let p = opt_let_vec(mut g, opt_vmul(opt_vsub(opt_vmul(dir, ray_start), low), per_metre))
+    let delta = opt_let_vec(mut g, opt_vmul(dir, opt_nmul(step, per_metre)))
+    opt_emit(mut g, "    float3 energy = float3(0);")
+    opt_emit(mut g, "    float throughput = 1.0f;")
+    opt_emit(mut g, "    [loop] for (uint k = 0u; k < steps; ++k) {")
+    let location = opt_vadd(p, opt_vmul(delta, OpticalNumber { value: "float(k)" }))
+    opt_emit(mut g, "        float4 gas;")
+    let clock = opt_fourth(7)
+    opt_emit(mut g, "        if (${clock.value} >= 1.0f) {")
+    opt_emit(mut g, "            gas = burningCell(${location.value}, ${grid.value}, ${opt_header(12).value}, ${cell.value}, ${clock.value} - 1.0f);")
+    opt_emit(mut g, "        } else {")
+    opt_emit(mut g, "            gas = mediumCell(${location.value});")
+    opt_emit(mut g, "        }")
+    let sigma = OpticalNumber { value: "gas.w" }
+    let depth = opt_let_num(mut g, opt_nmul(sigma, step))
+    let trans = opt_let_num(mut g, opt_nexp(opt_nscale(depth, -1.0)))
+    // The limit at zero extinction is the integration step, including
+    // emission in perfectly clear air. Avoid cancellation near that limit.
+    let series = opt_nmul(step, opt_nbias(opt_nscale(depth, -0.5), 1.0))
+    let exact = opt_ndiv(opt_none_minus(trans), opt_nmax(sigma, 0.0000001))
+    opt_emit(mut g, "        float lengthWeight = ${depth.value} < 0.0005f ? ${series.value} : ${exact.value};")
+    let contribution = opt_vmul(OpticalTriple { value: "gas.xyz" }, OpticalNumber { value: "throughput * lengthWeight" })
+    opt_emit(mut g, "        energy += ${contribution.value};")
+    opt_emit(mut g, "        throughput *= ${trans.value};")
+    opt_emit(mut g, "        if (throughput < 0.0001f) break;")
+    opt_emit(mut g, "    }")
+    opt_emit(mut g, "    return float4(energy, throughput);")
+    opt_emit(mut g, "}")
+}
+
+// Interpolate the artist's material at the hit. Microstructure is object
+// independent and locked in world metres. There is no frame-number jitter.
+priv fn film_surface_op(mut g: OpticalCode) {
+    opt_emit(mut g, "struct SurfaceSample {")
+    for field in ["p", "n", "base"] { opt_emit(mut g, "    float3 $field;") }
+    for field in ["rough", "ior", "side", "sunGain"] { opt_emit(mut g, "    float $field;") }
+    opt_emit(mut g, "    float foam;")
+    opt_emit(mut g, "    float foamLight;")
+    opt_emit(mut g, "    float3 lightNormal;")
+    opt_emit(mut g, "    float waterReflection;")
+    opt_emit(mut g, "    uint kind;")
+    opt_emit(mut g, "};")
+    film_relief_code(mut g.lines)
+    opt_emit(mut g, film_deposit_program())
+    film_finish_code(mut g.lines)
+    film_mineral_code(mut g.lines)
+    film_bubble_code(mut g.lines)
+    opt_emit(mut g, "SurfaceSample resolveSurface(float4 contact, float3 p, float3 incoming) {")
+    opt_emit(mut g, "    SurfaceSample s;")
+    opt_emit(mut g, "    uint row = ${FILM_HEADER}u + (uint(contact.w) - 1u) * ${FILM_FACE_ROWS}u;")
+    opt_emit(mut g, "    uint4 material = rays[row];")
+    opt_emit(mut g, "    float3 weights = float3(1.0f - contact.y - contact.z, contact.yz);")
+    opt_emit(mut g, "    float4 attr = ${opt_blend(1)};")
+    opt_emit(mut g, "    float4 pigment = ${opt_blend(4)};")
+    opt_emit(mut g, "    s.base = max(float3(0), pigment.xyz);")
+    opt_emit(mut g, "    s.sunGain = pigment.w;")
+    opt_emit(mut g, "    s.kind = material.x & 255u;")
+    opt_emit(mut g, "    s.ior = asfloat(material.y);")
+    opt_emit(mut g, "    s.p = p;")
+    opt_emit(mut g, "    s.rough = clamp(attr.w, 0.015f, 1.0f);")
+    opt_emit(mut g, "    float3 geom = dot(attr.xyz, attr.xyz) > 1e-10f ? normalize(attr.xyz) : -incoming;")
+    opt_emit(mut g, "    s.side = dot(geom, incoming) < 0.0f ? 1.0f : -1.0f;")
+    opt_emit(mut g, "    s.n = geom * s.side;")
+    opt_emit(mut g, "    s.foam = 0.0f;")
+    opt_emit(mut g, "    s.waterReflection = 0.0f;")
+    opt_emit(mut g, "    uint finishRelief = (material.x >> 8u) & 255u;")
+    opt_emit(mut g, "    if (finishRelief != 0u) {")
+    opt_emit(mut g, "        relief(s, incoming, weights, finishRelief, material.w);")
+    opt_emit(mut g, "    } else if (s.kind == ${opt_material_id(.Liquid)}) {")
+    opt_emit(mut g, "        s.foam = surfaceFoam(material.w, weights, p);")
+    opt_emit(mut g, "    } else if (s.kind == ${opt_material_id(.Mineral)}) {")
+    opt_emit(mut g, "        mineralSurface(s, incoming, weights, material.w, asfloat(material.z));")
+    opt_emit(mut g, "        s.kind = ${opt_material_id(.Diffuse)};")
+    opt_emit(mut g, "    } else if (material.w != 0u) {")
+    opt_emit(mut g, "        layerFinish(s, incoming, weights, row, material.w);")
+    opt_emit(mut g, "    } else if (material.z != 0u) {")
+    let p = OpticalTriple { value: "p" }
+    let frequency = OpticalNumber { value: "asfloat(material.z)" }
+    let q = opt_let_vec(mut g, opt_vmul(p, frequency))
+    let broad = opt_let_num(mut g, opt_vnoise(opt_vscale(q, 0.081)))
+    let mid = opt_let_num(mut g, opt_vnoise(opt_vscale(q, 0.36)))
+    let grain = opt_let_num(mut g, opt_vnoise(q))
+    let pores = opt_let_num(mut g, opt_vnoise(opt_vscale(q, 4.2)))
+    let dark = opt_let_num(mut g, opt_nadd(opt_nadd(opt_nscale(broad, 0.46), opt_nscale(mid, 0.32)), opt_nscale(grain, 0.22)))
+    let texture = opt_let_num(mut g, opt_nmul(opt_nbias(opt_nscale(dark, 1.43), 0.29), opt_nbias(opt_nscale(pores, 0.48), 0.77)))
+    let scatter = opt_triple(
+        opt_nbias(grain, -0.5), opt_nbias(opt_vnoise(opt_vadd(q, opt_rgb(0.0, 7.31, 0.0))), -0.5),
+        opt_nbias(opt_vnoise(opt_vadd(q, opt_rgb(2.91, 0.0, 1.19))), -0.5),
+    )
+    let rough = OpticalNumber { value: "s.rough" }
+    let height = opt_let_num(mut g, opt_nmul(opt_nbias(opt_nscale(rough, 0.29), 0.008), opt_nbias(pores, 0.5)))
+    let perturbed = opt_vunit(opt_vadd(OpticalTriple { value: "s.n" }, opt_vmul(scatter, height)))
+    let worn = opt_nsat(opt_nmul(rough, opt_nbias(opt_nscale(opt_none_minus(dark), 1.25), 0.43)))
+    opt_emit(mut g, "        s.base *= ${texture.value};")
+    opt_emit(mut g, "        s.rough = max(0.02f, ${worn.value});")
+    opt_emit(mut g, "        float3 bump = ${perturbed.value};")
+    opt_emit(mut g, "        if (dot(bump, incoming) < -0.003f) s.n = bump;")
+    opt_emit(mut g, "    }")
+    opt_emit(mut g, "    uint model = lightingModel();")
+    opt_emit(mut g, "    if ((model==WINTER && (material.x & 65536u)==0u) || model==ALPINE) powder(s,model,incoming,finishRelief);")
+    opt_emit(mut g, "    s.lightNormal = s.n;")
+    opt_emit(mut g, "    s.foamLight = s.foam;")
+    opt_emit(mut g, "    if (s.kind == ${opt_material_id(.Liquid)} && asfloat(material.z) > 0.0f) {")
+    opt_emit(mut g, "        waveLight(s, incoming, asfloat(material.z));")
+    opt_emit(mut g, "    }")
+    // A pigment can vary across the brushed surface, but only an
+    // emitter is allowed to return more energy than it receives.
+    opt_emit(mut g, "    if (s.kind != ${opt_material_id(.Light)}) s.base = saturate(s.base);")
+    opt_emit(mut g, "    return s;")
+    opt_emit(mut g, "}")
+}
+
+priv fn film_sky_op(mut g: OpticalCode) {
+    opt_emit(mut g, film_tent_program())
+    opt_emit(mut g, film_room_program())
+    opt_emit(mut g, film_cumulus_program())
+    opt_emit(mut g, film_cloud_program())
+    opt_emit(mut g, "float3 openSky(float3 axis, float shift) {")
+    opt_emit(mut g, "    uint table = rays[5].w;")
+    opt_emit(mut g, "    uint model = lightingModel();")
+    opt_emit(mut g, "    bool outside = (model==LAGOON || model==QUARRY) && table!=0u && rays[table].y!=0u;")
+    opt_emit(mut g, "    if (model==STUDIO || (model>=ATELIER && model<=DROPLET && !outside)) return studioDome(axis,model);")
+    opt_emit(mut g, "    if (table != 0u && rays[table].y != 0u) return atmosphere(axis,rays[table].y,shift);")
+    let d = OpticalTriple { value: "axis" }
+    let u = opt_let_num(mut g, opt_nsqrt(opt_nsat(opt_vy(d))))
+    let cos_sun = opt_let_num(mut g, opt_nsat(opt_vdot(d, opt_header(10))))
+    let halo = opt_let_num(mut g, opt_nadd(opt_nscale(opt_npow(cos_sun, 23.0), 0.12), opt_nscale(opt_npow(cos_sun, 164.0), 2.36)))
+    let sky = opt_let_vec(mut g, opt_vlerp(opt_header(9), opt_header(8), u))
+    let cloud = opt_let_num(mut g, opt_nadd(opt_nadd(opt_nscale(opt_vnoise(opt_vscale(d, 6.7)), 0.55), opt_nscale(opt_vnoise(opt_vscale(d, 20.3)), 0.32)), opt_nscale(opt_vnoise(opt_vscale(d, 45.0)), 0.13)))
+    let dome = opt_let_vec(mut g, opt_vadd(opt_vmul(sky, opt_nbias(opt_nscale(cloud, 1.63), 0.11)), opt_vmul(opt_header(11), halo)))
+    let mask = opt_nsat(opt_nbias(opt_nscale(opt_vy(d), 12.0), 1.0))
+    let bottom = opt_vscale(opt_header(8), 0.043)
+    let env = opt_vlerp(bottom, dome, mask)
+    opt_emit(mut g, "    return ${env.value};")
+    opt_emit(mut g, "}")
+}
+
+priv fn film_fresnel(f0: OpticalTriple, cosine: OpticalNumber) -> OpticalTriple {
+    opt_vlerp(f0, opt_rgb(1.0, 1.0, 1.0), opt_npow(opt_none_minus(opt_nsat(cosine)), 5.0))
+}
+
+priv fn film_dielectric(mut g: OpticalCode, ior: OpticalNumber) -> OpticalNumber {
+    let ratio = opt_let_num(mut g, opt_ndiv(opt_nbias(ior, -1.0), opt_nbias(ior, 1.0)))
+    opt_let_num(mut g, opt_nsquare(ratio))
+}
+
+// A finite area emitter sampled on its apparent disc and a directional
+// sky key. The same GGX distribution and height-correlated visibility term
+// serve both sources. Grazing and back-facing samples are bounded.
+priv fn film_bsdf_op(mut g: OpticalCode) {
+    opt_emit(mut g, "float3 evaluateSource(SurfaceSample s, float3 viewAxis, float3 lightAxis, float3 flux, float limit, bool sun) {")
+    let n = OpticalTriple { value: "s.lightNormal" }
+    let v = OpticalTriple { value: "viewAxis" }
+    let l = OpticalTriple { value: "lightAxis" }
+    let nl = opt_let_num(mut g, opt_nsat(opt_vdot(n, l)))
+    let nv = opt_let_num(mut g, opt_nmax(opt_nsat(opt_vdot(n, v)), 0.0001))
+    opt_emit(mut g, "    if (${nl.value} <= 0.0f) return float3(0);")
+    let shell = OpticalTriple { value: "s.p + s.n*secondaryOffset(s.p,0.000007f)" }
+    opt_emit(mut g, "    if (sun && asfloat(rays[11].w) >= 1.0f) {")
+    opt_emit(mut g, "        flux *= solarTransmission(${shell.value}, lightAxis, limit);")
+    opt_emit(mut g, "    } else if (intersectScene(${shell.value}, lightAxis, limit).w > 0) return float3(0);")
+    let h = opt_let_vec(mut g, opt_vunit(opt_vadd(v, l)))
+    let nh = opt_let_num(mut g, opt_nsat(opt_vdot(n, h)))
+    let rough = OpticalNumber { value: "s.rough" }
+    let alpha = opt_let_num(mut g, opt_nmax(opt_nsquare(rough), 0.012))
+    let a2 = opt_let_num(mut g, opt_nsquare(alpha))
+    let denom = opt_let_num(mut g, opt_nbias(opt_nmul(opt_nsquare(nh), opt_nbias(a2, -1.0)), 1.0))
+    let distribution = opt_let_num(mut g, opt_ndiv(opt_nscale(a2, 0.318309886), opt_nmax(opt_nsquare(denom), 0.000000001)))
+    let v_mask = opt_nmul(nl, opt_nsqrt(opt_nadd(opt_nmul(opt_nsquare(nv), opt_none_minus(a2)), a2)))
+    let l_mask = opt_nmul(nv, opt_nsqrt(opt_nadd(opt_nmul(opt_nsquare(nl), opt_none_minus(a2)), a2)))
+    let vis = opt_let_num(mut g, opt_ndiv(opt_number(0.5), opt_nmax(opt_nadd(v_mask, l_mask), 0.00001)))
+    let f0 = film_dielectric(mut g, OpticalNumber { value: "s.ior" })
+    opt_emit(mut g, "    float3 f0 = s.kind == ${opt_material_id(.Conductor)} ? s.base : ${opt_grey(f0).value};")
+    let fresnel = opt_let_vec(mut g, film_fresnel(OpticalTriple { value: "f0" }, opt_vdot(v, h)))
+    let spec = opt_let_vec(mut g, opt_vmul(fresnel, opt_nmul(distribution, vis)))
+    let diffuse = opt_vscale(OpticalTriple { value: "s.base" }, 0.318309886)
+    let rest = opt_vsub(opt_rgb(1.0, 1.0, 1.0), fresnel)
+    let reflected = opt_vprod(diffuse, rest)
+    opt_emit(mut g, "    bool matte = s.kind == ${opt_material_id(.Diffuse)} || s.kind == ${opt_material_id(.ThinSheet)};")
+    opt_emit(mut g, "    float3 reflected = matte ? ${reflected.value} : float3(0);")
+    opt_emit(mut g, "    float3 lambert = lightingModel()==LAGOON ? float3(0.287f,0.302f,0.313f) : float3(0.231f,0.250f,0.252f);")
+    opt_emit(mut g, "    reflected += s.foamLight * lambert;")
+    let sharp = opt_vmul(spec, OpticalNumber { value: "(1.0f - s.foam)" })
+    let total = opt_vprod(opt_vmul(opt_vadd(sharp, OpticalTriple { value: "reflected" }), nl), OpticalTriple { value: "flux" })
+    opt_emit(mut g, "    return ${total.value};")
+    opt_emit(mut g, "}")
+}
+
+priv fn film_disc(radius: OpticalNumber, azimuth: OpticalNumber,
+    right: OpticalTriple, up: OpticalTriple) -> OpticalTriple {
+    opt_vmul(opt_vadd(opt_vmul(right, opt_ncos(azimuth)), opt_vmul(up, opt_nsin(azimuth))), radius)
+}
+
+// One cosine-weighted ray estimates Lambertian response to a visible
+// mesh emitter. Its PDF cancels cos(theta) / pi. A blocker keeps its
+// local sky occlusion, while an emitter replaces the sky in this direction.
+priv fn film_hemisphere(mut g: OpticalCode, n: OpticalTriple, p: OpticalTriple,
+    sky: OpticalTriple) -> OpticalTriple {
+    let radius = opt_let_num(mut g, opt_nsqrt(film_sample(.SkyU)))
+    let angle = opt_let_num(mut g, opt_nscale(film_sample(.SkyV), 6.283185307))
+    let tangent = film_tangent(mut g, n)
+    let side = OpticalTriple { value: "cross(${n.value}, ${tangent.value})" }
+    let disc = film_disc(radius, angle, tangent, side)
+    let direction = opt_let_vec(mut g, opt_vadd(disc, opt_vmul(n, opt_nsqrt(opt_nmax(opt_none_minus(opt_nsquare(radius)), 0.0)))))
+    let start = opt_vadd(p, opt_vmul(n, OpticalNumber { value: "secondaryOffset(s.p,0.000009f)" }))
+    opt_emit(mut g, "    float4 neighbour = intersectScene(${start.value}, ${direction.value}, 500.0f);")
+    let fraction = opt_nsat(opt_nscale(OpticalNumber { value: "neighbour.x" }, 15.625))
+    let visibility = opt_let_num(mut g, opt_nbias(opt_nscale(opt_nsqrt(fraction), 0.935), 0.065))
+    let source = opt_let_vec(mut g, opt_vmul(sky, visibility))
+    opt_emit(mut g, "    if (neighbour.w != 0.0f) {")
+    opt_emit(mut g, "        uint nearRow = ${FILM_HEADER}u + (uint(neighbour.w) - 1u) * ${FILM_FACE_ROWS}u;")
+    opt_emit(mut g, "        if (rays[nearRow].x == ${opt_material_id(.Light)}) {")
+    let distance = OpticalNumber { value: "neighbour.x" }
+    let point = opt_vadd(start, opt_vmul(direction, distance))
+    opt_emit(mut g, "            SurfaceSample emitter = resolveSurface(neighbour, ${point.value}, ${direction.value});")
+    opt_emit(mut g, "            ${source.value} = emitter.base * exp(-neighbour.x * ${opt_fourth(10).value});")
+    opt_emit(mut g, "        }")
+    opt_emit(mut g, "    }")
+    source
+}
+
+priv fn film_direct_op(mut g: OpticalCode) {
+    opt_emit(mut g, "float3 directLighting(SurfaceSample s, float3 viewAxis, float2 uv, uint sequence, uint scramble) {")
+    opt_emit(mut g, "    if (s.kind == ${opt_material_id(.Light)}) return s.base;")
+    let p = OpticalTriple { value: "s.p" }
+    let n = OpticalTriple { value: "s.n" }
+    let le = opt_header(7)
+    let radius = opt_fourth(6)
+    let centre = opt_let_vec(mut g, opt_vsub(opt_header(6), p))
+    let l2 = opt_let_num(mut g, opt_nmax(opt_nadd(opt_vdot(centre, centre), opt_nsquare(radius)), 0.00000001))
+    // Sample a sphere on its two angular coordinates. No basis can become
+    // singular at the poles. Radiance is regularized inside the source.
+    let y = opt_let_num(mut g, opt_nbias(opt_nscale(OpticalNumber { value: "uv.x" }, 2.0), -1.0))
+    let az = opt_let_num(mut g, opt_nscale(OpticalNumber { value: "uv.y" }, 6.283185307))
+    let span = opt_let_num(mut g, opt_nsqrt(opt_nmax(opt_none_minus(opt_nsquare(y)), 0.0)))
+    let sample_point = opt_triple(opt_nmul(span, opt_ncos(az)), y, opt_nmul(span, opt_nsin(az)))
+    let offset = opt_let_vec(mut g, opt_vadd(centre, opt_vmul(sample_point, radius)))
+    let distance = opt_let_num(mut g, opt_nsqrt(opt_nmax(opt_vdot(offset, offset), 0.0000000001)))
+    let lamp = opt_let_vec(mut g, opt_vmul(offset, opt_ndiv(opt_number(1.0), distance)))
+    let incident = opt_let_vec(mut g, opt_vmul(le, opt_ndiv(opt_number(1.0), l2)))
+    let limit = opt_nmax(opt_nbias(distance, -0.000015), 0.000005)
+    let sun = OpticalTriple { value: "sunSample(${opt_header(10).value}, sequence, scramble)" }
+    let key = opt_header(11)
+    opt_emit(mut g, "    float3 key = evaluateSource(s, viewAxis, ${sun.value}, ${key.value} * s.sunGain, sightRange(), true);")
+    opt_emit(mut g, "    key += practicalLights(s,viewAxis,uv);")
+    opt_emit(mut g, "    uint mode = lightingModel();")
+    opt_emit(mut g, "    bool panel = mode==STUDIO || mode==ATELIER || mode==DROPLET;")
+    opt_emit(mut g, "    if (panel) key += softbox(s,viewAxis,uv);")
+    // Liquids and conductors trace the flame itself for reflection.
+    // The local emitter can excite diffuse scatter without doubling the
+    // specular highlight.
+    opt_emit(mut g, "    if (s.kind == ${opt_material_id(.Liquid)}) {")
+    opt_emit(mut g, "        float3 ambient = ${opt_header(8).value} * float3(0.32f,0.37f,0.38f);")
+    opt_emit(mut g, "        if (mode==LAGOON) ambient = lerp(${opt_header(8).value},${opt_header(9).value},0.68f) * float3(0.75f,0.81f,0.82f);")
+    opt_emit(mut g, "        return key + s.foamLight * ambient;")
+    opt_emit(mut g, "    }")
+    let base = OpticalTriple { value: "s.base" }
+    let ambient = opt_vlerp(opt_header(9), opt_header(8), opt_nbias(opt_nscale(opt_vy(n), 0.5), 0.5))
+    let sky = opt_vmul(ambient, opt_nbias(opt_nscale(opt_vy(n), 0.26), 0.34))
+    let irradiance = film_hemisphere(mut g, n, p, sky)
+    let diffuse = opt_let_vec(mut g, opt_vprod(base, irradiance))
+    let rough = OpticalNumber { value: "s.rough" }
+    // The worn fraction is the same energy removed from the reflected
+    // path at both the camera and subsequent metallic contacts.
+    opt_emit(mut g, "    if (s.kind == ${opt_material_id(.Conductor)}) {")
+    let shell = opt_vadd(p, opt_vscale(n, 0.000007))
+    let cosine = opt_let_num(mut g, opt_nsat(opt_vdot(n, lamp)))
+    let worn = opt_let_num(mut g, opt_nscale(opt_nsquare(rough), 0.75))
+    let scatter = opt_vmul(opt_vprod(base, incident), opt_nscale(cosine, 0.318309886))
+    opt_emit(mut g, "        float3 patina = ${diffuse.value};")
+    opt_emit(mut g, "        if (!panel && ${cosine.value} > 0.0f && intersectScene(${shell.value}, ${lamp.value}, ${limit.value}).w == 0.0f) patina += ${scatter.value};")
+    opt_emit(mut g, "        return key + patina * ${worn.value};")
+    opt_emit(mut g, "    }")
+    opt_emit(mut g, "    float3 nearLight = panel ? float3(0) : evaluateSource(s, viewAxis, ${lamp.value}, ${incident.value}, ${limit.value}, false);")
+    opt_emit(mut g, "    float3 direct = key + nearLight;")
+    opt_emit(mut g, "    if (mode==INTERIOR) {")
+    opt_emit(mut g, "        float ceiling = saturate(0.5f+0.5f*s.n.y);")
+    opt_emit(mut g, "        float3 bounce = lerp(float3(0.013f,0.008f,0.006f),float3(0.026f,0.032f,0.042f),ceiling);")
+    opt_emit(mut g, "        direct += bounce*s.base*saturate(0.22f+neighbour.x*1.6f);")
+    opt_emit(mut g, "    }")
+    let back = opt_let_num(mut g, opt_nsat(opt_nscale(opt_vdot(n, lamp), -1.0)))
+    let veil = opt_vmul(opt_vprod(base, incident), opt_nscale(back, 0.24))
+    opt_emit(mut g, "    if (s.kind == ${opt_material_id(.ThinSheet)}) direct += ${veil.value};")
+    // The film over mineral pores redirects a fraction of the sky
+    // estimate. Direct lighting has already evaluated its GGX lobe.
+    opt_emit(mut g, "    return direct + (1.0f - s.waterReflection) * ${diffuse.value};")
+    opt_emit(mut g, "}")
+}
+
+priv fn film_tangent(mut g: OpticalCode, n: OpticalTriple) -> OpticalTriple {
+    let basis = OpticalTriple { value: "(abs(s.n.y) < 0.93f ? float3(0,1,0) : float3(0,0,1))" }
+    opt_let_vec(mut g, opt_vunit(OpticalTriple { value: "cross(${n.value}, ${basis.value})" }))
+}
+
+priv fn film_reflection_op(mut g: OpticalCode) {
+    opt_emit(mut g, "float3 sampleGloss(float3 n, float3 dir, float rough, uint sampleIndex, uint pixelSeed) {")
+    opt_emit(mut g, "    float2 uv = glossSample(sampleIndex, pixelSeed);")
+    opt_emit(mut g, "    float scatter = rough * rough * sqrt(uv.x);")
+    opt_emit(mut g, "    float angle = 6.283185307f * uv.y;")
+    opt_emit(mut g, "    float3 basis = abs(n.y) < 0.93f ? float3(0, 1, 0) : float3(0, 0, 1);")
+    opt_emit(mut g, "    float3 tangent = normalize(cross(n, basis));")
+    opt_emit(mut g, "    float3 bitangent = cross(n, tangent);")
+    opt_emit(mut g, "    float3 gloss = (tangent * cos(angle) + bitangent * sin(angle)) * scatter;")
+    opt_emit(mut g, "    float3 perturbed = normalize(n + gloss);")
+    opt_emit(mut g, "    float3 r = reflect(dir, perturbed);")
+    opt_emit(mut g, "    return dot(r, n) > 0.0f ? r : reflect(dir, n);")
+    opt_emit(mut g, "}")
+}

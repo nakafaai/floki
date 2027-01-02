@@ -1,0 +1,125 @@
+namespace floki_gpu.apple_probe
+
+@derive(Copy)
+priv struct PaintPrograms {
+    paint: floki_mtl.Object
+    outline: floki_mtl.Object
+    finish: floki_mtl.Object
+}
+
+priv fn paint_programs(device: floki_mtl.Object, msl: str) -> PaintPrograms
+    needs { Runtime, Metal, RayMetal } fails { floki_pass.MetalError } {
+    let library = floki_mtl.metal_library(device, msl, false)?
+    defer floki_mtl.Runtime.release(library)
+    let paint = floki_mtl.metal_pipeline(device, library, floki_gpu.frame_v1.entry(.Paint))?
+    errdefer floki_mtl.Runtime.release(paint)
+    let outline = floki_mtl.metal_pipeline(device, library, floki_gpu.frame_v1.entry(.Outline))?
+    errdefer floki_mtl.Runtime.release(outline)
+    let finish = floki_mtl.metal_pipeline(device, library, floki_gpu.frame_v1.entry(.Finish))?
+    PaintPrograms { paint, outline, finish }
+}
+
+priv fn release_programs(programs: PaintPrograms) needs { Runtime } {
+    floki_mtl.Runtime.release(programs.finish)
+    floki_mtl.Runtime.release(programs.outline)
+    floki_mtl.Runtime.release(programs.paint)
+}
+
+priv fn paint_pass(session: RenderSession, command: floki_mtl.Object, pass: floki_gpu.frame_v1.Pass)
+    needs { Runtime, Metal, RayMetal } fails { floki_pass.MetalError } {
+    let .Some(enc) = floki_mtl.RayMetal.compute_encoder(command) else { fail .Missing { at: .Encoder } }
+    floki_mtl.selectors(enc, [c"endEncoding"])?
+    defer floki_mtl.Metal.end(enc)
+    floki_mtl.selectors(enc, [
+        c"setComputePipelineState:", c"setBuffer:offset:atIndex:", c"dispatchThreadgroups:threadsPerThreadgroup:",
+        c"waitForFence:", c"updateFence:",
+    ])?
+    if pass != .Paint { Transfer.await_fence(enc, session.fence) }
+    let pipeline = match pass {
+        .Paint => session.programs.paint,
+        .Outline => session.programs.outline,
+        .Finish => session.programs.finish,
+    }
+    floki_mtl.RayMetal.bind_pipeline(enc, pipeline)
+    let ports = floki_gpu.frame_v1.ports(pass)
+    for slot in 0..ports.len() {
+        let input = session.input.buffer.object
+        let (buffer, offset) = match ports[slot] {
+            .Unused => continue,
+            .Globals => (input, 0u64),
+            .Items => (input, floki_gpu.frame_v1.ITEM_OFFSET),
+            .Nodes => (input, session.input.layout.nodes),
+            .GroundIn | .GroundOut => (session.targets.ground, 0u64),
+            .WashIn | .WashOut => (session.targets.wash, 0u64),
+            .Rgba => (session.targets.rgba, 0u64),
+        }
+        floki_mtl.RayMetal.bind_buffer(enc, buffer, offset, slot)
+    }
+    dispatch_image(enc, session.extent.width.to_u64(), session.extent.height.to_u64())
+    if pass != .Finish { Transfer.update(enc, session.fence) }
+}
+
+priv fn paint_command(session: RenderSession) -> floki_mtl.Object needs { Runtime, Metal, RayMetal } fails { floki_pass.MetalError } {
+    let command = floki_mtl.owned_command(session.queue)?
+    errdefer floki_mtl.Runtime.release(command)
+    floki_mtl.selectors(command, [c"computeCommandEncoder"])?
+    for pass in floki_gpu.frame_v1.PASSES {
+        paint_pass(session, command, pass)?
+    }
+    floki_mtl.Metal.commit(command)
+    command
+}
+
+priv fn render_blit(command: floki_mtl.Object, pixels: floki_mtl.Object, staging: floki_mtl.Object, bytes: u64)
+    needs { Runtime, Metal } fails { floki_pass.MetalError } {
+    floki_mtl.selectors(command, [c"blitCommandEncoder"])?
+    let .Some(enc) = floki_mtl.Metal.encoder(command) else { fail .Missing { at: .Encoder } }
+    floki_mtl.selectors(enc, [c"endEncoding"])?
+    defer floki_mtl.Metal.end(enc)
+    floki_mtl.selectors(enc, [c"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"])?
+    Transfer.copy(enc, pixels, 0, staging, 0, bytes)
+}
+
+/// Copy a packed film input into admitted, shared Metal storage.
+pub fn upload_film_buffer(memory: floki_mtl.MetalMemory, mut cost: floki_mtl.Reservation, bytes: [u8])
+    -> floki_mtl.Object needs { Runtime, Metal, RayMetal, std.Unsafe } fails { floki_pass.MetalError } {
+    if std.os.target() is .MacOs {
+        let buffer = floki_mtl.metal_buffer(memory, mut cost, bytes.len(), floki_mtl.SHARED, .Geometry)?
+        errdefer floki_mtl.Runtime.release(buffer.object)
+        let ptr = shared_address(buffer.object, bytes.len())?
+        for i in 0..bytes.len() { ptr.write_at(i, bytes[i]) }
+        buffer.object
+    } else { fail .UnsupportedHost }
+}
+
+/// Copy the private RGBA output for digest evidence. Only the original
+/// private buffer and its producer command are handed to VideoToolbox.
+pub fn stage_film_pixels(command: floki_mtl.Object, image: floki_mtl.Object, copy: floki_mtl.Object, bytes: u64)
+    needs { Runtime, Metal } fails { floki_pass.MetalError } {
+    if std.os.target() is .MacOs {
+        floki_mtl.check_buffer(image, bytes, 2)?
+        floki_mtl.check_buffer(copy, bytes, floki_mtl.SHARED)?
+        render_blit(command, image, copy, bytes)?
+    } else { fail .UnsupportedHost }
+}
+
+pub fn film_pixel_digest(copy: floki_mtl.Object, bytes: u64) -> str
+    needs { Runtime, Metal, std.Unsafe } fails { floki_pass.MetalError } {
+    if std.os.target() is .MacOs {
+        let ptr = shared_address(copy, bytes)?
+        let hash = std.crypto.Sha256.new()
+        let chunk = Vec.filled<u8>(65536, 0)
+        let start = 0u64
+        while start < bytes {
+            let count = std.num.min(bytes - start, chunk.len())
+            for i in 0..count {
+                let v = ptr.read_at(start + i)
+                if i % 4 == 3 && v != 255 { fail .Invalid { at: .Sample } }
+                chunk[i] = v
+            }
+            hash.update(chunk.view_of()[0..count])
+            start += count
+        }
+        std.enc.hex_32(hash.finish())
+    } else { fail .UnsupportedHost }
+}

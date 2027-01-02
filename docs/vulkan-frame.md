@@ -1,6 +1,6 @@
 # Vulkan v1 frame rendering
 
-The [Blood scene builder](../pkg/gpu/vk_frame_scene.blood) prepares the input to the Pure Blood Windows Vulkan 1.4 renderer (`VkFrameRenderer`, replacing the retired C `floki_d3d12.c` bridge and standalone DLL; see [pkg/gpu/vulkan/README.md](../pkg/gpu/vulkan/README.md)). It owns a copy of every record. Preparation is deterministic and requires no loader, driver or graphics device.
+The [Blood scene builder](../pkg/gpu/vk/render/scene.blood) prepares the input to the Pure Blood Windows Vulkan 1.4 renderer (`VkFrameRenderer`, replacing the retired C `floki_d3d12.c` bridge and standalone DLL; see [pkg/gpu/vulkan/README.md](../pkg/gpu/vulkan/README.md)). It owns a copy of every record. Preparation is deterministic and requires no loader, driver or graphics device.
 
 ## Prepare a frame
 
@@ -24,9 +24,9 @@ let box = floki_core.InstanceRecord {
 let frame = floki_gpu.vk_probe.VkFrame.prepare(packet, [box], .None, [], [])?
 ```
 
-The [camera](../pkg/gpu/vk_frame_camera.blood) uses a row-major world-to-clip matrix, column vectors, Y up, forward along negative Z and depth in [0, 1]. Inversion uses partial pivoting in double precision. An implicit perspective eye comes from the third column of that inverse. The homogeneous near plane must stay finite throughout the viewport. An empty light list uses the camera's practical lamp.
+The [camera](../pkg/gpu/vk/render/camera.blood) uses a row-major world-to-clip matrix, column vectors, Y up, forward along negative Z and depth in [0, 1]. Inversion uses partial pivoting in double precision. An implicit perspective eye comes from the third column of that inverse. The homogeneous near plane must stay finite throughout the viewport. An empty light list uses the camera's practical lamp.
 
-Dimensions range from 1 to 8192. The nanosecond clock is nonnegative. A frame accepts up to 32,768 instances, including an empty world. The [four unit meshes](../pkg/gpu/vk_frame_mesh.blood) use non-indexed triangles with three tightly packed floats per vertex.
+Dimensions range from 1 to 8192. The nanosecond clock is nonnegative. A frame accepts up to 32,768 instances, including an empty world. The [four unit meshes](../pkg/gpu/vk/render/mesh.blood) use non-indexed triangles with three tightly packed floats per vertex.
 
 | Mesh IDs | Geometry | Triangles |
 | --- | --- | ---: |
@@ -51,7 +51,7 @@ Use Windows x64 Slang 2026.24.2 with these SHA-256 identities. Verify the truste
 | `slang-glslang.dll` | `08087ac4cd660dd6ed25fa72a045165d4c710251698c5757c88aab957200c543` |
 | `slang-glsl-module.dll` | `d93435323d532d75bb1212c79c9bdc600cf53d1f8a3d877494ec087e364a7ca3` |
 
-Run `floki shader-audit vk-frame spirv .` in the build directory. The [inspector](../pkg/gpu/vk_frame_artifact.blood) requires the exact source, reflection and executable. It compares all five reflected records with the derived scalar declarations and checks the corresponding SPIR-V offsets and array strides. Reformatting the JSON invalidates its pin.
+Run `floki shader-audit vk-frame spirv .` in the build directory. The [inspector](../pkg/gpu/vk/render/artifact.blood) requires the exact source, reflection and executable. It compares all five reflected records with the derived scalar declarations and checks the corresponding SPIR-V offsets and array strides. Reformatting the JSON invalidates its pin.
 
 | Output of two fresh builds | Bytes | SHA-256 |
 | --- | ---: | --- |
@@ -59,7 +59,7 @@ Run `floki shader-audit vk-frame spirv .` in the build directory. The [inspector
 | `vk-frame.spirv.json` | 149,255 | `2d62f4818b0b033454c33ba1094897b334d04f524c1bec75fec1833c6c70a0e3` |
 | `vk-frame.spirv` | 60,512 | `b0922ba0d250c0fade6a7df481c61582132cfb3eb9cf443cf4e06ba86aa001d1` |
 
-The [generator](../pkg/gpu/vk_frame_shader.blood) requests precise floating point, row-major layout, warnings as errors, SPIR-V 1.6, inline ray queries and downstream validation. During pre-retirement parity sign-off, compiling the historical `floki_npr.slang` kernel with these same options reproduced both the reflection and module bytes. The [standalone builder](../scripts/compile_slang.blood) uses different options and produced a 55,908-byte module. Keep these profiles distinct when preparing a reference.
+The [generator](../pkg/gpu/vk/render/shader.blood) requests precise floating point, row-major layout, warnings as errors, SPIR-V 1.6, inline ray queries and downstream validation. During pre-retirement parity sign-off, compiling the historical `floki_npr.slang` kernel with these same options reproduced both the reflection and module bytes. The [standalone builder](../scripts/compile_slang.blood) uses different options and produced a 55,908-byte module. Keep these profiles distinct when preparing a reference.
 
 ### Dispatch contract
 
@@ -76,21 +76,21 @@ The single `main` entry has 8 by 8 by 1 lanes. Its 80-byte push block contains t
 | 6 | Read-write depth, normal and counts, pigment, instance index plus one | 16 |
 | 7 | Read-write motion stroke keys, then RGBA8 | 4 |
 
-Phase zero [traces](../pkg/gpu/vk_frame_traversal.blood) the primary ray, retains up to sixteen ordered translucent candidates and evaluates [ambient and direct visibility](../pkg/gpu/vk_frame_lighting.blood). The [shading pass](../pkg/gpu/vk_frame_shade.blood) records one layer per pixel. An atomic unsigned maximum selects overlapping strokes. A compute dependency precedes the [second phase](../pkg/gpu/vk_frame_resolve.blood), which reads adjacent layers and resolves the image. An offline build cannot establish rendered pixel agreement.
+Phase zero [traces](../pkg/gpu/vk/render/traversal.blood) the primary ray, retains up to sixteen ordered translucent candidates and evaluates [ambient and direct visibility](../pkg/gpu/vk/render/lighting.blood). The [shading pass](../pkg/gpu/vk/render/shade.blood) records one layer per pixel. An atomic unsigned maximum selects overlapping strokes. A compute dependency precedes the [second phase](../pkg/gpu/vk/render/resolve.blood), which reads adjacent layers and resolves the image. An offline build cannot establish rendered pixel agreement.
 
 ## Execute a batch
 
-[render_frames](../pkg/gpu/vk_frame.blood) accepts explicit `QueryOptions`, a slice of prepared frames, and the three audited byte slices in source, reflection, module order. Hardware defaults to disabled. The caller must supply a Windows x64 process, set `allow_hardware` and give an adapter ordinal. The [device gate](../pkg/gpu/vk_query_device.blood) requires Vulkan 1.4, push descriptors, buffer addresses, acceleration structures, inline ray queries and memory budgets. The [frame limits](../pkg/gpu/vk_frame_layout.blood) also check the device's actual storage, descriptor, push and dispatch limits.
+[render_frames](../pkg/gpu/vk/render/frame.blood) accepts explicit `QueryOptions`, a slice of prepared frames, and the three audited byte slices in source, reflection, module order. Hardware defaults to disabled. The caller must supply a Windows x64 process, set `allow_hardware` and give an adapter ordinal. The [device gate](../pkg/gpu/vk/query/device.blood) requires Vulkan 1.4, push descriptors, buffer addresses, acceleration structures, inline ray queries and memory budgets. The [frame limits](../pkg/gpu/vk/render/layout.blood) also check the device's actual storage, descriptor, push and dispatch limits.
 
-A batch contains 1 to 256 frames of one extent and owns at most 512 MiB of completed RGBA. The [allocator](../pkg/gpu/vk_frame_memory.blood) reserves seven buffers before binding memory, using driver allocation sizes. The heap cap is an absolute per-heap ceiling. The [shared budget check](../pkg/gpu/vk_query_memory.blood) accounts for usage that the driver has yet to report. Each image also records the largest local heap, its usage, owned bytes and a five percent reserve.
+A batch contains 1 to 256 frames of one extent and owns at most 512 MiB of completed RGBA. The [allocator](../pkg/gpu/vk/render/memory.blood) reserves seven buffers before binding memory, using driver allocation sizes. The heap cap is an absolute per-heap ceiling. The [shared budget check](../pkg/gpu/vk/query/memory.blood) accounts for usage that the driver has yet to report. Each image also records the largest local heap, its usage, owned bytes and a five percent reserve.
 
-The [geometry builder](../pkg/gpu/vk_frame_geometry.blood) queries sizes for every mesh and every distinct instance count, including zero. It records the four bottom-level builds once and a fresh top-level build for each frame. Dependencies order scratch reuse and make the acceleration structures visible to the shader. The [command recorder](../pkg/gpu/vk_frame_commands.blood) clears the result and diagnostic ranges, dispatches both phases and copies two ranges into coherent host memory. Each submission has one fence and a finite wait. No following frame reuses the upload or command pool until completion.
+The [geometry builder](../pkg/gpu/vk/render/geometry.blood) queries sizes for every mesh and every distinct instance count, including zero. It records the four bottom-level builds once and a fresh top-level build for each frame. Dependencies order scratch reuse and make the acceleration structures visible to the shader. The [command recorder](../pkg/gpu/vk/render/commands.blood) clears the result and diagnostic ranges, dispatches both phases and copies two ranges into coherent host memory. Each submission has one fence and a finite wait. No following frame reuses the upload or command pool until completion.
 
-The [decoder](../pkg/gpu/vk_frame_io.blood) checks every alpha byte and validates the centre at integer coordinates `(width / 2, height / 2)`. Each image contains top-left RGBA8, four raw layer words, depth, object ID and occlusion counts. A zero fourth word means sky, even when a real object also has ID zero. A failed batch returns no images. On `QueryError.Pending`, immediately exit the dedicated process. A queue whose retirement is uncertain must retain all referenced resources, its device and the loader.
+The [decoder](../pkg/gpu/vk/render/io.blood) checks every alpha byte and validates the centre at integer coordinates `(width / 2, height / 2)`. Each image contains top-left RGBA8, four raw layer words, depth, object ID and occlusion counts. A zero fourth word means sky, even when a real object also has ID zero. A failed batch returns no images. On `QueryError.Pending`, immediately exit the dedicated process. A queue whose retirement is uncertain must retain all referenced resources, its device and the loader.
 
 ## Stream frames on one device
 
-When the frame count is unknown, open a [VkFrameRenderer](../pkg/gpu/vk_frame_renderer.blood) with the same options and audited shader files plus a fixed `floki_core.Extent`. The linear renderer owns the device, command pool, fence, memory and loader. Give it one owner and consume it with `close` on every path. The Windows x64 process and hardware admission rules are the same as for a batch.
+When the frame count is unknown, open a [VkFrameRenderer](../pkg/gpu/vk/render/renderer.blood) with the same options and audited shader files plus a fixed `floki_core.Extent`. The linear renderer owns the device, command pool, fence, memory and loader. Give it one owner and consume it with `close` on every path. The Windows x64 process and hardware admission rules are the same as for a batch.
 
 | Operation | Contract |
 | --- | --- |
@@ -106,27 +106,27 @@ When the frame count is unknown, open a [VkFrameRenderer](../pkg/gpu/vk_frame_re
 | `readback_rgba` | Reject a short slice before waiting or writing. Copy exactly `4 * width * height` bytes on success and leave the tail intact. Repeated reads reuse the completed image. |
 | `close` | Retire outstanding work without copying an unused image. Release acquired objects in dependency order. |
 
-The initial world holds one instance. On changes to the instance count the [growth path](../pkg/gpu/vk_frame_growth.blood) asks the driver about the actual new count. It replaces only undersized top-level storage, scratch and scene upload buffers. The reservation must cover both the old and new allocations at peak. Failed growth releases the replacements and leaves the original resources owned. A denial during growth leaves no readable frame. A driver or readback fault blocks further submissions.
+The initial world holds one instance. On changes to the instance count the [growth path](../pkg/gpu/vk/render/growth.blood) asks the driver about the actual new count. It replaces only undersized top-level storage, scratch and scene upload buffers. The reservation must cover both the old and new allocations at peak. Failed growth releases the replacements and leaves the original resources owned. A denial during growth leaves no readable frame. A driver or readback fault blocks further submissions.
 
-The [upload layout](../pkg/gpu/vk_frame_layout.blood) packs the five storage regions first at offsets divisible by 256. The 64-byte hardware instances follow the last lamp at a 16-byte-aligned address. With one lamp, growing from one object to two increases the upload request from 1,136 to 1,200 bytes. Use the actual memory requirement and heap for the admission check. The [growth test](../pkg/gpu/vk_frame_growth_tests.blood) exercises a 2,048-byte allocation on the non-primary heap and verifies both sides of that boundary. These sizes describe the test driver. The hardware result must be measured separately.
+The [upload layout](../pkg/gpu/vk/render/layout.blood) packs the five storage regions first at offsets divisible by 256. The 64-byte hardware instances follow the last lamp at a 16-byte-aligned address. With one lamp, growing from one object to two increases the upload request from 1,136 to 1,200 bytes. Use the actual memory requirement and heap for the admission check. The [growth test](../pkg/gpu/vk/render/growth_tests.blood) exercises a 2,048-byte allocation on the non-primary heap and verifies both sides of that boundary. These sizes describe the test driver. The hardware result must be measured separately.
 
-An unresolved wait returns `Execution` with `QueryError.Pending`. The [stream](../pkg/gpu/vk_frame_stream.blood) remembers that outcome. Closing it returns the pending error without a second wait or unsafe teardown. End the isolated process. This API has no public integer handle and does not replace the retained library's exports.
+An unresolved wait returns `Execution` with `QueryError.Pending`. The [stream](../pkg/gpu/vk/render/stream.blood) remembers that outcome. Closing it returns the pending error without a second wait or unsafe teardown. End the isolated process. This API has no public integer handle and does not replace the retained library's exports.
 
 ## Check the inputs and host on the CPU
 
 ```text
 blood pkg fetch
-blood --frozen test pkg/gpu/vk_frame_scene_tests.blood pkg/gpu/vk_frame_mesh_tests.blood --engine native
-blood --frozen test pkg/gpu/vk_frame_layout_tests.blood pkg/gpu/vk_frame_io_tests.blood pkg/gpu/vk_frame_native_tests.blood --engine native
-blood --frozen test pkg/gpu/vk_frame_stream_tests.blood pkg/gpu/vk_frame_retirement_tests.blood pkg/gpu/vk_frame_identity_tests.blood pkg/gpu/vk_frame_growth_tests.blood --engine native
-blood --frozen test pkg/gpu/vk_frame_calibration_tests.blood pkg/cli/vk/frame_command_tests.blood pkg/cli/vk/frame_archive_tests.blood --engine native
+blood --frozen test pkg/gpu/vk/render/scene_tests.blood pkg/gpu/vk/render/mesh_tests.blood --engine native
+blood --frozen test pkg/gpu/vk/render/layout_tests.blood pkg/gpu/vk/render/io_tests.blood pkg/gpu/vk/render/native_tests.blood --engine native
+blood --frozen test pkg/gpu/vk/render/stream_tests.blood pkg/gpu/vk/render/retirement_tests.blood pkg/gpu/vk/render/identity_tests.blood pkg/gpu/vk/render/growth_tests.blood --engine native
+blood --frozen test pkg/gpu/vk/calibration/calibration_tests.blood pkg/cli/vk/frame_command_tests.blood pkg/cli/vk/frame_archive_tests.blood --engine native
 ```
 
-On Windows the [native callback tests](../pkg/gpu/vk_frame_native_tests.blood) substitute a local dispatch table and sentinel readback for the driver. They exercise three sequential frames, mapped ranges, descriptor and push layouts, dependencies, copy regions, loss, timeout, partial failure and destruction order. They never load Vulkan and supply no picture evidence.
+On Windows the [native callback tests](../pkg/gpu/vk/render/native_tests.blood) substitute a local dispatch table and sentinel readback for the driver. They exercise three sequential frames, mapped ranges, descriptor and push layouts, dependencies, copy regions, loss, timeout, partial failure and destruction order. They never load Vulkan and supply no picture evidence.
 
 ## Reproduce the calibration inputs
 
-The [calibration builder](../pkg/gpu/vk_frame_calibration.blood) prepares the following batches. Each has one extent. The first eleven profiles use 257 by 173 pixels.
+The [calibration builder](../pkg/gpu/vk/calibration/cases.blood) prepares the following batches. Each has one extent. The first eleven profiles use 257 by 173 pixels.
 
 | Profile | Frames | Variation |
 | --- | ---: | --- |
@@ -163,7 +163,7 @@ floki vk-frame render barriers barriers.vfi shaders candidate --enable-hardware 
 
 The [command](../pkg/cli/vk/frame_command.blood) checks the selected profile byte for byte and validates all compiler artifacts before opening Vulkan. It writes one `INDEX.rgba`, `INDEX.center` and `INDEX.png` per frame. The 16-byte centre record contains depth bits, object ID, blocked samples and ambient hits, in that order. The JSON report preserves the original packet words, shader identities, device, memory measurements, original layer words and SHA-256 digests.
 
-The [device record](../pkg/gpu/vk_frame_identity.blood) uses [VkPhysicalDeviceIDProperties](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceIDProperties.html). Compare the device and driver UUIDs as hexadecimal bytes in Vulkan order. The Windows LUID and node mask are present only when the driver marks them valid. The pipeline cache UUID does not identify a physical device. Keep these machine identifiers with the private capture.
+The [device record](../pkg/gpu/vk/render/identity.blood) uses [VkPhysicalDeviceIDProperties](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceIDProperties.html). Compare the device and driver UUIDs as hexadecimal bytes in Vulkan order. The Windows LUID and node mask are present only when the driver marks them valid. The pipeline cache UUID does not identify a physical device. Keep these machine identifiers with the private capture.
 
 Run the [streaming command](../pkg/cli/vk/frame_stream.blood) separately to measure the same inputs on a renderer that starts with capacity for one object. Keep its output directory distinct.
 

@@ -1,0 +1,232 @@
+namespace floki_gpu
+
+priv fn visbuf_metal_stages_body() -> str {
+    """
+struct HiZParams {
+    uint src_width;
+    uint src_height;
+    uint dst_width;
+    uint dst_height;
+};
+
+struct VisBufBinParams {
+    uint width;
+    uint height;
+    uint tiles_x;
+    uint tiles_y;
+    uint max_tiles_per_bin;
+    uint material_count;
+    uint pad0;
+    uint pad1;
+};
+
+struct VisBufSurfaceSample {
+    float4 world_pos_revz;
+    float4 normal_rough;
+    float4 albedo_metal;
+    float4 gi_shadow;
+};
+
+constant float PI_F = 3.14159265f;
+
+constant float k_bayer4x4[16] = {
+    0.0f / 16.0f,  8.0f / 16.0f,  2.0f / 16.0f, 10.0f / 16.0f,
+    12.0f / 16.0f, 4.0f / 16.0f, 14.0f / 16.0f,  6.0f / 16.0f,
+    3.0f / 16.0f, 11.0f / 16.0f,  1.0f / 16.0f,  9.0f / 16.0f,
+    15.0f / 16.0f, 7.0f / 16.0f, 13.0f / 16.0f,  5.0f / 16.0f
+};
+
+constant int2 k_ao_dirs[4] = {
+    int2(1, 0), int2(0, 1), int2(1, 1), int2(-1, 1)
+};
+
+inline float3 aces_tonemap(float3 x) {
+    float3 v = max(x, float3(0.0f, 0.0f, 0.0f));
+    return clamp((v * (2.51f * v + 0.03f)) / (v * (2.43f * v + 0.59f) + 0.14f), 0.0f, 1.0f);
+}
+
+inline float ggx_d(float ndoth, float alpha) {
+    float n = clamp(ndoth, 0.0f, 1.0f);
+    float n2 = n * n;
+    float a2 = alpha * alpha;
+    float denom_inner = (1.0f - n2) + n2 * a2;
+    return a2 / (PI_F * denom_inner * denom_inner);
+}
+
+inline float ggx_g1(float ndotx, float k) {
+    return ndotx / max(ndotx * (1.0f - k) + k, 1e-6f);
+}
+
+inline float3 fresnel_schlick(float cos_theta, float3 f0) {
+    float m = clamp(1.0f - cos_theta, 0.0f, 1.0f);
+    float m2 = m * m;
+    return f0 + (1.0f - f0) * (m2 * m2 * m);
+}
+
+inline float bayer4x4(uint x, uint y) {
+    return k_bayer4x4[((y & 3u) << 2u) | (x & 3u)];
+}
+
+inline float signed_cbrt(float x) {
+    float ax = abs(x);
+    float r = (ax > 0.0f) ? pow(ax, 1.0f / 3.0f) : 0.0f;
+    return (x < 0.0f) ? -r : r;
+}
+
+inline float3 linear_rgb_to_oklch(float3 c) {
+    float3 p = max(c, float3(0.0f, 0.0f, 0.0f));
+    float l = signed_cbrt(0.41222147f * p.x + 0.53633254f * p.y + 0.05144599f * p.z);
+    float m = signed_cbrt(0.21190350f * p.x + 0.68069955f * p.y + 0.10739696f * p.z);
+    float s = signed_cbrt(0.08830246f * p.x + 0.28171884f * p.y + 0.62997870f * p.z);
+    float big_l = 0.21045426f * l + 0.79361779f * m - 0.00407205f * s;
+    float a = 1.97799850f * l - 2.42859221f * m + 0.45059371f * s;
+    float b_lab = 0.02590404f * l + 0.78277177f * m - 0.80867577f * s;
+    float chroma = sqrt(a * a + b_lab * b_lab);
+    float hue = (abs(a) < 1e-7f && abs(b_lab) < 1e-7f) ? 0.0f : atan2(b_lab, a);
+    return float3(big_l, chroma, hue);
+}
+
+inline float3 oklch_to_linear_rgb(float3 lch) {
+    float a = lch.y * cos(lch.z);
+    float b_lab = lch.y * sin(lch.z);
+    float l_ = lch.x + 0.39633778f * a + 0.21580376f * b_lab;
+    float m_ = lch.x - 0.10556135f * a - 0.06385417f * b_lab;
+    float s_ = lch.x - 0.08948418f * a - 1.29148555f * b_lab;
+    float l = l_ * l_ * l_;
+    float m = m_ * m_ * m_;
+    float s = s_ * s_ * s_;
+    float r = 4.07674166f * l - 3.30771159f * m + 0.23096993f * s;
+    float g = -1.26843800f * l + 2.60975740f * m - 0.34131940f * s;
+    float b = -0.00419609f * l - 0.70341861f * m + 1.70761470f * s;
+    return max(float3(r, g, b), float3(0.0f, 0.0f, 0.0f));
+}
+
+inline bool tile_pixel_active(VisBufTileEntry tile, uint gidx) {
+    if (gidx < 32u) {
+        return ((tile.pixel_mask_lo >> gidx) & 1u) != 0u;
+    }
+    return ((tile.pixel_mask_hi >> (gidx - 32u)) & 1u) != 0u;
+}
+
+inline uint resolve_flat_tile_index(uint2 gid, VisBufResolveUniforms u_params) {
+    uint stride_x = (u_params.dispatch_stride_x > 0u) ? min(u_params.dispatch_stride_x, 65535u) : 65535u;
+    return gid.y * stride_x + gid.x;
+}
+
+kernel void visbuf_hiz_downsample(
+    device const float2 *src_hiz [[buffer(0)]],
+    device float2 *dst_hiz [[buffer(1)]],
+    constant HiZParams &p [[buffer(2)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    if (p.src_width == 0u || p.src_height == 0u || tid.x >= p.dst_width || tid.y >= p.dst_height) return;
+    uint sx0 = tid.x * 2u;
+    uint sy0 = tid.y * 2u;
+    uint max_dx = 2u + (((p.src_width & 1u) != 0u && tid.x + 1u == p.dst_width) ? 1u : 0u);
+    uint max_dy = 2u + (((p.src_height & 1u) != 0u && tid.y + 1u == p.dst_height) ? 1u : 0u);
+    float min_z = 1.0f;
+    float max_z = 0.0f;
+    for (uint dy = 0u; dy < max_dy; ++dy) {
+        uint py = min(sy0 + dy, p.src_height - 1u);
+        for (uint dx = 0u; dx < max_dx; ++dx) {
+            uint px = min(sx0 + dx, p.src_width - 1u);
+            float2 z = src_hiz[py * p.src_width + px];
+            min_z = min(min_z, z.x);
+            max_z = max(max_z, z.y);
+        }
+    }
+    dst_hiz[tid.y * p.dst_width + tid.x] = float2(min_z, max_z);
+}
+
+kernel void visbuf_clear_bin_counts(
+    device uint *rw_bin_counts [[buffer(0)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid < 10u) {
+        rw_bin_counts[tid] = 0u;
+    }
+}
+
+kernel void visbuf_tile_analyze(
+    device const VisPixel *vis_buffer [[buffer(0)]],
+    device const uint *material_bin_table [[buffer(1)]],
+    device atomic_uint *rw_bin_counts [[buffer(2)]],
+    device VisBufTileEntry *rw_bin_tiles [[buffer(3)]],
+    constant VisBufBinParams &p [[buffer(4)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint2 gtid [[thread_position_in_threadgroup]],
+    uint gidx [[thread_index_in_threadgroup]]
+) {
+    if (gid.x >= p.tiles_x || gid.y >= p.tiles_y || gid.x > 65535u || gid.y > 65535u) return;
+
+    threadgroup atomic_uint tg_lo[5];
+    threadgroup atomic_uint tg_hi[5];
+    if (gidx < 5u) {
+        atomic_store_explicit(&tg_lo[gidx], 0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_hi[gidx], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint px = gid.x * 8u + gtid.x;
+    uint py = gid.y * 8u + gtid.y;
+    if (px < p.width && py < p.height) {
+        VisPixel vp = vis_buffer[py * p.width + px];
+        if (vp.packed_id != 0u) {
+            uint mat_slot = (vp.packed_id >> 20u) & 0xfffu;
+            uint bin_id = (mat_slot < p.material_count) ? min(material_bin_table[mat_slot], 4u) : 0u;
+            if (gidx < 32u) {
+                atomic_fetch_or_explicit(&tg_lo[bin_id], 1u << gidx, memory_order_relaxed);
+            } else {
+                atomic_fetch_or_explicit(&tg_hi[bin_id], 1u << (gidx - 32u), memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (gidx < 5u) {
+        uint lo = atomic_load_explicit(&tg_lo[gidx], memory_order_relaxed);
+        uint hi = atomic_load_explicit(&tg_hi[gidx], memory_order_relaxed);
+        if ((lo | hi) != 0u) {
+            uint slot = atomic_fetch_add_explicit(&rw_bin_counts[gidx], 1u, memory_order_relaxed);
+            if (slot < p.max_tiles_per_bin) {
+                VisBufTileEntry e;
+                e.tile_xy = (gid.x & 0xffffu) | ((gid.y & 0xffffu) << 16u);
+                e.pixel_mask_lo = lo;
+                e.pixel_mask_hi = hi;
+                e.bin_id = gidx;
+                rw_bin_tiles[gidx * p.max_tiles_per_bin + slot] = e;
+            } else {
+                atomic_fetch_add_explicit(&rw_bin_counts[5u + gidx], 1u, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+kernel void visbuf_build_indirect_args(
+    device const uint *rw_bin_counts [[buffer(0)]],
+    device IndirectDispatchArgs *rw_indirect_args [[buffer(1)]],
+    constant VisBufBinParams &p [[buffer(2)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid >= 5u) return;
+    uint raw_count = rw_bin_counts[tid];
+    uint clamped = min(raw_count, p.max_tiles_per_bin);
+    IndirectDispatchArgs args;
+    if (clamped == 0u) {
+        args.x = 0u;
+        args.y = 1u;
+        args.z = 1u;
+    } else if (clamped <= 65535u) {
+        args.x = clamped;
+        args.y = 1u;
+        args.z = 1u;
+    } else {
+        args.x = 65535u;
+        args.y = ((clamped - 1u) / 65535u) + 1u;
+        args.z = 1u;
+    }
+    rw_indirect_args[tid] = args;
+}
+
+"""
+}

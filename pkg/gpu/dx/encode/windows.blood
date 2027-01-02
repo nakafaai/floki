@@ -1,0 +1,192 @@
+namespace floki_gpu
+
+priv fn dx_encode_table(
+    version: u64, create: u64,
+) -> DxEncodeApi needs { std.Unsafe, DxNvCalls } fails { DxEncodeFault } {
+    if version == 0 { fail .Probe { error: .MissingFunction { step: .MaxVersion } } }
+    if create == 0 { fail .Probe { error: .MissingFunction { step: .FunctionList } } }
+    let maximum: u32 = 0
+    dx_nv_status(.MaxVersion, DxNvCalls.version(version, mut maximum), 0) catch { error => fail .Probe { error } }
+    if maximum < DX_NV_MAX_REQUIRED { fail .Probe { error: .OldDriver { maximum } } }
+    let table = DxNvTable {}
+    dx_nv_status(.FunctionList, DxNvCalls.create(create, mut table), 0) catch { error => fail .Probe { error } }
+    dx_encode_bind(maximum, table)?
+}
+
+priv fn dx_encode_release_safe(mut owner: DxEncodeOwner, log: DxEncodeLog) needs { DxComCalls } {
+    if !log.retained { dx_encode_release(mut owner) }
+}
+
+// Called with an owned factory reference. CPU tests supply vtables at this
+// same boundary, before enumeration, device creation or any NVENC session.
+priv fn dx_encode_pair(
+    r: DxEncodeRequest, raw_factory: u64, create: u64, api: DxEncodeApi, host: DxEncodeHost,
+    mut log: DxEncodeLog, pull: (u32, u32, floki_core.Extent, mut Vec<u8>) -> bool,
+) -> DxEncodeReport needs { std.Unsafe, DxComCalls, DxNvCalls, DxEncodeCalls } fails { DxEncodeFault } {
+    let owner = DxEncodeOwner {}
+    defer dx_encode_release_safe(mut owner, log)
+    let target = dx_encode_device(mut owner, raw_factory, create, r)?
+    let work = dx_encode_work(mut owner, target.device, r)?
+    let progress = DxEncodeProgress {}
+    let streams = [dx_encode_stream(r, target.luid, 0), dx_encode_stream(r, target.luid, 1)]
+    let opened = try dx_encode_open(api, target.identity, r, work, mut progress.sessions)
+    if opened is .Err(error) {
+        dx_encode_note(mut log, error)
+    } else {
+        let run = try dx_encode_frames(api, r, work, host, mut progress, mut streams, mut log, pull)
+        if run is .Err(error) { dx_encode_note(mut log, error) }
+    }
+    dx_encode_drain(api, r, work, host, mut progress, mut streams, mut log)
+    dx_encode_close(api, mut progress.sessions, mut log)
+    if log.primary is .Some(error) { fail error }
+    DxEncodeReport {
+        adapter_index: r.adapter_index, device_id: target.device_id, luid: target.luid,
+        nvenc_max_version: api.base.maximum, committed_bytes: work.committed, streams: move streams,
+    }
+}
+
+priv fn dx_encode_unload(module: u64, bit: u32, mut log: DxEncodeLog) needs { DxProbeWindows } {
+    if !log.retained { win_unload_mask(module, bit, mut log.unload) }
+}
+
+// Borrow the path so no last-use free can overwrite the loader's error.
+priv fn dx_encode_kernel(path: [u16]) -> u64 needs { DxProbeWindows } fails { DxEncodeFault } {
+    win_load_wide(path, WIN_LOAD_SYSTEM32) catch {
+        WinLoaderFault.UnsupportedHost => fail .UnsupportedHost,
+        WinLoaderFault.LoadFailed { code } | WinLoaderFault.ProcFailed { code } | WinLoaderFault.UnloadFailed { code } => fail .Win32 { step: .Kernel, code },
+    }
+}
+
+priv fn dx_encode_proc(
+    kernel: u64, step: DxEncodeStep, name: std.ffi.CStr,
+) -> u64 needs { DxProbeWindows } fails { DxEncodeFault } {
+    win_lookup(kernel, name) catch {
+        WinLoaderFault.UnsupportedHost => fail .UnsupportedHost,
+        WinLoaderFault.LoadFailed { code } | WinLoaderFault.ProcFailed { code } | WinLoaderFault.UnloadFailed { code } => fail .Win32 { step, code },
+    }
+}
+
+priv fn dx_encode_close_event(event: DxEncodeEvent, close: u64, mut log: DxEncodeLog) needs { DxEncodeCalls } {
+    if !log.armed && DxEncodeCalls.close_event(close, event.handle) == 0 {
+        log.close_error = .Some(DxEncodeCalls.last_error(event.last_error))
+    }
+}
+
+priv fn dx_encode_free(
+    address: u64, free: u64, last_error: u64, mut log: DxEncodeLog,
+) needs { DxEncodeCalls } {
+    if log.retained { return }
+    if DxEncodeCalls.free(free, address) != 0 {
+        log.errors.push(.Win32 { step: .Free, code: DxEncodeCalls.last_error(last_error) })
+    }
+}
+
+// The same checked loader and stable wrapper allocation serve the bulk
+// encoder and the frame encoder. The consumer owns all four module handles.
+priv struct DxEncodeRuntime {
+    dxgi: u64
+    d3d12: u64
+    nvenc: u64
+    kernel: u64
+    close: u64
+    free: u64
+    host: DxEncodeHost
+    api: DxEncodeApi
+}
+
+priv fn dx_encode_runtime(timeout_ms: u32, mut log: DxEncodeLog) -> DxEncodeRuntime
+    needs { std.Unsafe, DxProbeWindows, DxNvCalls, DxEncodeCalls } fails { DxEncodeFault } {
+    let dxgi = dx_load(.Dxgi) catch { error => fail .Probe { error } }
+    errdefer dx_encode_unload(dxgi, 1, mut log)
+    let d3d12 = dx_load(.D3d12) catch { error => fail .Probe { error } }
+    errdefer dx_encode_unload(d3d12, 2, mut log)
+    let nvenc = dx_load(.Nvenc) catch { error => fail .Probe { error } }
+    errdefer dx_encode_unload(nvenc, 4, mut log)
+    let path = std.sys.utf8_to_utf16_nul("kernel32.dll")
+    let kernel = dx_encode_kernel(path.view_of())?
+    errdefer dx_encode_unload(kernel, 8, mut log)
+
+    let version = dx_export(nvenc, .MaxVersion, c"NvEncodeAPIGetMaxSupportedVersion") catch { error => fail .Probe { error } }
+    let create = dx_export(nvenc, .FunctionList, c"NvEncodeAPICreateInstance") catch { error => fail .Probe { error } }
+    let api = dx_encode_table(version, create)?
+    let make = dx_encode_proc(kernel, .CreateEvent, c"CreateEventW")?
+    let wait = dx_encode_proc(kernel, .Wait, c"WaitForSingleObject")?
+    let close = dx_encode_proc(kernel, .CloseEvent, c"CloseHandle")?
+    let last_error = dx_encode_proc(kernel, .LastError, c"GetLastError")?
+    let allocate = dx_encode_proc(kernel, .Allocate, c"LocalAlloc")?
+    let free = dx_encode_proc(kernel, .Free, c"LocalFree")?
+    let handle = DxEncodeCalls.create_event(make, 0, 0, 0, 0)
+    if handle == 0 { fail .Win32 { step: .CreateEvent, code: win_last_error() } }
+    let event = DxEncodeEvent { handle, wait, last_error, timeout_ms }
+    errdefer dx_encode_close_event(event, close, mut log)
+    let wrappers = DxEncodeCalls.allocate(allocate, 0x40, dx_encode_wrapper_bytes())
+    if wrappers == 0 { fail .Win32 { step: .Allocate, code: win_last_error() } }
+    errdefer dx_encode_free(wrappers, free, last_error, mut log)
+    DxEncodeRuntime { dxgi, d3d12, nvenc, kernel, close, free, host: DxEncodeHost { wrappers, event }, api: move api }
+}
+
+priv fn dx_encode_runtime_close(move runtime: DxEncodeRuntime, mut log: DxEncodeLog)
+    needs { DxProbeWindows, DxEncodeCalls } {
+    if log.armed { log.retained = true }
+    if log.retained { return }
+    dx_encode_free(runtime.host.wrappers, runtime.free, runtime.host.event.last_error, mut log)
+    dx_encode_close_event(runtime.host.event, runtime.close, mut log)
+    dx_encode_unload(runtime.kernel, 8, mut log)
+    dx_encode_unload(runtime.nvenc, 4, mut log)
+    dx_encode_unload(runtime.d3d12, 2, mut log)
+    dx_encode_unload(runtime.dxgi, 1, mut log)
+}
+
+priv fn dx_encode_finish(
+    move result: Result<DxEncodeReport, DxEncodeFault>, move log: DxEncodeLog,
+) -> DxEncodeReport fails { DxEncodeFailure } {
+    let cause: DxEncodeFault = log.primary ?? .Cleanup
+    if result is .Err(error) { cause = error }
+    if result.is_err() || log.primary.is_some() || !log.errors.is_empty() || log.retained || log.armed ||
+        log.unload != 0 || log.close_error.is_some() {
+        fail DxEncodeFailure {
+            cause, cleanup: move log.errors, retained_in_flight: log.retained || log.armed,
+            unload_failures: log.unload, event_close_error: log.close_error,
+        }
+    }
+    let .Ok(report) = result else { fail DxEncodeFailure { cause: .Cleanup } }
+    report
+}
+
+/// Encode both streams or return an error without a publishable partial
+/// result. Run in an isolated Windows x64 process. If retained_in_flight is
+/// set, exit that process without touching submitted resources again.
+pub fn encode_windows<S: DxEncodeSource>(
+    request: DxEncodeRequest, mut source: S,
+) -> DxEncodeReport needs { std.Unsafe, DxProbeWindows, DxComCalls, DxNvCalls, DxEncodeCalls } fails { DxEncodeFailure } {
+    encode_windows_from(request) { stream, frame, extent, mut pixels =>
+        let .Some(image) = source.rgba(stream, frame, extent) else { return false }
+        pixels = move image
+        true
+    }?
+}
+
+/// Synchronously request a view only after admitting the session and slot.
+/// Each frame starts with an empty vector shared by callbacks 0 and 1.
+/// Supply the requested RGBA8 view, retaining its contents for an identical
+/// second view if desired. False cancels through the normal drain path.
+pub fn encode_windows_from(
+    request: DxEncodeRequest, pull: (u32, u32, floki_core.Extent, mut Vec<u8>) -> bool,
+) -> DxEncodeReport needs { std.Unsafe, DxProbeWindows, DxComCalls, DxNvCalls, DxEncodeCalls } fails { DxEncodeFailure } {
+    if !request.allow_hardware { fail DxEncodeFailure { cause: .Disabled } }
+    dx_encode_validate(request) catch { cause => fail DxEncodeFailure { cause } }
+    if !(std.os.target() is .Windows) { fail DxEncodeFailure { cause: .UnsupportedHost } }
+    if std.os.host_arch_raw() != .Some(.X86_64) { fail DxEncodeFailure { cause: .UnsupportedHost } }
+    if !dx_encode_abi() { fail DxEncodeFailure { cause: .Layout } }
+    let log = DxEncodeLog {}
+    let result: Result<DxEncodeReport, DxEncodeFault> = try {
+        let runtime = dx_encode_runtime(request.timeout_ms, mut log)?
+        defer dx_encode_runtime_close(move runtime, mut log)
+        let factory = dx_export(runtime.dxgi, .Factory, c"CreateDXGIFactory1") catch { error => fail DxEncodeFault.Probe { error } }
+        let device = dx_export(runtime.d3d12, .CreateDevice, c"D3D12CreateDevice") catch { error => fail DxEncodeFault.Probe { error } }
+        let raw: u64 = 0
+        dx_check_hr(.Factory, DxComCalls.factory(factory, dx_factory_iid(), mut raw)) catch { error => fail DxEncodeFault.Probe { error } }
+        dx_encode_pair(request, raw, device, runtime.api, runtime.host, mut log, pull)?
+    }
+    dx_encode_finish(move result, move log)?
+}

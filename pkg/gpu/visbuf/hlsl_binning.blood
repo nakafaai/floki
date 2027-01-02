@@ -1,0 +1,159 @@
+namespace floki_gpu
+
+/// Pure Blood HLSL SM 6.0 / SM 6.6 compute shader for conservative Reversed-Z
+/// Hi-Z depth pyramid downsampling (handling odd parent extents conservatively).
+pub fn visbuf_hiz_hlsl() -> str {
+    """
+// Floki Phase G2B Hi-Z Reversed-Z Depth Pyramid Downsample (SM 6.0 / SM 6.6).
+cbuffer HiZParams : register(b0) {
+    uint src_width;
+    uint src_height;
+    uint dst_width;
+    uint dst_height;
+};
+
+StructuredBuffer<float2> src_hiz : register(t0);
+RWStructuredBuffer<float2> dst_hiz : register(u0);
+
+[numthreads(8, 8, 1)]
+void visbuf_hiz_downsample(uint3 tid : SV_DispatchThreadID) {
+    if (src_width == 0u || src_height == 0u || tid.x >= dst_width || tid.y >= dst_height) return;
+
+    uint sx0 = tid.x * 2u;
+    uint sy0 = tid.y * 2u;
+    uint extra_x = ((src_width & 1u) != 0u && tid.x + 1u == dst_width) ? 1u : 0u;
+    uint extra_y = ((src_height & 1u) != 0u && tid.y + 1u == dst_height) ? 1u : 0u;
+    uint max_dx = 2u + extra_x;
+    uint max_dy = 2u + extra_y;
+
+    float min_z = 1.0f;
+    float max_z = 0.0f;
+    for (uint dy = 0u; dy < max_dy; ++dy) {
+        uint py = min(sy0 + dy, src_height - 1u);
+        for (uint dx = 0u; dx < max_dx; ++dx) {
+            uint px = min(sx0 + dx, src_width - 1u);
+            float2 sample_z = src_hiz[py * src_width + px];
+            min_z = min(min_z, sample_z.x);
+            max_z = max(max_z, sample_z.y);
+        }
+    }
+    dst_hiz[tid.y * dst_width + tid.x] = float2(min_z, max_z);
+}
+"""
+}
+
+/// Pure Blood HLSL SM 6.0 / SM 6.6 compute shaders for per-frame counter clearing,
+/// `8x8` Visibility Buffer tile analysis, and WickedEngine-style 2D D3D12-safe
+/// per-`LookBin` indirect dispatch emission with capacity clamping and overflow counters.
+pub fn visbuf_binning_hlsl() -> str {
+    let header = abi.hlsl_header([
+        abi.Hlsl.hlsl_decl(Option<VisPixel>.None),
+        abi.Hlsl.hlsl_decl(Option<IndirectDispatchArgs>.None),
+        abi.Hlsl.hlsl_decl(Option<VisBufTileEntry>.None),
+    ])
+    let body = """
+cbuffer VisBufBinParams : register(b0) {
+    uint width;
+    uint height;
+    uint tiles_x;
+    uint tiles_y;
+    uint max_tiles_per_bin;
+    uint material_count;
+    uint pad0;
+    uint pad1;
+};
+
+StructuredBuffer<VisPixel> vis_buffer : register(t0);
+StructuredBuffer<uint> material_bin_table : register(t1);
+// Layout of rw_bin_counts (10 uints):
+//   [0..4]: total occupied tiles per LookBin (0=OpenPbr, 1=RetroVhs, 2=SootCel, 3=Hair, 4=Water)
+//   [5..9]: per-bin overflow counter incremented whenever slot >= max_tiles_per_bin
+RWStructuredBuffer<uint> rw_bin_counts : register(u0);
+RWStructuredBuffer<VisBufTileEntry> rw_bin_tiles : register(u1);
+RWStructuredBuffer<IndirectDispatchArgs> rw_indirect_args : register(u2);
+
+groupshared uint gs_mask_lo[5];
+groupshared uint gs_mask_hi[5];
+
+[numthreads(64, 1, 1)]
+void visbuf_clear_bin_counts(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x < 10u) {
+        rw_bin_counts[tid.x] = 0u;
+    }
+}
+
+[numthreads(8, 8, 1)]
+void visbuf_tile_analyze(
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID,
+    uint gidx : SV_GroupIndex
+) {
+    if (gid.x >= tiles_x || gid.y >= tiles_y || gid.x > 65535u || gid.y > 65535u) return;
+
+    if (gidx < 5u) {
+        gs_mask_lo[gidx] = 0u;
+        gs_mask_hi[gidx] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint px = gid.x * 8u + gtid.x;
+    uint py = gid.y * 8u + gtid.y;
+    if (px < width && py < height) {
+        VisPixel vp = vis_buffer[py * width + px];
+        if (vp.packed_id != 0u) {
+            uint mat_slot = (vp.packed_id >> 20u) & 0xfffu;
+            uint bin_id = (mat_slot < material_count) ? min(material_bin_table[mat_slot], 4u) : 0u;
+            if (gidx < 32u) {
+                InterlockedOr(gs_mask_lo[bin_id], 1u << gidx);
+            } else {
+                InterlockedOr(gs_mask_hi[bin_id], 1u << (gidx - 32u));
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gidx < 5u) {
+        uint m_lo = gs_mask_lo[gidx];
+        uint m_hi = gs_mask_hi[gidx];
+        if ((m_lo | m_hi) != 0u) {
+            uint slot = 0u;
+            InterlockedAdd(rw_bin_counts[gidx], 1u, slot);
+            if (slot < max_tiles_per_bin) {
+                VisBufTileEntry entry;
+                entry.tile_xy = (gid.x & 0xffffu) | ((gid.y & 0xffffu) << 16u);
+                entry.pixel_mask_lo = m_lo;
+                entry.pixel_mask_hi = m_hi;
+                entry.bin_id = gidx;
+                rw_bin_tiles[gidx * max_tiles_per_bin + slot] = entry;
+            } else {
+                uint ov_prev = 0u;
+                InterlockedAdd(rw_bin_counts[5u + gidx], 1u, ov_prev);
+            }
+        }
+    }
+}
+
+[numthreads(64, 1, 1)]
+void visbuf_build_indirect_args(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= 5u) return;
+    uint raw_count = rw_bin_counts[tid.x];
+    uint clamped = min(raw_count, max_tiles_per_bin);
+    IndirectDispatchArgs args;
+    if (clamped == 0u) {
+        args.x = 0u;
+        args.y = 1u;
+        args.z = 1u;
+    } else if (clamped <= 65535u) {
+        args.x = clamped;
+        args.y = 1u;
+        args.z = 1u;
+    } else {
+        args.x = 65535u;
+        args.y = ((clamped - 1u) / 65535u) + 1u;
+        args.z = 1u;
+    }
+    rw_indirect_args[tid.x] = args;
+}
+"""
+    "$header\n$body"
+}

@@ -1,6 +1,6 @@
 # Vulkan compute chains
 
-The [Blood executor](../pkg/gpu/vk_compute.blood) records storage uploads, dependent compute passes, barriers and selected final reads on one Vulkan command buffer. It uses the Windows x64 discrete Vulkan 1.4 profile from [inline ray queries](vulkan-query.md). The host checks device limits, push descriptors and the available heap budgets before allocating. A compute dispatch does not trace rays.
+The [Blood executor](../pkg/gpu/vk/compute/execute.blood) records storage uploads, dependent compute passes, barriers and selected final reads on one Vulkan command buffer. It uses the Windows x64 discrete Vulkan 1.4 profile from [inline ray queries](vulkan-query.md). The host checks device limits, push descriptors and the available heap budgets before allocating. A compute dispatch does not trace rays.
 
 ## Run the gas check
 
@@ -43,12 +43,12 @@ Expect 20 dispatches, 38 groups, 18,944 resident bytes including alignment, 7,36
 
 ## Compose a chain
 
-1. Supply one [VkProgram](../pkg/gpu/vk_compute_artifact.blood) per used kernel. Its source, reflection and module must all match the reviewed identities. Build every module from its own plan.
-2. Declare [VkBuffer and VkDispatch](../pkg/gpu/vk_compute_plan.blood) values. Each buffer is a separate 256-byte-aligned range. Supply all its initial bytes or leave it empty for a future write. The executor owns binding zero for constants. Bind each remaining slot once, with distinct logical buffers per dispatch. Use `kernel.groups` to derive dispatch dimensions from the header.
+1. Supply one [VkProgram](../pkg/gpu/vk/compute/artifact.blood) per used kernel. Its source, reflection and module must all match the reviewed identities. Build every module from its own plan.
+2. Declare [VkBuffer and VkDispatch](../pkg/gpu/vk/compute/plan.blood) values. Each buffer is a separate 256-byte-aligned range. Supply all its initial bytes or leave it empty for a future write. The executor owns binding zero for constants. Bind each remaining slot once, with distinct logical buffers per dispatch. Use `kernel.groups` to derive dispatch dimensions from the header.
 3. Keep the two streams of each generation together. Alternate read and write buffers and keep pressure links fixed. FLIP correction consumes a potential from the host. A gather writes displacement, which must pass through the host collision sweep before a new scatter.
 4. Name only written buffers in terminal `VkRead` ranges. Offsets and lengths are multiples of four. Ranges are concatenated in request order. An empty list skips download. Run `chain.validate()` for CPU admission.
 5. Call `compute` with explicit adapter consent and a cancellation callback. A cancellation after submission waits for retirement. A pending fence requires process exit with no retry. Only a complete report may enter the numerical comparison.
 
 The planner accepts up to ten programs, 32 buffers, 256 dispatches and 4,194,304 groups. One logical buffer can occupy at most 512 MiB. The resident limit is 768 MiB including padding. Up to 32 validation ranges can request a total of 128 MiB. Hardware limits can be lower.
 
-For CPU tests run `blood --frozen test pkg/gpu/vk_query_compute_tests.blood pkg/gpu/vk_query_compute_native_tests.blood pkg/cli/vk/compute_tests.blood --engine native`. These tests use injected calls and in-memory files. The explicit device command supplies the hardware evidence.
+For CPU tests run `blood --frozen test pkg/gpu/vk/compute/compute_tests.blood pkg/gpu/vk/compute/compute_native_tests.blood pkg/cli/vk/compute_tests.blood --engine native`. These tests use injected calls and in-memory files. The explicit device command supplies the hardware evidence.

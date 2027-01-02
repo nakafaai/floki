@@ -1,0 +1,257 @@
+namespace floki_gpu
+
+priv const DX_COMPUTE_SRV: u32 = 0x40
+priv const DX_COMPUTE_PREDICATION: u32 = 0x200
+
+@derive(Copy, Eq)
+priv enum DxComputeUse { Read, ReadUav, Write, Update, Predicate }
+
+priv fn dx_compute_use(kernel: DxComputeKernel, binding: ComputeBinding) -> DxComputeUse {
+    if kernel == .Direction && binding.slot == 3 { return .Predicate }
+    if !binding.writable { return .Read }
+    // RWStructuredBuffer declares a UAV even when this particular pass
+    // only reads it. Never treat a read as initialization.
+    match kernel {
+        .Fluid(.Scatter) if binding.slot == 3 => .ReadUav,
+        .Fluid(.Gather) if binding.slot != 3 => .ReadUav,
+        .Fluid(.Correct) | .Fluid(.Gather) | .Direction => .Update,
+        .Advance if binding.slot == 4 || binding.slot == 5 => .Update,
+        _ => .Write,
+    }
+}
+
+priv struct DxComputeBuffer {
+    bytes: u64
+    input: Vec<u8>
+    state: u32
+    initialized: bool
+    written: bool = false
+    last_write: bool = false
+    output: Option<DxComputeOutput> = .None
+}
+
+priv struct DxComputeProgram {
+    kernel: DxComputeKernel
+    spec: ComputeEnvelope
+    dispatches: u64 = 0
+    groups: u64 = 0
+}
+
+@derive(Copy)
+priv struct DxComputeEdge {
+    buffer: u64
+    before: u32
+    after: u32
+}
+
+priv struct DxComputePass {
+    program: u64
+    words: [u32; 16]
+    buffers: [u64; 7]
+    x: u32
+    y: u32
+    first_edge: u64
+    end_edge: u64
+}
+
+@derive(Copy)
+priv struct DxComputeTolerance {
+    rows: u64
+    cell: f64
+    limit: f64
+}
+
+/// An opaque, validated command stream. No caller-supplied group counts,
+/// resource addresses, root registers or output offsets cross this boundary.
+pub struct DxComputePlan {
+    priv buffers: Vec<DxComputeBuffer> = []
+    priv programs: Vec<DxComputeProgram> = []
+    priv passes: Vec<DxComputePass> = []
+    priv edges: Vec<DxComputeEdge> = []
+    priv tolerance: Option<DxComputeTolerance> = .None
+    priv committed: u64 = 0
+    priv upload: u64 = 0
+    priv readback: u64 = 0
+    priv uav: u64 = 0
+}
+
+priv fn dx_compute_buffer(mut plan: DxComputePlan, bytes: u64, move input: Vec<u8>) -> u64 {
+    let index = plan.buffers.len()
+    let initialized = !input.is_empty()
+    let state = if initialized { DX_QUERY_COPY_DEST } else { DX_QUERY_UAV }
+    plan.buffers.push(DxComputeBuffer { bytes, input, initialized, state })
+    index
+}
+
+priv fn dx_compute_initial(mut plan: DxComputePlan, move input: Vec<u8>) -> u64 {
+    let bytes = input.len()
+    dx_compute_buffer(mut plan, bytes, move input)
+}
+
+priv fn dx_compute_storage(mut plan: DxComputePlan, bytes: u64) -> u64 {
+    dx_compute_buffer(mut plan, bytes, [])
+}
+
+priv fn dx_compute_program(mut plan: DxComputePlan, kernel: DxComputeKernel) -> u64 {
+    for i in 0..plan.programs.len() {
+        if plan.programs[i].kernel == kernel { return i }
+    }
+    let index = plan.programs.len()
+    plan.programs.push(DxComputeProgram { kernel, spec: dx_compute_envelope(kernel) })
+    index
+}
+
+// Read-after-write, write-after-read and write-after-write need ordering.
+// Transitions already order accesses. Emit a per-resource UAV barrier only
+// when both accesses stay in UAV state and at least one writes.
+priv fn dx_compute_touch(mut plan: DxComputePlan, buffer: u64, access: DxComputeUse)
+    fails { DxComputeError } {
+    if buffer >= plan.buffers.len() { fail .Invalid { field: "compute.buffer" } }
+    let previous = plan.buffers[buffer].initialized
+    if !previous && access != .Write { fail .Uninitialized { buffer } }
+    let before = plan.buffers[buffer].state
+    let after = match access {
+        .Read => DX_COMPUTE_SRV,
+        .Predicate => DX_COMPUTE_SRV | DX_COMPUTE_PREDICATION,
+        .ReadUav | .Write | .Update => DX_QUERY_UAV,
+    }
+    let writes = access == .Write || access == .Update
+    if before != after || (previous && after == DX_QUERY_UAV && (writes || plan.buffers[buffer].last_write)) {
+        plan.edges.push(DxComputeEdge { buffer, before, after })
+        if before == after { plan.uav += 1 }
+    }
+    plan.buffers[buffer].initialized = true
+    plan.buffers[buffer].state = after
+    plan.buffers[buffer].last_write = writes
+    if writes { plan.buffers[buffer].written = true }
+}
+
+priv fn dx_compute_groups(kernel: DxComputeKernel, count: u64) -> (u32, u32) fails { DxComputeError } {
+    if count == 0 || count > std.u32.MAX.to_u64() { fail .Invalid { field: "compute.count" } }
+    let groups = (count + 63) / 64
+    if kernel is .Fluid(pass) {
+        if liquid_kernel(pass) {
+            let y = (groups + 1023) / 1024
+            if y > DX_COMPUTE_MAX_GROUPS { fail .Invalid { field: "compute.grid" } }
+            return (std.num.min(groups, 1024).to_u32(), y.to_u32())
+        }
+    }
+    // Only the two sensor kernels flatten a second dispatch row. The first
+    // glare reduction halves both axes, rounding up, so it fits one row.
+    if groups > DX_COMPUTE_MAX_GROUPS {
+        if !film_sensor_kernel(kernel) || count > FILM_MAX_PIXELS { fail .Invalid { field: "compute.grid" } }
+        return (((groups + 1) / 2).to_u32(), 2)
+    }
+    (groups.to_u32(), 1)
+}
+
+priv fn dx_compute_header_words(header: [u32; 4]) -> [u32; 16] {
+    let words: [u32; 16] = [0; 16]
+    for i in 0..4 { words[i] = header[i] }
+    words
+}
+
+priv fn dx_compute_dispatch(mut plan: DxComputePlan, kernel: DxComputeKernel, words: [u32; 16],
+    ids: [u64]) fails { DxComputeError } {
+    let program = dx_compute_program(mut plan, kernel)
+    let count = match kernel {
+        .Fluid(.Scatter) | .Fluid(.Correct) => words[5],
+        .Fluid(.Gather) => words[4],
+        .Fluid(.PressureProduct) => words[3],
+        _ => words[0],
+    }
+    let (x, y) = dx_compute_groups(kernel, count.to_u64())?
+    if ids.len > 7 || ids.len + 1 != plan.programs[program].spec.slots.len() {
+        fail .Invalid { field: "compute.bindings" }
+    }
+    let buffers: [u64; 7] = [0; 7]
+    let first_edge = plan.edges.len()
+    for i in 0..ids.len {
+        let buffer = ids[i]
+        for j in 0..i {
+            if ids[j] == buffer { fail .Alias { buffer } }
+        }
+        buffers[i] = buffer
+        let access = dx_compute_use(kernel, plan.programs[program].spec.slots[i + 1])
+        dx_compute_touch(mut plan, buffer, access)?
+    }
+    plan.programs[program].dispatches += 1
+    plan.programs[program].groups += x.to_u64() * y.to_u64()
+    let end_edge = plan.edges.len()
+    plan.passes.push(DxComputePass { program, words, buffers, x, y, first_edge, end_edge })
+}
+
+priv fn dx_compute_stage(mut plan: DxComputePlan, kernel: DxComputeKernel, header: [u32; 4],
+    ids: [u64]) fails { DxComputeError } {
+    dx_compute_dispatch(mut plan, kernel, dx_compute_header_words(header), ids)?
+}
+
+priv fn dx_compute_commit(mut plan: DxComputePlan, budget: Budget) fails { DxComputeError } {
+    if plan.passes.is_empty() || plan.buffers.len() > 128 {
+        fail .Invalid { field: "compute.plan" }
+    }
+    // A validated graph has at most 128 buffers of at most 4 GiB each.
+    // Even before the combined staging bound, these u64 sums cannot wrap.
+    for i in 0..plan.buffers.len() {
+        let b: view DxComputeBuffer = plan.buffers[i]
+        if b.bytes % 4 != 0 || (!b.input.is_empty() && b.input.len() != b.bytes) {
+            fail .Invalid { field: "compute.size" }
+        }
+        plan.committed += dx_query_aligned(.Scratch, b.bytes, DX_QUERY_PLACEMENT) catch {
+            _ => fail .Invalid { field: "compute.size" },
+        }
+        plan.upload += b.input.len()
+        if b.output.is_some() {
+            if !b.written { fail .Uninitialized { buffer: i } }
+            plan.readback += b.bytes
+        }
+    }
+    plan.committed += dx_query_aligned(.Upload, plan.upload, DX_QUERY_PLACEMENT) catch {
+        _ => fail .Invalid { field: "compute.upload" },
+    }
+    plan.committed += dx_query_aligned(.Readback, plan.readback, DX_QUERY_PLACEMENT) catch {
+        _ => fail .Invalid { field: "compute.readback" },
+    }
+    if !budget.admits(plan.committed) { fail .Budget { requested: plan.committed } }
+}
+
+pub fn DxComputeBatch.plan(move batch: DxComputeBatch, budget: Budget) -> DxComputePlan fails { DxComputeError } {
+    let DxComputeBatch { flip, pyro, skin, bake } = move batch
+    let plan = DxComputePlan {}
+    if move flip is .Some(packet) { dx_compute_flip(mut plan, move packet)? }
+    if move pyro is .Some(packet) { dx_compute_pyro(mut plan, move packet)? }
+    let mesh: Option<DxComputeMesh> = match move skin {
+        .Some(packet) => .Some(dx_compute_skin(mut plan, move packet)?),
+        .None => .None,
+    }
+    if move bake is .Some(packet) { dx_compute_bake(mut plan, move packet, mesh)? }
+    dx_compute_commit(mut plan, budget)?
+    plan
+}
+
+/// Load and create only the pipelines actually consumed by this plan.
+pub fn DxComputePlan.kernels(plan: DxComputePlan) -> Vec<DxComputeKernel> {
+    [program.kernel for program in plan.programs]
+}
+
+pub fn DxComputePlan.schedule(plan: DxComputePlan) -> DxComputeSchedule {
+    let programs = Vec.new<DxComputeCount>()
+    for p in plan.programs {
+        programs.push(DxComputeCount { program: p.kernel.name(), dispatches: p.dispatches, groups: p.groups })
+    }
+    let outputs = Vec.new<DxComputeRange>()
+    let transitions = plan.edges.len() - plan.uav
+    let offset: u64 = 0
+    for b in plan.buffers {
+        if !b.input.is_empty() { transitions += 1 }
+        if b.output is .Some(output) {
+            outputs.push(DxComputeRange { name: output.name(), offset, bytes: b.bytes })
+            offset += b.bytes
+            transitions += 1
+        }
+    }
+    DxComputeSchedule {
+        programs, buffers: plan.buffers.len() + 2, transitions, uav_barriers: plan.uav,
+        upload_bytes: plan.upload, readback_bytes: plan.readback, committed_bytes: plan.committed, outputs,
+    }
+}

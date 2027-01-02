@@ -1,6 +1,6 @@
 # Vulkan inline ray queries
 
-Use the [Blood generator](../pkg/gpu/vk_query_artifact.blood) to compile and inspect a compute shader offline. The separate [Windows x64 dispatcher](../pkg/gpu/vk_query.blood) builds acceleration structures, runs a bounded batch and checks every returned row against a [CPU intersection reference](../pkg/gpu/vk_query_reference.blood). The [scene bridge](../pkg/render/scene_v2/query.blood) compares those measurements with the rasterizer and picker.
+Use the [Blood generator](../pkg/gpu/vk/query/artifact.blood) to compile and inspect a compute shader offline. The separate [Windows x64 dispatcher](../pkg/gpu/vk/query/execute.blood) builds acceleration structures, runs a bounded batch and checks every returned row against a [CPU intersection reference](../pkg/gpu/vk/query/reference.blood). The [scene bridge](../pkg/render/scene_v2/query.blood) compares those measurements with the rasterizer and picker.
 
 The offline path needs no graphics device. A successful build, CPU callback test or shader receipt does not establish hardware parity. The existing image renderer, ABI 1 and native drivers are unchanged.
 
@@ -21,7 +21,7 @@ if ($LASTEXITCODE -ne 0) { throw "Query audit failed" }
 
 For a custom host, call `floki_gpu.emit_vk_query()?`. Write the source verbatim to `plan.input` and pass `plan.arguments` directly to Slang. Read the original source, reflection and module with limits of 4 KiB, 1 MiB and 4 KiB respectively. Call `floki_gpu.inspect_vk_query(source, reflection, code)?` with these byte slices. Its receipt records the target, three BLAKE3 digests and artifact length.
 
-The [reflection checker](../pkg/gpu/vk_query_reflection.blood) requires one compute entry, group size 8 by 8 by 1, three matching resource lists, correct descriptor indices and set, used flags, access direction and 16-byte `uint4` rows. It rejects duplicate JSON keys. The full inspector also compares the source to fresh graph output and pins the exact reflection and SPIR-V. A reserialized reflection file needs a fresh review even if the layout is unchanged. Never use a receipt alone as dispatch authority.
+The [reflection checker](../pkg/gpu/vk/query/reflection.blood) requires one compute entry, group size 8 by 8 by 1, three matching resource lists, correct descriptor indices and set, used flags, access direction and 16-byte `uint4` rows. It rejects duplicate JSON keys. The full inspector also compares the source to fresh graph output and pins the exact reflection and SPIR-V. A reserialized reflection file needs a fresh review even if the layout is unchanged. Never use a receipt alone as dispatch authority.
 
 These SHA-256 values identify the reviewed Windows Slang 2026.24.2 build. Preserve compiler diagnostics with each independent rebuild.
 
@@ -36,7 +36,7 @@ For an independent listing, emit `spirv-asm` to a separate path. Check `RayQuery
 
 ## Hit and binding contract
 
-Each [query frame](../pkg/gpu/vk_query_scene.blood) has one non-indexed triangle mesh, one or more placements and a ray list. The [shader](../pkg/gpu/vk_query_shader.blood) forces opacity and runs traversal to completion. The first accepted candidate need not be the closest triangle.
+Each [query frame](../pkg/gpu/vk/query/scene.blood) has one non-indexed triangle mesh, one or more placements and a ray list. The [shader](../pkg/gpu/vk/query/shader.blood) forces opacity and runs traversal to completion. The first accepted candidate need not be the closest triangle.
 
 | Set 0 slot | Resource | Content |
 | ---: | --- | --- |
@@ -44,7 +44,7 @@ Each [query frame](../pkg/gpu/vk_query_scene.blood) has one non-indexed triangle
 | 1 | Read-only storage | Three 16-byte rows per ray. Origin XYZ and near, direction XYZ and far, then mask, stamp, ray count and zero |
 | 2 | Writable storage | Two 16-byte rows per result. Hit flag, custom instance ID, primitive index and geometry index, then ray parameter, two barycentrics and stamp |
 
-Floating values travel as their IEEE 754 bits. The [host](../pkg/gpu/vk_query_io.blood) clears the result buffer and expects `1 + (frame_index << 20) + ray_index` in every final word, including misses. A miss has seven zero words before the stamp. For hits, geometry is zero and the primitive is a zero-based triangle index. Custom ID zero is valid. The hit flag distinguishes it from a miss.
+Floating values travel as their IEEE 754 bits. The [host](../pkg/gpu/vk/query/io.blood) clears the result buffer and expects `1 + (frame_index << 20) + ray_index` in every final word, including misses. A miss has seven zero words before the stamp. For hits, geometry is zero and the primitive is a zero-based triangle index. Custom ID zero is valid. The hit flag distinguishes it from a miss.
 
 Each instance uses an invertible row-major 3 by 4 transform acting on a column vector. The packed 64-byte record has the 12 floats at byte 0, the unique 24-bit ID at 48, the inclusion mask at 51, a zero offset and flags word at 52 and the 64-bit bottom-level address at 56. Pass an instance only when its mask overlaps the ray mask. For a backend that consumes four packed columns of three floats, use `instance.packed_columns()`. For one reporting a zero-based placement ordinal, convert once with `frame.hit_from_index(row)?` before comparison. Vulkan already returns the custom ID.
 
@@ -80,21 +80,21 @@ Open both `provide` blocks in the host entry point or a test. A helper requests 
 
 ### Limits, synchronization and recovery
 
-The [device selector](../pkg/gpu/vk_query_device.blood) requires a variant-zero Vulkan 1.4 loader, a discrete 1.4 adapter and a compute queue. The required extensions are `VK_KHR_acceleration_structure`, `VK_KHR_ray_query`, `VK_KHR_deferred_host_operations` and `VK_EXT_memory_budget`. The query enables push descriptors, buffer device addresses, acceleration structures and ray queries. RGB32F acceleration geometry, descriptor counts, geometry limits and scratch alignment must be supported.
+The [device selector](../pkg/gpu/vk/query/device.blood) requires a variant-zero Vulkan 1.4 loader, a discrete 1.4 adapter and a compute queue. The required extensions are `VK_KHR_acceleration_structure`, `VK_KHR_ray_query`, `VK_KHR_deferred_host_operations` and `VK_EXT_memory_budget`. The query enables push descriptors, buffer device addresses, acceleration structures and ray queries. RGB32F acceleration geometry, descriptor counts, geometry limits and scratch alignment must be supported.
 
 The batch accepts 1 to 256 frames. A frame contains 1 to 1,048,576 triangles, 1 to 65,536 instances and 1 to 1,048,576 rays. Limit the entire batch to 4,194,304 rays and 16,777,216 ray-instance-triangle intersections for the independent CPU comparison.
 
-The [builder](../pkg/gpu/vk_query_as.blood) sizes each distinct shape, reserves the larger of build and update scratch and pads for alignment. The first frame rebuilds both levels. Change the topology token for a connectivity or primitive identity edit even if counts are unchanged. Changing the token, vertex count or instance count rebuilds both levels. Vertex-only edits refit both. Unchanged geometry reuses the bottom level and updates placements.
+The [builder](../pkg/gpu/vk/query/as.blood) sizes each distinct shape, reserves the larger of build and update scratch and pads for alignment. The first frame rebuilds both levels. Change the topology token for a connectivity or primitive identity edit even if counts are unchanged. Changing the token, vertex count or instance count rebuilds both levels. Vertex-only edits refit both. Unchanged geometry reuses the bottom level and updates placements.
 
-The [memory planner](../pkg/gpu/vk_query_memory.blood) creates seven buffers and reserves their actual requirements before allocating device memory. Both acceleration structures and scratch use device-local memory. Vertices, instances, rays and results require coherent host-visible storage. Overlapping ranges, invalid addresses and unusable mappings fail before upload.
+The [memory planner](../pkg/gpu/vk/query/memory.blood) creates seven buffers and reserves their actual requirements before allocating device memory. Both acceleration structures and scratch use device-local memory. Vertices, instances, rays and results require coherent host-visible storage. Overlapping ranges, invalid addresses and unusable mappings fail before upload.
 
 For each heap, take the lower of budget and size. Reserve the larger of 256 MiB or one tenth of that value, then clamp the remaining ceiling to `heap_cap`. Subtract usage and outstanding commitments without wrapping. A 10,240 MiB budget with 1,536 MiB used leaves 7,680 MiB when uncapped. Before the first submission and after every fence, charge the larger of newly reported usage or initial usage plus the batch allocations. Any excess aborts the entire batch.
 
-One queue, command buffer and fence are active at a time. Barriers order host uploads, in-place builds, scratch reuse, traversal and host readback. The [pipeline](../pkg/gpu/vk_query_pipeline.blood) pushes exact buffer ranges and dispatches `ceil(ray_count / 64)` groups along X. Each group has 64 lanes. A final partial group discards excess lanes before addressing a ray. A failed wait rejects the batch even if a subsequent status check reports completion. Device loss allows teardown. Recreate the batch from CPU inputs in a new process after recovery.
+One queue, command buffer and fence are active at a time. Barriers order host uploads, in-place builds, scratch reuse, traversal and host readback. The [pipeline](../pkg/gpu/vk/query/pipeline.blood) pushes exact buffer ranges and dispatches `ceil(ray_count / 64)` groups along X. Each group has 64 lanes. A final partial group discards excess lanes before addressing a ray. A failed wait rejects the batch even if a subsequent status check reports completion. Device loss allows teardown. Recreate the batch from CPU inputs in a new process after recovery.
 
 ### ABI and dynamic dispatch
 
-The [GPU manifest](../pkg/gpu/package.blood) already covers the six Win32 imports, `kernel32` and typed `@indirect` calls used by the [loader probe](vulkan-probe.md). The query shares its 20 dynamic lookups and adds the [36 commands below](../pkg/gpu/vk_query_dispatch.blood). All addresses belong to a live instance or device. The native renderer facade is outside this path. The stable 4 KiB host block holds nested records and aligned shader words only during synchronous calls.
+The [GPU manifest](../pkg/gpu/package.blood) already covers the six Win32 imports, `kernel32` and typed `@indirect` calls used by the [loader probe](vulkan-probe.md). The query shares its 20 dynamic lookups and adds the [36 commands below](../pkg/gpu/vk/query/dispatch.blood). All addresses belong to a live instance or device. The native renderer facade is outside this path. The stable 4 KiB host block holds nested records and aligned shader words only during synchronous calls.
 
 | Scope | Additional resolved names |
 | --- | --- |
@@ -105,7 +105,7 @@ The [GPU manifest](../pkg/gpu/package.blood) already covers the six Win32 import
 | Pipeline | `vkCreateShaderModule`, `vkDestroyShaderModule`, `vkCreateDescriptorSetLayout`, `vkDestroyDescriptorSetLayout`, `vkCreatePipelineLayout`, `vkDestroyPipelineLayout`, `vkCreateComputePipelines`, `vkDestroyPipeline` |
 | Dispatch | `vkCmdBindPipeline`, `vkCmdPushDescriptorSet`, `vkCmdDispatch` |
 
-Compare [the records](../pkg/gpu/vk_query_abi.blood) with [Vulkan-Headers 1.4.357](https://github.com/KhronosGroup/Vulkan-Headers/blob/e3b1eec08173d6b825cd3ac88c885a63b621504a/include/vulkan/vulkan_core.h) using the [header-only layout check](vulkan-probe.md#win64-layout-checks). The geometry union starts at byte 24 and flags at 88. The build descriptor carries source and destination at 32 and 40, a geometry pointer at 56 and scratch at 72. Its range parameter is an array of pointers. Each descriptor write is 64 bytes, with binding at 24, type at 36 and buffer info at 48.
+Compare [the records](../pkg/gpu/vk/query/abi.blood) with [Vulkan-Headers 1.4.357](https://github.com/KhronosGroup/Vulkan-Headers/blob/e3b1eec08173d6b825cd3ac88c885a63b621504a/include/vulkan/vulkan_core.h) using the [header-only layout check](vulkan-probe.md#win64-layout-checks). The geometry union starts at byte 24 and flags at 88. The build descriptor carries source and destination at 32 and 40, a geometry pointer at 56 and scratch at 72. Its range parameter is an array of pointers. Each descriptor write is 64 bytes, with binding at 24, type at 36 and buffer info at 48.
 
 ## Test boundaries
 
