@@ -161,7 +161,7 @@ blood --frozen --read-only-store map --deps --limit 100000 --json > map.json && 
 
 ### Source standards
 
-Run `./floki check-standards tree.txt [previous.blood]` ([audit.blood](standards/audit.blood), [limits.blood](standards/limits.blood)) to enforce `<= 800` non-doc lines/file, `<= 25` files/folder, zero `pub` in `*_tests.blood`, zero stutter names, zero catch-all folders, zero `_v<digit>` stems, and zero 3+ file `<prefix>_*.blood` clusters.
+Run `./floki check-standards tree.txt [previous.blood]` ([audit.blood](standards/audit.blood), [scan.blood](standards/scan.blood), [limits.blood](standards/limits.blood)) to enforce `<= 800` non-doc lines/file, `<= 25` files/folder, zero `pub` in `*_tests.blood`, zero stutter names, zero catch-all folders, zero `_v<digit>` stems, zero 3+ file `<prefix>_*.blood` clusters, zero `std.Unsafe` in the 41 pure non-FFI/non-host packages (`unsafe_in_pure_package`), and zero new `win_alloc_zero` or `@repr(C, union)` word-copy footguns (`unbounded_raw_ffi_footgun`).
 
 ## Compare adapter evidence
 
