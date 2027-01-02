@@ -85,7 +85,7 @@ The optional [stream listeners](stream_ports.blood) each have two workers and se
 
 - [WebSocket](websocket.blood) uses the same control path on `--control-port`. First request `{"op":"ticket"}` by authenticated POST. Offer `floki.v1` and the single-use 15-second ticket as the two subprotocols. Only `floki.v1` is echoed. The server verifies the stream authority and original page origin, declines all extensions, requires client masking and handles continuation, ping, pong and close.
 - [HTTP/2](h2_media.blood) requires TLS and negotiated `h2` on `--media-port`. The two bodyless GET routes serve snapshots and media. Each connection supports eight streams. Only send up to available flow credit. A receiver must release the credit after consuming the bytes.
-- [Controls](control_lease.blood) bind to the exact observed key and lease epoch. The first input sequence is 1. Gaps, queue and rate denial, loss of focus, revocation, timeout, reload and disconnect release controls. Drain `take_reset` before accepting new actions. A game host supplies its allowed actions. The inspector alone has no game action list.
+- [Controls](control/lease.blood) bind to the exact observed key and lease epoch. The first input sequence is 1. Gaps, queue and rate denial, loss of focus, revocation, timeout, reload and disconnect release controls. Drain `take_reset` before accepting new actions. A game host supplies its allowed actions. The inspector alone has no game action list.
 
 ## Local motion from a native host
 
@@ -114,7 +114,7 @@ The [loopback test](motion_loopback_tests.blood) exercises the real reactor with
 
 ## Producer and recovery
 
-For a validated world, [build the scene projection](companion.blood) and supply the matching session, revision and project digest. Use [MediaFrame.from_rgba](media.blood) for lossless RGBA input. The interop encoder writes PNG and Blood image checks the decoded dimensions and every byte. Publish with `Hub.publish`. Call `Hub.displayed` only after a trusted presentation. Reject late completions and increment the epoch across a seek. The [review panel](viewport_panel.blood) exposes intent events and a strict CSP. The live still profile uses the same component, with same-origin connections enabled. Native game HUD capture and motion belong to C3.
+For a validated world, [build the scene projection](state.blood) and supply the matching session, revision and project digest. Use [MediaFrame.from_rgba](media.blood) for lossless RGBA input. The interop encoder writes PNG and Blood image checks the decoded dimensions and every byte. Publish with `Hub.publish`. Call `Hub.displayed` only after a trusted presentation. Reject late completions and increment the epoch across a seek. The [review panel](viewport_panel.blood) exposes intent events and a strict CSP. The live still profile uses the same component, with same-origin connections enabled. Native game HUD capture and motion belong to C3.
 
 With `--state`, the [pin ledger](pins.blood) writes `<state>.pins.json` atomically and reads it back before publishing a pin. A viewport pin requires an acknowledged frame and records its displayed exposure, full-image crop, digest, camera, author and source tick. A pin without a framed exposure cannot prove a displayed exposure. The bounded [viewport index](viewport_index.blood) stores validated reference metadata in `<state>.viewport.json`. It keeps up to 128 evidence and replay records. Neither a reference nor a successful request establishes visual approval.
 
@@ -122,7 +122,7 @@ With `--state`, the [pin ledger](pins.blood) writes `<state>.pins.json` atomical
 
 ## Resident film viewport bridge
 
-[ResidentViewportBridge](resident/bridge.blood), its [parameter blocks](resident/params.blood), [multipart timeline mapping](resident/timeline.blood), and [staged file watching](resident/watch.blood) wire warm resident preview state directly into a Live Companion `Hub` without expanding `server.blood` or adding a cross-package dependency on `floki_film_host`:
+[ResidentViewportBridge](resident/bridge.blood), its [parameter blocks](resident/params.blood), [multipart timeline mapping](resident/timeline.blood), and [staged file watching](resident/watch.blood) wire warm resident preview state directly into a Live Companion `Hub` without expanding [HTTP framing](http/framing.blood) or [loopback transport](server/loopback.blood) or adding a cross-package dependency on `floki_film_host`:
 
 - Call `Hub.attach_resident` to bind warm camera (including explicit `camera.target_x/y/z` and yaw/pitch/eye target synchronization), lighting, exposure, color grade, pose and cache telemetry (`bvh_rebuilds`, `rig_rebuilds`, `world_reloads`) across ALL parts of a multipart `WorldManifest` alongside optional BLAKE3 watched paths (no hardcoded part 0 or silent 60-frame fallbacks).
 - Authorized `Reviewer` requests on `POST /v1/s/{session}/control` (`resident_set`, `resident_scrub`, `resident_snapshot`, `resident_restore`, `seek`) and read-only `resident_status` requests synchronize the warm state, update `CompanionState`, and publish incremental `resident_patch`, `resident_scrub`, `resident_restore`, `resident_reload` and `resident_frame` SSE envelopes on `GET /v1/s/{session}/events`.
@@ -148,3 +148,12 @@ blood --frozen --read-only-store test --release --engine native --skip-tag hardw
 To exercise the [retained picture controls](expiry_tests.blood), set `FLOKI_COMPANION_TEST_DIR` to an empty local directory for the test run. Open the generated `expiry.html` in a secure browser with WebCodecs. The page runs the player controls with deterministic timers and local stand-ins for the host and decoder. It reports a pass only if expiry clears a completed picture and a stale callback cannot clear its replacement. It uses no listener or audio device.
 
 The [source inventory](../../docs/source-boundary.md) records the package capabilities. The Process grant reaches the upstream HTTP packages only through the reviewed CLI and Companion host edges. The daemon runs no subprocess.
+
+## Module layout
+
+`pkg/companion` organizes its internal modules into acyclic domain folders under `namespace floki_companion`:
+
+- [http/framing.blood](http/framing.blood) owns RFC 9112 HTTP/1.1 incremental framing, wire limits, and loopback Host, Origin, and JSON Content-Type validation.
+- [control/lease.blood](control/lease.blood) owns `CompanionClock`, `CompanionScope`, `PlayInput`, `ProjectActions`, `ControlLease`, and per-grant rate budgets.
+- [state.blood](state.blood) owns `CompanionState`, scene entity projection, stepping, telemetry budgets, and event snapshots; [websocket.blood](websocket.blood) owns both the RFC 6455 control handshake and nonblocking TLS/Duplex control socket loop.
+- [server/loopback.blood](server/loopback.blood) owns loopback dashboard/health routing and deadline-bounded socket listener helpers (`bind_loopback`, `route_request`, `serve_once`, `serve_listener`, `serve_loopback`) above `state.blood`, `preview.blood`, and `dashboard.blood`.
